@@ -186,7 +186,7 @@ impl TlsRuntime {
                             }
                             let (parts, _) = req.into_parts();
                             let full_req = http::Request::from_parts(parts, Bytes::from(body_buf));
-                            let handled = eng_req.handle_request(full_req, peer_ip).await;
+                            let handled = eng_req.handle_request_with_tls(full_req, peer_ip, true).await;
 
                             let mut rb = http::Response::builder()
                                 .status(handled.status)

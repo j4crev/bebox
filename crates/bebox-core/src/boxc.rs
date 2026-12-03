@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use unsworn_core::project::Action;
 
-use crate::config::{ProjectSource, compile_project, pack_cartridge};
+use crate::config::{ProjectSource, compile_project_symbolic, pack_cartridge};
 use crate::tier0::{can_fuse_tier0, generate_tier0_db_module};
 
 /// Optional build-time asset optimizers supplied by the `bebox` CLI so `boxc`
@@ -47,7 +47,7 @@ pub fn generate_native_crate(
     bebox_workspace_root: &Path,
     optimizers: BuildOptimizers<'_>,
 ) -> Result<GeneratedNativeBuild, String> {
-    let compiled = compile_project(source, config_file)?;
+    let compiled = compile_project_symbolic(source, config_file)?;
     let mut cartridge = pack_cartridge(source, config_file, 1, 0)?;
 
     // Discover handler types so we link ONLY the runtime features this app actually uses.
@@ -225,7 +225,41 @@ pub fn generate_native_crate(
     } else {
         ""
     };
-    let tier0_open_snippet = if tier0_fused && compiled.cluster.is_none() {
+    let open_snippet = if compiled.cluster.is_some() {
+        r#"    let compiled_cfg = bebox_core::compile_project(&source, "bebox.toml")?;
+    let (engine, cluster) = match &compiled_cfg.cluster {
+        Some(cluster_cfg) => {
+            let base = compiled_cfg
+                .db_config
+                .as_ref()
+                .map(|c| c.dir.as_str())
+                .unwrap_or("data");
+            let raft_base = std::path::Path::new(base).join("__bebox_cluster");
+            let (eng, node) = bebox_runtime::BeboxClusterNode::start_node(
+                &source,
+                "bebox.toml",
+                &raft_base,
+                cluster_cfg,
+                Arc::new(SystemClock::new()),
+                Arc::new(SystemRng::new()),
+                outbound,
+                false,
+            )?;
+            (eng, Some(node))
+        }
+        None => (
+            BeboxEngine::open_from_source(
+                &source,
+                "bebox.toml",
+                Arc::new(SystemClock::new()),
+                Arc::new(SystemRng::new()),
+                outbound,
+                false,
+            )?,
+            None,
+        ),
+    };"#
+    } else if tier0_fused {
         r#"    let compiled_cfg = bebox_core::compile_project(&source, "bebox.toml")?;
     let engine = match (&compiled_cfg.db_config, &compiled_cfg.db_schema) {
         (Some(db_cfg), Some(schema)) if compiled_cfg.db_rules_wasm.is_none() => {
@@ -271,7 +305,8 @@ pub fn generate_native_crate(
             outbound,
             false,
         )?,
-    };"#
+    };
+    let cluster = None;"#
     } else {
         r#"    let engine = BeboxEngine::open_from_source(
         &source,
@@ -280,7 +315,19 @@ pub fn generate_native_crate(
         Arc::new(SystemRng::new()),
         outbound,
         false,
-    )?;"#
+    )?;
+    let cluster = None;"#
+    };
+
+    let tier0_deps = if tier0_fused {
+        format!(
+            "dimedb = {{ path = \"{ws_str}/../dimedb\" }}\n\
+             dimedb-wasm = {{ path = \"{ws_str}/../dimedb/wasm\" }}\n\
+             serde = {{ version = \"1.0.229\", features = [\"derive\"] }}\n\
+             serde_json = \"1.0.154\"\n"
+        )
+    } else {
+        String::new()
     };
 
     let cargo_toml = format!(
@@ -300,16 +347,9 @@ bebox-abi = {{ path = "{ws_str}/crates/bebox-abi" }}
 bebox-core = {{ path = "{ws_str}/crates/bebox-core", default-features = false, features = [{core_feature_list}] }}
 bebox-runtime = {{ path = "{ws_str}/crates/bebox-runtime", default-features = false, features = [{feature_list}] }}
 bytes = "1.12.1"
-dimedb = {{ path = "{ws_str}/../dimedb" }}
-dimedb-wasm = {{ path = "{ws_str}/../dimedb/wasm" }}
 http = "1.5.0"
-http-body-util = "0.1.5"
-hyper = {{ version = "1.12.0", features = ["server", "http1", "http2"] }}
-hyper-util = {{ version = "0.1.21", features = ["server-auto", "server-graceful", "tokio", "http1", "http2", "service"] }}
-serde = {{ version = "1.0.229", features = ["derive"] }}
-serde_json = "1.0.154"
 tokio = {{ version = "1.54.1", features = ["full"] }}
-
+{tier0_deps}
 [profile.dev]
 debug = 0
 
@@ -327,25 +367,19 @@ strip = true
     let main_rs = format!(
         r#"//! Slim standalone single-binary backend compiled by `boxc` (`bebox build --target native`).
 //! Links ONLY the features required by this project (`[{feature_list}]`), with zero
-//! `oxc` TypeScript compiler, zero `cranelift` Wasm JIT, and zero `bebox-sim`.
+//! `oxc` TypeScript compiler, zero `cranelift` Wasm JIT, and zero `bebox-sim`, while
+//! retaining full server parity (`[[stream]]` SSE, `/_bebox/*` admin hot-deploy,
+//! `[cluster]` Raft, `[tls]` ACME/HTTP3, `static`, `proxy`, and cloud `PORT` binding).
 
 mod handlers;
 {tier0_mod_decl}
-
-use std::convert::Infallible;
-use std::net::{{IpAddr, Ipv4Addr, SocketAddr}};
+use std::net::{{IpAddr, Ipv4Addr}};
 use std::sync::Arc;
 
 use bebox_abi::Cartridge;
 use bebox_core::CartridgeSource;
-use bebox_runtime::{{BeboxEngine, HyperOutbound, SystemClock, SystemRng}};
+use bebox_runtime::{{BeboxEngine, HyperOutbound, SystemClock, SystemRng, serve_engine}};
 use bytes::Bytes;
-use http::StatusCode;
-use http_body_util::{{BodyExt, Full}};
-use hyper::service::service_fn;
-use hyper_util::rt::{{TokioExecutor, TokioIo}};
-use hyper_util::server::conn::auto::Builder as ConnBuilder;
-use tokio::net::TcpListener;
 
 const EMBEDDED_CARTRIDGE: &[u8] = include_bytes!("embedded.cartridge");
 
@@ -359,16 +393,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
     let source = CartridgeSource::new(&cartridge);
 
     let outbound = Arc::new(HyperOutbound::new(tokio::runtime::Handle::current()));
-{tier0_open_snippet}
+    let client = outbound.client().clone();
+{open_snippet}
     register_native(&engine);
 
     if args.iter().any(|a| a == "--check") {{
         let pku = engine.pku.status();
         println!(
-            "OK: slim standalone `{{}}` v{{}} (routes={{}}, native_handlers={{}}, pku_hw={{}}, pkey={{:?}})",
+            "OK: slim standalone `{{}}` v{{}} (routes={{}}, streams={{}}, native_handlers={{}}, pku_hw={{}}, pkey={{:?}})",
             cartridge.manifest.name,
             cartridge.manifest.version,
             engine.compiled().unsworn_project.routes.len(),
+            engine.compiled().streams.len(),
             {native_count},
             pku.hardware_enabled,
             pku.pkey,
@@ -414,60 +450,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
         return Ok(());
     }}
 
-    let listen_addr = args
+    let listen_override = args
         .windows(2)
         .find(|w| w[0] == "--listen")
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| engine.compiled().unsworn_project.server.listen.clone());
-    let addr: SocketAddr = listen_addr.parse()?;
-    let listener = TcpListener::bind(addr).await?;
-    let pku = engine.pku.status();
-    eprintln!(
-        "bebox standalone `{{}}` listening on {{addr}} (pku_hw={{}})",
-        cartridge.manifest.name, pku.hardware_enabled
-    );
-
-    loop {{
-        let (stream, peer) = listener.accept().await?;
-        let _ = stream.set_nodelay(true);
-        let io = TokioIo::new(stream);
-        let eng = Arc::clone(&engine);
-        let peer_ip = peer.ip();
-        tokio::spawn(async move {{
-            let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {{
-                let eng = Arc::clone(&eng);
-                async move {{
-                    use hyper::body::Body as _;
-                    let (parts, incoming) = req.into_parts();
-                    let body = if incoming.is_end_stream() {{
-                        Bytes::new()
-                    }} else {{
-                        incoming
-                            .collect()
-                            .await
-                            .map(|c| c.to_bytes())
-                            .unwrap_or_default()
-                    }};
-                    let handled = eng
-                        .handle_request(http::Request::from_parts(parts, body), peer_ip)
-                        .await;
-                    let mut b = http::Response::builder().status(handled.status);
-                    for (k, v) in &handled.headers {{
-                        b = b.header(k, v);
-                    }}
-                    Ok::<_, Infallible>(b.body(Full::new(handled.body)).unwrap_or_else(|_| {{
-                        http::Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(Full::new(Bytes::new()))
-                            .unwrap()
-                    }}))
-                }}
-            }});
-            let _ = ConnBuilder::new(TokioExecutor::new())
-                .serve_connection(io, svc)
-                .await;
-        }});
-    }}
+        .map(|w| w[1].clone());
+    serve_engine(engine, client, cluster, listen_override).await?;
+    Ok(())
 }}
 "#,
         native_count = native_handlers.len(),

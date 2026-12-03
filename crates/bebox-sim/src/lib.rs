@@ -9,7 +9,9 @@ pub mod cluster;
 pub mod sim_dir;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +22,7 @@ use bebox_runtime::{BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExec
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unsworn_core::pipeline::FetchError;
 pub use cluster::{SimCluster, SimNode};
 pub use sim_dir::SimDir;
 
@@ -92,10 +95,14 @@ pub struct RecordedOutbound {
 type OutboundResponder =
     Box<dyn Fn(&str, &BTreeMap<String, String>, &OutboundRequest) -> Result<OutboundResponse, String> + Send + Sync>;
 
-/// Deterministic mock `[outbound]` responder with full call recording.
+type RawHttpMock =
+    Box<dyn Fn(&http::Request<Bytes>) -> Result<http::Response<Bytes>, String> + Send + Sync>;
+
+/// Deterministic mock `[outbound]`, JWKS/verifier fetch, and reverse-proxy responder with call recording.
 pub struct MockOutbound {
     calls: Mutex<Vec<RecordedOutbound>>,
     responder: Mutex<OutboundResponder>,
+    raw_http_mocks: Mutex<Vec<(String, RawHttpMock)>>,
 }
 
 impl MockOutbound {
@@ -114,6 +121,7 @@ impl MockOutbound {
                     }),
                 })
             })),
+            raw_http_mocks: Mutex::new(Vec::new()),
         }
     }
 
@@ -125,6 +133,30 @@ impl MockOutbound {
             + 'static,
     {
         *self.responder.lock().unwrap() = Box::new(f);
+    }
+
+    /// Registers a deterministic mock HTTP/HTTPS endpoint matched by URL prefix (used by
+    /// remote JWKS `[auth.jwt] url = "https://..."` and `proxy` routes inside `SimBox`).
+    pub fn register_http_mock<F>(&self, url_prefix: impl Into<String>, handler: F)
+    where
+        F: Fn(&http::Request<Bytes>) -> Result<http::Response<Bytes>, String> + Send + Sync + 'static,
+    {
+        self.raw_http_mocks
+            .lock()
+            .unwrap()
+            .push((url_prefix.into(), Box::new(handler)));
+    }
+
+    /// Registers a static JSON response for any outgoing fetch/proxy matching `url_prefix`.
+    pub fn register_http_json(&self, url_prefix: impl Into<String>, status: u16, body: Value) {
+        let bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
+        self.register_http_mock(url_prefix, move |_req| {
+            Ok(http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(bytes.clone())
+                .unwrap())
+        });
     }
 
     pub fn calls(&self) -> Vec<RecordedOutbound> {
@@ -155,6 +187,47 @@ impl OutboundExecutor for MockOutbound {
         });
         let f = self.responder.lock().unwrap();
         (f)(service_url, injected_headers, req)
+    }
+
+    fn fetch_raw(
+        &self,
+        request: http::Request<Bytes>,
+        _timeout: Duration,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<http::Response<Bytes>, FetchError>> + Send + '_>> {
+        let url = request.uri().to_string();
+        let res = {
+            let mocks = self.raw_http_mocks.lock().unwrap();
+            match mocks.iter().rev().find(|(prefix, _)| url.starts_with(prefix)) {
+                Some((_, h)) => h(&request).map_err(FetchError::Connect),
+                None => Err(FetchError::Connect(format!(
+                    "no MockOutbound HTTP mock registered for `{url}`"
+                ))),
+            }
+        };
+        Box::pin(async move {
+            let resp = res?;
+            if resp.body().len() > limit {
+                return Err(FetchError::Read("mock response exceeded size limit".into()));
+            }
+            Ok(resp)
+        })
+    }
+
+    fn proxy_raw(
+        &self,
+        request: http::Request<Bytes>,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<http::Response<Bytes>, String>> + Send + '_>> {
+        let url = request.uri().to_string();
+        let res = {
+            let mocks = self.raw_http_mocks.lock().unwrap();
+            match mocks.iter().rev().find(|(prefix, _)| url.starts_with(prefix)) {
+                Some((_, h)) => h(&request),
+                None => Err(format!("no MockOutbound proxy mock registered for `{url}`")),
+            }
+        };
+        Box::pin(async move { res })
     }
 }
 

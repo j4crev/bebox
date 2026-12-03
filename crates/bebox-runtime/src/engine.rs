@@ -4,7 +4,9 @@
 //! inside one live stateful binary.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 use unsworn_core::pipeline::{
-    Body, CallError, Deadline, FetchError, Host as PipelineHost, KeyCache, Problem, ProxyRequest,
-    Reply, Response as PipelineResponse, Router, StaticRequest, Step,
+    Body, CallError, ClientIp, Deadline, FetchError, Host as PipelineHost, KeyCache, Problem,
+    ProxyRequest, Reply, Response as PipelineResponse, Router, StaticRequest, Step,
 };
 use unsworn_core::policy::HandlerRef;
 use unsworn_core::project::Action;
@@ -40,6 +42,7 @@ use unsworn_proto::{HeaderValues, Json as ProtoJson};
 use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
+use crate::static_files::{StaticAssetSource, serve_static_asset};
 use crate::wasm::{WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
 
@@ -135,7 +138,7 @@ impl BoxRng for SystemRng {
     }
 }
 
-/// Pluggable outbound service executor (real HTTP in prod, deterministic mock in `bebox-sim`).
+/// Pluggable outbound service executor (real HTTP/HTTPS in prod, deterministic mock in `bebox-sim`).
 pub trait OutboundExecutor: Send + Sync {
     fn execute(
         &self,
@@ -143,6 +146,30 @@ pub trait OutboundExecutor: Send + Sync {
         injected_headers: &BTreeMap<String, String>,
         req: &OutboundRequest,
     ) -> Result<OutboundResponse, String>;
+
+    /// Executes an outgoing pipeline HTTP/HTTPS fetch (e.g. remote JWKS `[auth.jwt] url = "https://..."`
+    /// or API-key verifier) within `timeout` and capped at `limit` response bytes.
+    fn fetch_raw(
+        &self,
+        _request: http::Request<Bytes>,
+        _timeout: Duration,
+        _limit: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<http::Response<Bytes>, FetchError>> + Send + '_>> {
+        Box::pin(async {
+            Err(FetchError::Connect(
+                "remote JWKS/verifier fetch not enabled in offline host".into(),
+            ))
+        })
+    }
+
+    /// Forwards an HTTP/HTTPS reverse-proxy request (`proxy` routes in `bebox.toml`).
+    fn proxy_raw(
+        &self,
+        _request: http::Request<Bytes>,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<http::Response<Bytes>, String>> + Send + '_>> {
+        Box::pin(async { Err("reverse proxy HTTP client not enabled in offline host".into()) })
+    }
 }
 
 /// Default outbound executor rejecting unconfigured external calls in offline mode.
@@ -215,6 +242,8 @@ pub struct CartridgeSlot {
     pub raft_index: u64,
     pub compiled: Arc<CompiledBebox>,
     pub router: Arc<Router>,
+    pub client_ip: ClientIp,
+    pub static_assets: Arc<StaticAssetSource>,
     pub wasm: Arc<WasmHandlerRuntime>,
     pub js: Arc<JsHandlerRuntime>,
     pub workers: Arc<WorkerRuntime>,
@@ -229,6 +258,11 @@ impl CartridgeSlot {
         keys: Arc<KeyCache>,
     ) -> Result<Arc<Self>, String> {
         let compiled = Arc::new(compile_project(source, config_file)?);
+        let client_ip = ClientIp::new(&compiled.unsworn_project.server.trusted_proxies)?;
+        let static_assets = Arc::new(StaticAssetSource::from_source(
+            source,
+            &compiled.unsworn_project,
+        )?);
         let router = Arc::new(Router::new(Arc::clone(&compiled.unsworn_project), keys));
         let wasm = Arc::new(WasmHandlerRuntime::new(WasmHandlerConfig::default())?);
         let js = Arc::new(JsHandlerRuntime::new(JsHandlerConfig::default()));
@@ -280,6 +314,8 @@ impl CartridgeSlot {
             raft_index,
             compiled,
             router,
+            client_ip,
+            static_assets,
             wasm,
             js,
             workers,
@@ -1013,10 +1049,23 @@ impl BeboxEngine {
     pub async fn handle_request(
         self: &Arc<Self>,
         req: http::Request<Bytes>,
-        client_ip: IpAddr,
+        peer_ip: IpAddr,
+    ) -> HandledResponse {
+        self.handle_request_with_tls(req, peer_ip, false).await
+    }
+
+    /// Handles one HTTP/HTTPS request, resolving `[server].trusted_proxies` (`X-Forwarded-For`)
+    /// from `peer_ip` and propagating `tls` into proxy forwarding headers.
+    pub async fn handle_request_with_tls(
+        self: &Arc<Self>,
+        req: http::Request<Bytes>,
+        peer_ip: IpAddr,
+        tls: bool,
     ) -> HandledResponse {
         let snap = self.generations.load();
         let active_slot = &snap.active_slot;
+        let client_ip = active_slot.client_ip.resolve(peer_ip, req.headers());
+        let trusted_peer = active_slot.client_ip.trusts(peer_ip);
 
         // 1. Instant wait-free API key / bearer token revocation check (zero Redis!).
         if let Some(revoked) = self.check_revoked_credential(req.headers()) {
@@ -1134,7 +1183,16 @@ impl BeboxEngine {
         };
 
         let mut handled_resp = self
-            .run_on_slot(&selected_slot, req, client_ip, seq, idempotency_hdr.clone(), false)
+            .run_on_slot(
+                &selected_slot,
+                req,
+                client_ip,
+                trusted_peer,
+                tls,
+                seq,
+                idempotency_hdr.clone(),
+                false,
+            )
             .await;
 
         handled_resp.headers.insert(
@@ -1168,7 +1226,16 @@ impl BeboxEngine {
         if let Some((shadow, m_str, p_str, s_req)) = shadow_pair {
             let shadow_id = Some(format!("shadow-{seq}"));
             let s_resp = self
-                .run_on_slot(&shadow, s_req, client_ip, seq, shadow_id, true)
+                .run_on_slot(
+                    &shadow,
+                    s_req,
+                    client_ip,
+                    trusted_peer,
+                    tls,
+                    seq,
+                    shadow_id,
+                    true,
+                )
                 .await;
             let report = ShadowReport {
                 method: m_str,
@@ -1185,11 +1252,14 @@ impl BeboxEngine {
         handled_resp
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_on_slot(
         self: &Arc<Self>,
         slot: &Arc<CartridgeSlot>,
         req: http::Request<Bytes>,
         client_ip: IpAddr,
+        trusted_peer: bool,
+        tls: bool,
         seq: u64,
         explicit_id: Option<String>,
         shadow_mode: bool,
@@ -1199,6 +1269,8 @@ impl BeboxEngine {
             slot: Arc::clone(slot),
             seq,
             explicit_id,
+            trusted_peer,
+            tls,
             read_set: OnceLock::new(),
             read_seq: AtomicU64::new(0),
             steps: Mutex::new(Vec::new()),
@@ -1495,6 +1567,8 @@ struct RequestHost {
     slot: Arc<CartridgeSlot>,
     seq: u64,
     explicit_id: Option<String>,
+    trusted_peer: bool,
+    tls: bool,
     read_set: OnceLock<Arc<Mutex<ReadSet>>>,
     read_seq: AtomicU64,
     steps: Mutex<Vec<String>>,
@@ -1678,32 +1752,101 @@ impl PipelineHost for RequestHost {
 
     async fn proxy(
         &self,
-        _request: ProxyRequest<Self::RequestBody>,
+        request: ProxyRequest<Self::RequestBody>,
     ) -> PipelineResponse<Self::ResponseBody> {
-        let body =
-            serde_json::to_vec(&json!({ "error": "proxy not enabled in bebox" })).unwrap_or_default();
-        http::Response::builder()
-            .status(StatusCode::NOT_IMPLEMENTED)
-            .body(Body::Bytes(Bytes::from(body)))
-            .unwrap()
+        use unsworn_core::pipeline::problem_response;
+        use unsworn_core::pipeline::proxy::{
+            ForwardInfo, forward_context, response_headers, rewrite, rewrite_to,
+        };
+        use unsworn_core::project::Target;
+
+        let (mut parts, body_enum) = request.request.into_parts();
+        let body_bytes = match body_enum {
+            Body::Empty => Bytes::new(),
+            Body::Bytes(b) | Body::Host(b) => b,
+        };
+
+        let req_id_hdr = self
+            .explicit_id
+            .as_deref()
+            .and_then(|s| http::HeaderValue::from_str(s).ok())
+            .or_else(|| http::HeaderValue::from_str(&format!("req-{}", self.seq)).ok());
+        let info = ForwardInfo {
+            client_ip: request.client_ip,
+            tls: self.tls,
+            request_id: req_id_hdr,
+            trusted_peer: self.trusted_peer,
+        };
+
+        // Support both direct upstream URLs (`proxy = "https://..."`) and `[workers.<name>]` HTTP servers.
+        let upstream_label = match &request.proxy.runtime {
+            Some(rt_name) => {
+                let worker_url = self
+                    .slot
+                    .compiled
+                    .workers
+                    .get(rt_name)
+                    .and_then(|w| w.url.as_deref());
+                let Some(url) = worker_url else {
+                    return problem_response(Problem::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("runtime `{rt_name}` has no HTTP `url` configured"),
+                    ));
+                };
+                let trimmed = url.trim_end_matches('/');
+                if let Err(p) = rewrite_to(&request.proxy, &Target::Url, trimmed, &mut parts, &info)
+                {
+                    return problem_response(p);
+                }
+                trimmed.to_string()
+            }
+            None => match rewrite(&request.proxy, &mut parts, &info) {
+                Ok(idx) => request.proxy.upstreams[idx].clone(),
+                Err(p) => return problem_response(p),
+            },
+        };
+
+        forward_context(&mut parts.headers, &request.context, &request.proxy);
+        let outbound_req = http::Request::from_parts(parts, body_bytes);
+        let timeout = request
+            .deadline
+            .0
+            .saturating_sub(self.monotonic())
+            .clamp(Duration::from_millis(100), Duration::from_secs(60));
+
+        match self.engine.outbound.proxy_raw(outbound_req, timeout).await {
+            Ok(resp) => {
+                let (mut rparts, rbytes) = resp.into_parts();
+                response_headers(&mut rparts.headers, rparts.version);
+                let body = if rbytes.is_empty() {
+                    Body::Empty
+                } else {
+                    Body::Bytes(rbytes)
+                };
+                http::Response::from_parts(rparts, body)
+            }
+            Err(e) => {
+                let detail = if self.engine.dev {
+                    format!("the upstream at {upstream_label} couldn't be reached: {e}")
+                } else {
+                    format!("the upstream at {upstream_label} couldn't be reached")
+                };
+                problem_response(Problem::new(StatusCode::BAD_GATEWAY, detail))
+            }
+        }
     }
 
-    async fn serve_static(&self, _request: StaticRequest) -> PipelineResponse<Self::ResponseBody> {
-        http::Response::builder()
-            .status(StatusCode::NOT_IMPLEMENTED)
-            .body(Body::Empty)
-            .unwrap()
+    async fn serve_static(&self, request: StaticRequest) -> PipelineResponse<Self::ResponseBody> {
+        serve_static_asset(&self.slot.static_assets, request)
     }
 
     async fn fetch(
         &self,
-        _request: http::Request<Bytes>,
-        _timeout: Duration,
-        _limit: usize,
+        request: http::Request<Bytes>,
+        timeout: Duration,
+        limit: usize,
     ) -> Result<http::Response<Bytes>, FetchError> {
-        Err(FetchError::Connect(
-            "remote JWKS/verifier fetch not enabled in offline host".into(),
-        ))
+        self.engine.outbound.fetch_raw(request, timeout, limit).await
     }
 
     async fn timeout<F>(&self, _timeout: Duration, future: F) -> Option<F::Output>

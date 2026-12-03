@@ -1,0 +1,67 @@
+# Deploying `bebox` in the Cloud
+
+`bebox` collapses your API gateway, auth, rate limiting, exact read-set HTTP cache, durable workflows, SSE streams, and transactional `dimedb` state into **one stateful binary** — eliminating external Redis, NGINX, and microservice glue.
+
+---
+
+## 1. Where `bebox` Runs
+
+| Platform | Fit | Recommended Setup |
+| :--- | :--- | :--- |
+| **Railway, Fly.io, Render, DigitalOcean, VPS, K8s** | **First-class** | `bebox build --target image` + one persistent volume at `/data` (`[db] dir = "/data/app"`). Zero Redis or external DB add-ons required. |
+| **Multi-Node Cloud HA** (Fly.io `6pn`, Railway private networking) | **First-class (`RPO = 0`)** | 3–5 `bebox` instances with `[cluster]` and `auth_token = "{env.BEBOX_CLUSTER_TOKEN}"` (automatic X25519 + PSK + ChaCha20-Poly1305 encryption + follower-to-leader HTTP/HTTPS forwarding). |
+| **Cloudflare** (Pages / Workers / CDN / Containers) | **Hybrid or Containers** | Deploy frontend/edge logic on Cloudflare Pages/Workers talking to `bebox`, place Cloudflare CDN/WAF in front of `bebox`, or run the container on **Cloudflare Containers**. |
+| **Vercel / Netlify** (Next.js, Astro, SvelteKit, SPAs) | **Frontend / SSR Tier** | Deploy SSR/static frontends on Vercel/Netlify (or bundle static SPAs directly inside `bebox` via `static` routes!) and point API/SSE/MCP calls at `bebox`. |
+
+> **Why not run `bebox` itself inside a stateless Vercel Function or Cloudflare Worker?**
+> `bebox` keeps `dimedb` + `SystemDb` hot in memory backed by a local WAL (`FileDir`) and runs Wasmtime + QuickJS-NG + native Rust in-process for sub-millisecond reads, surgical read-set cache invalidation, and live SSE streams. Host `bebox` on a stateful container PaaS (Railway, Fly.io, Render) and connect any serverless/edge frontend to it over HTTPS.
+
+---
+
+## 2. Generate a Container Image (`bebox build --target image`)
+
+From your project directory:
+
+```bash
+bebox build --target image
+```
+
+This writes `dist/image/Dockerfile` and `dist/image/Dockerfile.dockerignore` tailored to your `bebox.toml`:
+
+- **In-process Tier 0 / Tier 1A (`.wasm`) / Tier 1B (`.ts`, `.js`)**: ships only the `bebox` binary on `debian:bookworm-slim` with `ca-certificates` — zero Node/Bun bloat.
+- **Tier 2 Native Rust (`.rs`)**: automatically adds a multi-stage `boxc` build (`bebox build --target native --dist`) fusing `#![forbid(unsafe_code)]` Rust handlers and Tier 0 `dimedb` structs into a single stripped executable.
+- **Tier 3 Workers (`[workers.*]`)**: automatically adds Python (`requirements.txt` / `uv.lock`), Bun, Node, or Go stages **only** when configured.
+- **Cloud `PORT` & Healthchecks**: sets `BEBOX_CONTAINER=1` so `bebox` binds `0.0.0.0:${PORT:-8080}` automatically on Railway, Render, Cloud Run, and Fly.io, and exposes `GET /_bebox/health` (`200 OK`) for platform health checks.
+- **Hardened Permissions**: `/app` is owned by `root` while the server runs as unprivileged user `bebox` (`uid 10001`), with `/data` (`VOLUME ["/data"]`) writable for `dimedb` and `SystemDb`.
+
+Build and run locally with Docker:
+
+```bash
+docker build -f dist/image/Dockerfile -t my-app .
+docker run -p 8080:8080 -v my-app-data:/data -e BEBOX_ADMIN_TOKEN=secret my-app
+```
+
+---
+
+## 3. Cloud Auth (JWKS), Outbound HTTPS, Static SPAs & Proxies
+
+- **Remote Cloud Auth (`[auth.jwt]`)**: Point `url` directly at Clerk, Auth0, Supabase Auth, WorkOS, or Cognito JWKS endpoints over `https://`:
+  ```toml
+  [auth.clerk]
+  type = "jwt"
+  url  = "https://your-instance.clerk.accounts.dev/.well-known/jwks.json"
+  ```
+- **Outbound Cloud APIs (`[outbound.*]`)**: Call Stripe, Resend, OpenAI, or webhooks over `https://` via `ctx.fetch(...)`; credentials stay locked in the host's PKU vault and are injected on egress.
+- **Trusted Cloud Load Balancers**: Set `[server] trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10"]` so `ip` policies and per-IP `rate_limit`s resolve `X-Forwarded-For` behind Railway/Fly.io/Cloudflare proxies.
+- **Bundled Static SPAs & Reverse Proxying**: Serve SPAs directly from `bebox` (`static = { dir = "public", spa_fallback = "index.html" }` — bundled into `.cartridge` deploys and `boxc` binaries!) or forward paths to external upstreams (`proxy = "https://my-ui.vercel.app"`).
+
+---
+
+## 4. Zero-Downtime Cloud Cartridge Deploys
+
+With `[admin] token = "{env.BEBOX_ADMIN_TOKEN}"` configured on your Railway or Fly.io service, push route and handler updates from CI in milliseconds without restarting the container or reloading `dimedb`:
+
+```bash
+bebox pack --version 2 -o v2.cartridge
+bebox deploy v2.cartridge --url https://my-app.up.railway.app --token "$BEBOX_ADMIN_TOKEN"
+```

@@ -70,3 +70,9 @@ Tracks completed milestones and upcoming engineering items for `bebox`.
   - Added `DevReloader` and `bebox dev` watching `bebox.toml` and handlers, hot-swapping Cartridges in milliseconds without restarting `dimedb`, losing state, or dropping active `[[stream]]` SSE connections (and safely keeping the previous healthy Cartridge on syntax errors).
 - [x] **Automatic TLS (ACME) & HTTP/3**
   - Added feature-gated `TlsRuntime` (`rustls` TLS 1.3 ALPN `h2`/`http/1.1`, `AcmeChallengeStore` serving `/.well-known/acme-challenge/{token}`, zero-downtime `DynamicCertResolver` certificate hot-swapping, self-signed dev certs, and live `quinn` + `h3` HTTP/3 QUIC UDP server with `Alt-Svc: h3`).
+- [x] **Turnkey Cloud Deployment, HTTPS Outbound/JWKS, Static/Proxy Routes & Full `boxc` Server Parity**
+  - Pooled `hyper-rustls` + `webpki-roots` HTTPS client (`HyperOutbound`, `bebox deploy --url https://...`, Raft follower-to-leader HTTPS forwarding, and `BEBOX_CA_CERT` / `--ca-cert` / `--insecure`).
+  - Live remote JWKS & verifier fetching (`[auth.jwt] url = "https://..."` for Clerk, Auth0, Supabase, WorkOS) plus `SimBox` deterministic HTTP/JWKS mocks.
+  - Full `static` asset serving (disk + bundled inside `.cartridge` and `boxc` binaries with SHA-256 `ETag`, `304`, `Range`, and `spa_fallback`) and HTTP/HTTPS reverse `proxy` routes.
+  - Unified `bebox_runtime::server` giving `boxc` (`bebox build --target native`) full parity with `bebox serve` (`[[stream]]` SSE, `/_bebox/health`, `/_bebox/*` admin hot-deploy, `[cluster]` Raft, `[tls]` ACME/HTTP3, `trusted_proxies`, and cloud `PORT` binding).
+  - Multi-stage container generator (`bebox build --target image`) for Railway, Fly.io, Render, Cloudflare Containers, Cloud Run, and Docker.

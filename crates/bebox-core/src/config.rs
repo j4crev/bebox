@@ -239,6 +239,10 @@ pub trait ProjectSource {
     fn exists(&self, path: &str) -> bool;
     fn list(&self, dir: &str) -> Result<Vec<String>, String>;
     fn env(&self, key: &str) -> Option<String>;
+    /// Optional real filesystem root (present for [`FsSource`]; `None` for in-memory or Cartridge sources).
+    fn fs_root(&self) -> Option<&std::path::Path> {
+        None
+    }
 }
 
 /// In-memory [`ProjectSource`] backed by a map of virtual files and env vars.
@@ -280,7 +284,11 @@ impl ProjectSource for MemorySource {
 
     fn exists(&self, path: &str) -> bool {
         let p = normalize_rel(path);
-        self.files.contains_key(&p)
+        if p.is_empty() || p == "." {
+            return !self.files.is_empty();
+        }
+        let dir_prefix = format!("{}/", p.trim_end_matches('/'));
+        self.files.contains_key(&p) || self.files.keys().any(|k| k.starts_with(&dir_prefix))
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>, String> {
@@ -356,9 +364,18 @@ impl ProjectSource for CartridgeSource<'_> {
 
     fn exists(&self, path: &str) -> bool {
         let p = normalize_rel(path);
+        if p.is_empty() || p == "." {
+            return true;
+        }
+        let dir_prefix = format!("{}/", p.trim_end_matches('/'));
         p == self.config_file
             || ((p == "bebox.lock" || p == "dimedb.lock") && self.cartridge.lock_toml.is_some())
             || self.cartridge.modules.contains_key(&p)
+            || self
+                .cartridge
+                .modules
+                .keys()
+                .any(|k| k.starts_with(&dir_prefix))
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>, String> {
@@ -397,15 +414,31 @@ pub fn pack_cartridge(
     let config_toml = source
         .read_text(config_file)
         .ok_or_else(|| format!("could not read `{config_file}`"))?;
-    let compiled = compile_project(source, config_file)?;
+    let compiled = compile_project_symbolic(source, config_file)?;
     let lock_toml = source
         .read_text("bebox.lock")
         .or_else(|| source.read_text("dimedb.lock"));
 
     let mut files = std::collections::BTreeSet::new();
     for route in &compiled.unsworn_project.routes {
-        if let project::Action::Handler(h) = &route.action {
-            files.insert(normalize_rel(&h.file));
+        match &route.action {
+            project::Action::Handler(h) => {
+                files.insert(normalize_rel(&h.file));
+            }
+            project::Action::Static { dir, .. } => {
+                let d = normalize_rel(dir).trim_matches('/').to_string();
+                if let Ok(entries) = source.list(&d) {
+                    for rel in entries {
+                        let full = if d.is_empty() || d == "." {
+                            normalize_rel(&rel)
+                        } else {
+                            format!("{d}/{}", normalize_rel(&rel))
+                        };
+                        files.insert(full);
+                    }
+                }
+            }
+            _ => {}
         }
         if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
             for b in list {
@@ -488,6 +521,10 @@ impl ProjectSource for FsSource {
     fn env(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
     }
+
+    fn fs_root(&self) -> Option<&std::path::Path> {
+        Some(&self.root)
+    }
 }
 
 fn collect_dir(
@@ -547,6 +584,24 @@ pub fn compile_project(
     source: &dyn ProjectSource,
     config_file: &str,
 ) -> Result<CompiledBebox, String> {
+    compile_project_inner(source, config_file, false)
+}
+
+/// Compiles a unified `bebox.toml` symbolically for build/packaging steps (`bebox pack`,
+/// `bebox build --target native`, `bebox build --target image`) without requiring runtime
+/// `{env.VAR}` secrets to be present on the build machine.
+pub fn compile_project_symbolic(
+    source: &dyn ProjectSource,
+    config_file: &str,
+) -> Result<CompiledBebox, String> {
+    compile_project_inner(source, config_file, true)
+}
+
+fn compile_project_inner(
+    source: &dyn ProjectSource,
+    config_file: &str,
+    symbolic: bool,
+) -> Result<CompiledBebox, String> {
     let raw_src = source
         .read_text(config_file)
         .ok_or_else(|| format!("could not read `{config_file}`"))?;
@@ -579,7 +634,7 @@ pub fn compile_project(
         None => AdminConfig::default(),
     };
     if let Some(ref tok) = admin.token {
-        admin.token = Some(resolve_env_template(source, tok)?);
+        admin.token = Some(resolve_env_template(source, tok, symbolic)?);
     }
 
     let mut cluster: Option<ClusterConfig> = match table.remove("cluster") {
@@ -591,7 +646,7 @@ pub fn compile_project(
     };
     if let Some(ref mut c) = cluster {
         if let Some(ref tok) = c.auth_token {
-            c.auth_token = Some(resolve_env_template(source, tok)?);
+            c.auth_token = Some(resolve_env_template(source, tok, symbolic)?);
         }
         if !is_loopback_addr(&c.listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
             return Err(format!(
@@ -618,7 +673,7 @@ pub fn compile_project(
     for w in workers.values_mut() {
         let mut resolved_env = BTreeMap::new();
         for (k, v) in &w.env {
-            resolved_env.insert(k.clone(), resolve_env_template(source, v)?);
+            resolved_env.insert(k.clone(), resolve_env_template(source, v, symbolic)?);
         }
         w.env = resolved_env;
     }
@@ -754,7 +809,11 @@ pub fn compile_project(
         virtual_config_name: synth_name,
         virtual_config_toml: &unsworn_toml,
     };
-    let compiled = project::compile(&host, synth_name);
+    let compiled = if symbolic {
+        project::compile_symbolic(&host, synth_name)
+    } else {
+        project::compile(&host, synth_name)
+    };
     let errors: Vec<String> = compiled
         .diagnostics
         .iter()
@@ -817,14 +876,35 @@ pub fn check_plan_safety(
     Ok((looser, opened, rendered))
 }
 
-fn resolve_env_template(source: &dyn ProjectSource, raw: &str) -> Result<String, String> {
-    if let Some(inner) = raw.strip_prefix("{env.").and_then(|s| s.strip_suffix('}')) {
-        source
-            .env(inner)
-            .ok_or_else(|| format!("missing required environment variable `{inner}`"))
-    } else {
-        Ok(raw.to_string())
+fn resolve_env_template(
+    source: &dyn ProjectSource,
+    raw: &str,
+    symbolic: bool,
+) -> Result<String, String> {
+    if !raw.contains("{env.") {
+        return Ok(raw.to_string());
     }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{env.") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 5..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[start..]);
+            return Ok(out);
+        };
+        let key = &after[..end];
+        match source.env(key) {
+            Some(val) => out.push_str(&val),
+            None if symbolic => {
+                out.push_str(&format!("__BEBOX_ENV_{key}__"));
+            }
+            None => return Err(format!("missing required environment variable `{key}`")),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 fn is_loopback_addr(addr: &str) -> bool {

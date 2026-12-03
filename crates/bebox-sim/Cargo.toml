@@ -16,10 +16,16 @@ http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+unsworn-core = { workspace = true }
 
 [dev-dependencies]
+base64 = "0.22"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.13"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

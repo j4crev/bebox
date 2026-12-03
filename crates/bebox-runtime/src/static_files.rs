@@ -1,0 +1,368 @@
+//! Static asset serving (`static` routes in `bebox.toml`), supporting both
+//! live filesystem directories (`bebox serve` / `bebox dev`) and self-contained
+//! bundled assets inside `.cartridge` deploys, `boxc` standalone binaries, and `bebox-sim`.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use bebox_core::config::ProjectSource;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use sha2::{Digest, Sha256};
+use unsworn_core::pipeline::{Body, Problem, Response as PipelineResponse, StaticRequest, problem_response};
+use unsworn_core::project::{Action, Project};
+
+/// Backing store for `static` route files on a [`crate::CartridgeSlot`].
+#[derive(Debug, Clone)]
+pub enum StaticAssetSource {
+    /// Reads files on demand from a real filesystem project root (`FsSource`).
+    Disk(PathBuf),
+    /// Serves files from an immutable in-memory map keyed by normalized project-relative path
+    /// (`MemorySource`, `CartridgeSource`, and `boxc` standalone binaries).
+    Bundled(BTreeMap<String, Bytes>),
+}
+
+impl StaticAssetSource {
+    /// Builds a [`StaticAssetSource`] from `source` for all `Action::Static` directories in `project`.
+    pub fn from_source(source: &dyn ProjectSource, project: &Project) -> Result<Self, String> {
+        if let Some(root) = source.fs_root() {
+            return Ok(Self::Disk(root.to_path_buf()));
+        }
+        let mut bundled = BTreeMap::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        for route in &project.routes {
+            if let Action::Static { dir, .. } = &route.action {
+                dirs.insert(normalize_rel(dir));
+            }
+        }
+        for dir in dirs {
+            if let Ok(entries) = source.list(&dir) {
+                for rel in entries {
+                    let full = if dir.is_empty() || dir == "." {
+                        normalize_rel(&rel)
+                    } else {
+                        format!("{}/{}", dir.trim_end_matches('/'), normalize_rel(&rel))
+                    };
+                    if let Some(bytes) = source.read_bytes(&full) {
+                        bundled.insert(full, Bytes::from(bytes));
+                    }
+                }
+            }
+        }
+        Ok(Self::Bundled(bundled))
+    }
+
+    fn is_dir(&self, dir: &str, rel_file: &str) -> bool {
+        let Some(clean_rel) = sanitize_subpath(rel_file) else {
+            return false;
+        };
+        if clean_rel.is_empty() {
+            return true;
+        }
+        match self {
+            Self::Disk(root) => {
+                let Some(clean_dir) = sanitize_subpath(dir) else {
+                    return false;
+                };
+                root.join(clean_dir).join(clean_rel).is_dir()
+            }
+            Self::Bundled(map) => {
+                let prefix = join_key(dir, &clean_rel);
+                let slash = format!("{prefix}/");
+                !map.contains_key(&prefix) && map.keys().any(|k| k.starts_with(&slash))
+            }
+        }
+    }
+
+    fn read_file(&self, dir: &str, rel_file: &str) -> Option<Bytes> {
+        let clean_dir = sanitize_subpath(dir)?;
+        let clean_rel = sanitize_subpath(rel_file)?;
+        if clean_rel.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Disk(root) => {
+                let base_dir = root.join(&clean_dir);
+                let target = base_dir.join(&clean_rel);
+                // Prevent symlink escape outside the declared static directory.
+                let canon_base = base_dir.canonicalize().ok()?;
+                let canon_target = target.canonicalize().ok()?;
+                if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+                    return None;
+                }
+                std::fs::read(&canon_target).ok().map(Bytes::from)
+            }
+            Self::Bundled(map) => {
+                let key = join_key(&clean_dir, &clean_rel);
+                map.get(&key).cloned()
+            }
+        }
+    }
+}
+
+/// Serves a `StaticRequest` against `assets` with MIME detection, strong SHA-256 `ETag`,
+/// `If-None-Match` (`304`), `Range` (`206`), `HEAD`, directory `index`, and `spa_fallback`.
+pub fn serve_static_asset(
+    assets: &StaticAssetSource,
+    req: StaticRequest,
+) -> PipelineResponse<Bytes> {
+    if req.method != "GET" && req.method != "HEAD" {
+        return problem_response(
+            Problem::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "static files only accept GET and HEAD",
+            )
+            .header(header::ALLOW, "GET, HEAD"),
+        );
+    }
+
+    if sanitize_subpath(&req.rest).is_none() {
+        return problem_response(Problem::new(StatusCode::NOT_FOUND, "not found"));
+    }
+
+    let mut candidate = req.rest.clone();
+    if candidate.is_empty() || candidate.ends_with('/') {
+        candidate.push_str(&req.index);
+    } else if assets.is_dir(&req.dir, &candidate) {
+        candidate = format!("{candidate}/{}", req.index);
+    }
+
+    let resolved = assets
+        .read_file(&req.dir, &candidate)
+        .map(|bytes| (candidate, bytes))
+        .or_else(|| {
+            let fallback = req.spa_fallback.as_ref()?;
+            let bytes = assets.read_file(&req.dir, fallback)?;
+            Some((fallback.clone(), bytes))
+        });
+
+    let Some((served_path, full_bytes)) = resolved else {
+        return problem_response(Problem::new(
+            StatusCode::NOT_FOUND,
+            format!("/{} not found", req.rest),
+        ));
+    };
+
+    let etag = compute_etag(&full_bytes);
+    let content_type = guess_mime(&served_path);
+
+    if if_none_match_matches(&req.headers, &etag) {
+        let mut builder = http::Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &etag);
+        if let Some(ref cc) = req.cache_control
+            && let Ok(v) = HeaderValue::from_str(cc)
+        {
+            builder = builder.header(header::CACHE_CONTROL, v);
+        }
+        return builder.body(Body::Empty).unwrap();
+    }
+
+    let total_len = full_bytes.len();
+    let is_head = req.method == "HEAD";
+
+    // Handle single-range byte requests (`Range: bytes=start-end`) honoring `If-Range`.
+    let apply_range = match req.headers.get(header::IF_RANGE) {
+        Some(cond) => cond.to_str().ok().is_some_and(|s| s.trim() == etag),
+        None => true,
+    };
+
+    if apply_range
+        && let Some(range_hdr) = req.headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        && let Some(parsed) = parse_byte_range(range_hdr, total_len)
+    {
+        return match parsed {
+            Ok((start, end)) => {
+                let slice_len = end - start + 1;
+                let mut builder = http::Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::CONTENT_LENGTH, slice_len.to_string())
+                    .header(
+                        header::CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{total_len}"),
+                    )
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::ETAG, &etag);
+                if let Some(ref cc) = req.cache_control
+                    && let Ok(v) = HeaderValue::from_str(cc)
+                {
+                    builder = builder.header(header::CACHE_CONTROL, v);
+                }
+                let body = if is_head {
+                    Body::Empty
+                } else {
+                    Body::Bytes(full_bytes.slice(start..=end))
+                };
+                builder.body(body).unwrap()
+            }
+            Err(()) => http::Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                .body(Body::Empty)
+                .unwrap(),
+        };
+    }
+
+    let mut builder = http::Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, total_len.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, &etag);
+
+    if let Some(ref cc) = req.cache_control
+        && let Ok(v) = HeaderValue::from_str(cc)
+    {
+        builder = builder.header(header::CACHE_CONTROL, v);
+    }
+
+    let body = if is_head || full_bytes.is_empty() {
+        Body::Empty
+    } else {
+        Body::Bytes(full_bytes)
+    };
+    builder.body(body).unwrap()
+}
+
+fn normalize_rel(p: &str) -> String {
+    p.trim_start_matches("./")
+        .trim_matches('/')
+        .replace('\\', "/")
+}
+
+fn join_key(dir: &str, rel: &str) -> String {
+    let d = dir.trim_matches('/');
+    let r = rel.trim_matches('/');
+    if d.is_empty() || d == "." {
+        r.to_string()
+    } else if r.is_empty() {
+        d.to_string()
+    } else {
+        format!("{d}/{r}")
+    }
+}
+
+/// Validates and normalizes a relative path, rejecting `..`, root prefixes, backslashes, and NULs.
+fn sanitize_subpath(raw: &str) -> Option<String> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return None;
+    }
+    let trimmed = raw.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os.to_str()?;
+                if s == "." {
+                    continue;
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn compute_etag(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(34);
+    hex.push('"');
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex.push('"');
+    hex
+}
+
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    for val in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for item in s.split(',') {
+            let trimmed = item.trim();
+            if trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses a single `bytes=start-end` / `bytes=start-` / `bytes=-suffix` header.
+/// Returns `None` if not a single byte range (so caller serves `200 OK`),
+/// `Some(Ok((start, end)))` for a valid range, or `Some(Err(()))` for unsatisfiable (`416`).
+fn parse_byte_range(raw: &str, total: usize) -> Option<Result<(usize, usize), ()>> {
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (left, right) = spec.split_once('-')?;
+    if total == 0 {
+        return Some(Err(()));
+    }
+    if left.is_empty() {
+        let suffix: usize = right.parse().ok()?;
+        if suffix == 0 {
+            return Some(Err(()));
+        }
+        let start = total.saturating_sub(suffix);
+        Some(Ok((start, total - 1)))
+    } else {
+        let start: usize = left.parse().ok()?;
+        if start >= total {
+            return Some(Err(()));
+        }
+        let end = if right.is_empty() {
+            total - 1
+        } else {
+            let parsed_end: usize = right.parse().ok()?;
+            if parsed_end < start {
+                return Some(Err(()));
+            }
+            parsed_end.min(total - 1)
+        };
+        Some(Ok((start, end)))
+    }
+}
+
+fn guess_mime(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "wasm" => "application/wasm",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "pdf" => "application/pdf",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        _ => "application/octet-stream",
+    }
+}
