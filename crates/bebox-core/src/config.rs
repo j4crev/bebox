@@ -1,0 +1,851 @@
+//! Unified `bebox.toml` parser and compiler.
+//!
+//! Takes a single `bebox.toml` manifest and compiles it down to:
+//! 1. A genuine [`unsworn_core::Project`] (retaining 100% of Unsworn's routing,
+//!    auth, `require`, validation, rate limiting, response caching, MCP, `plan`,
+//!    and `diff`).
+//! 2. A genuine [`dimedb_wasm::dynamic::DynamicSchema`] (with optional preset,
+//!    inline tables/commands/rules, or external `schema = "dimedb.toml"`).
+//! 3. Reactive `[[stream]]` definitions wired directly to `dimedb`'s change feed.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use bebox_abi::{Cartridge, CartridgeManifest};
+use dimedb_wasm::dynamic::DynamicSchema;
+use serde::{Deserialize, Serialize};
+use toml::Value as TomlValue;
+use unsworn_core::project::{self, Project};
+
+/// `[app]` section of `bebox.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AppConfig {
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: u32,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+/// `[db]` section of `bebox.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct DbConfig {
+    /// Local storage directory for `dimedb` WAL and sliced snapshots.
+    #[serde(default = "default_db_dir")]
+    pub dir: String,
+    /// Optional external `dimedb.toml` file path (if omitted, inline `[db]` tables/preset are used).
+    pub schema: Option<String>,
+    /// Built-in preset name (`"ledger"` or `"holds"`).
+    pub preset: Option<String>,
+    /// Multiple built-in presets.
+    #[serde(default)]
+    pub presets: Vec<String>,
+    /// Optional path to a `.wasm` rules module for custom `dimedb` commands.
+    pub rules: Option<String>,
+    /// Optional retry window in milliseconds (default: 10 minutes).
+    pub retry_window_ms: Option<u64>,
+    /// Optional lookup window in milliseconds (default: 1 hour).
+    pub lookup_window_ms: Option<u64>,
+}
+
+fn default_db_dir() -> String {
+    "data/dimedb".to_string()
+}
+
+/// Declarative reactive SSE stream (`[[stream]]` in `bebox.toml`) fed directly
+/// by `dimedb`'s in-process change feed.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StreamRoute {
+    pub path: String,
+    /// Table name to subscribe to (or `"*"` for all tables).
+    pub table: String,
+    /// Optional auth scheme name (matching `[auth.<name>]` in `bebox.toml`, or `"none"`).
+    #[serde(default)]
+    pub auth: Option<String>,
+    /// Optional query parameter name to filter emitted rows by primary key.
+    #[serde(default)]
+    pub key_query: Option<String>,
+}
+
+/// `[admin]` control-plane configuration in `bebox.toml`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct AdminConfig {
+    /// Bearer token required for `/_bebox/*` endpoints (supports `{env.VAR}`).
+    /// Non-loopback clients are always denied unless a token is configured.
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Optional dedicated bind address for the admin control plane (e.g. `"127.0.0.1:9090"`).
+    /// When omitted, `/_bebox/*` is served on the main HTTP listener.
+    #[serde(default)]
+    pub listen: Option<String>,
+}
+
+/// One peer node entry inside `[cluster].peers`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ClusterPeer {
+    pub id: u64,
+    /// System/Cartridge Raft TCP transport address (e.g. `"10.0.0.2:9101"`).
+    pub addr: String,
+    /// Optional App `[db]` Raft TCP transport address (defaults to `addr` port + 1000).
+    #[serde(default)]
+    pub db_addr: Option<String>,
+    /// Peer HTTP/admin URL used for follower-to-leader forwarding (e.g. `"http://10.0.0.2:8080"`).
+    pub url: String,
+}
+
+impl ClusterPeer {
+    /// Returns the effective App `[db]` Raft TCP address for this peer.
+    pub fn effective_db_addr(&self) -> String {
+        self.db_addr
+            .clone()
+            .unwrap_or_else(|| offset_port(&self.addr, 1000))
+    }
+}
+
+/// `[cluster]` multi-node TCP Raft configuration in `bebox.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ClusterConfig {
+    pub node_id: u64,
+    /// Local System/Cartridge Raft TCP bind address (e.g. `"10.0.0.1:9101"`).
+    pub listen: String,
+    /// Optional local App `[db]` Raft TCP bind address (defaults to `listen` port + 1000).
+    #[serde(default)]
+    pub db_listen: Option<String>,
+    /// Pre-shared Raft cluster auth token (supports `{env.VAR}`; required off loopback).
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    /// `"linearizable"` (default) or `"local"`.
+    #[serde(default = "default_read_consistency")]
+    pub read_consistency: String,
+    /// Automatically forward admin deploys and writes from followers to the Raft leader.
+    #[serde(default = "default_true")]
+    pub forward_to_leader: bool,
+    #[serde(default)]
+    pub peers: Vec<ClusterPeer>,
+}
+
+impl ClusterConfig {
+    /// Returns the effective local App `[db]` Raft TCP bind address.
+    pub fn effective_db_listen(&self) -> String {
+        self.db_listen
+            .clone()
+            .unwrap_or_else(|| offset_port(&self.listen, 1000))
+    }
+}
+
+fn offset_port(addr: &str, delta: u16) -> String {
+    if let Some((host, port_str)) = addr.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return format!("{host}:{}", port.wrapping_add(delta));
+    }
+    addr.to_string()
+}
+
+fn default_read_consistency() -> String {
+    "linearizable".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One Tier 3 supervised out-of-process worker (`[workers.<name>]` in `bebox.toml`).
+///
+/// Supports two modes:
+/// 1. **Stdio NDJSON RPC bridge** (default when `url` is omitted): spawns `command`
+///    and exchanges `invoke` / `host_call` / `host_result` / `response` JSON lines over
+///    stdin/stdout, giving Python/Node/Bun/Go subprocesses full `BoxHost` (`db`, `fetch`,
+///    `journal`, `call_fn`) access with zero port management and automatic restart on crash.
+/// 2. **Supervised HTTP backend** (when `url` is set, e.g. legacy Express/Rails/Go HTTP
+///    server): optionally spawns `command` and forwards matching requests to `url`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WorkerConfig {
+    /// Command and arguments to spawn (e.g. `["python3", "workers/ml.py"]`).
+    #[serde(default)]
+    pub command: Vec<String>,
+    /// File extensions routed to this worker (e.g. `[".py"]`).
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    /// Optional working directory for the subprocess.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional extra environment variables (supports `{env.VAR}`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional HTTP base URL if the worker serves HTTP directly instead of stdio RPC.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// `[tls]` section in `bebox.toml` for native TLS, ACME (Let's Encrypt), and HTTP/3.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TlsConfig {
+    /// Enable TLS listener (auto-enabled if `cert` or `domains` is provided).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path to PEM certificate chain (for static/self-signed certs).
+    #[serde(default)]
+    pub cert: Option<String>,
+    /// Path to PEM private key.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Automatic ACME domains (e.g. `["api.example.com"]`).
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// Contact email for ACME account registration.
+    #[serde(default)]
+    pub acme_email: Option<String>,
+    /// ACME directory URL (defaults to Let's Encrypt production; use staging for testing).
+    #[serde(default)]
+    pub acme_directory: Option<String>,
+    /// Directory where ACME account keys and issued certificates are cached.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// Enable HTTP/3 (QUIC) on the same UDP port as TLS (default: `true` when TLS is on).
+    #[serde(default = "default_true")]
+    pub http3: bool,
+    /// Generate an ephemeral self-signed dev certificate if `cert`/`key` and `domains` are absent.
+    #[serde(default)]
+    pub self_signed: bool,
+}
+
+/// Compiled result of a `bebox.toml` project.
+pub struct CompiledBebox {
+    pub app: AppConfig,
+    pub unsworn_project: Arc<Project>,
+    pub unsworn_toml: String,
+    pub admin: AdminConfig,
+    pub cluster: Option<ClusterConfig>,
+    pub tls: Option<TlsConfig>,
+    pub workers: BTreeMap<String, WorkerConfig>,
+    pub db_config: Option<DbConfig>,
+    pub db_schema: Option<DynamicSchema>,
+    pub db_schema_toml: Option<String>,
+    pub db_rules_wasm: Option<Vec<u8>>,
+    pub streams: Vec<StreamRoute>,
+    pub diagnostics: Vec<unsworn_core::Diagnostic>,
+}
+
+/// Source abstraction for loading a `bebox` project from disk or a Cartridge/Sim harness.
+pub trait ProjectSource {
+    fn read_text(&self, path: &str) -> Option<String>;
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>>;
+    fn exists(&self, path: &str) -> bool;
+    fn list(&self, dir: &str) -> Result<Vec<String>, String>;
+    fn env(&self, key: &str) -> Option<String>;
+}
+
+/// In-memory [`ProjectSource`] backed by a map of virtual files and env vars.
+#[derive(Debug, Clone, Default)]
+pub struct MemorySource {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub env: HashMap<String, String>,
+}
+
+impl MemorySource {
+    pub fn with_text(mut self, path: impl Into<String>, content: impl Into<String>) -> Self {
+        self.files.insert(path.into(), content.into().into_bytes());
+        self
+    }
+
+    pub fn with_bytes(mut self, path: impl Into<String>, bytes: Vec<u8>) -> Self {
+        self.files.insert(path.into(), bytes);
+        self
+    }
+
+    pub fn with_env(mut self, key: impl Into<String>, val: impl Into<String>) -> Self {
+        self.env.insert(key.into(), val.into());
+        self
+    }
+}
+
+impl ProjectSource for MemorySource {
+    fn read_text(&self, path: &str) -> Option<String> {
+        let p = normalize_rel(path);
+        self.files
+            .get(&p)
+            .and_then(|b| String::from_utf8(b.clone()).ok())
+    }
+
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let p = normalize_rel(path);
+        self.files.get(&p).cloned()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        let p = normalize_rel(path);
+        self.files.contains_key(&p)
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<String>, String> {
+        let prefix = normalize_rel(dir);
+        let prefix_slash = if prefix.is_empty() || prefix == "." {
+            String::new()
+        } else {
+            format!("{prefix}/")
+        };
+        let mut out = Vec::new();
+        for k in self.files.keys() {
+            if prefix_slash.is_empty() {
+                out.push(k.clone());
+            } else if let Some(rest) = k.strip_prefix(&prefix_slash) {
+                out.push(rest.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    fn env(&self, key: &str) -> Option<String> {
+        self.env.get(key).cloned()
+    }
+}
+
+/// [`ProjectSource`] backed directly by an in-memory [`Cartridge`] (zero disk I/O).
+pub struct CartridgeSource<'a> {
+    cartridge: &'a Cartridge,
+    config_file: String,
+    env: HashMap<String, String>,
+}
+
+impl<'a> CartridgeSource<'a> {
+    pub fn new(cartridge: &'a Cartridge) -> Self {
+        Self {
+            cartridge,
+            config_file: "bebox.toml".to_string(),
+            env: HashMap::new(),
+        }
+    }
+
+    pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+}
+
+impl ProjectSource for CartridgeSource<'_> {
+    fn read_text(&self, path: &str) -> Option<String> {
+        let p = normalize_rel(path);
+        if p == self.config_file {
+            return Some(self.cartridge.config_toml.clone());
+        }
+        if p == "bebox.lock" || p == "dimedb.lock" {
+            return self.cartridge.lock_toml.clone();
+        }
+        self.cartridge
+            .modules
+            .get(&p)
+            .and_then(|b| String::from_utf8(b.clone()).ok())
+    }
+
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        let p = normalize_rel(path);
+        if p == self.config_file {
+            return Some(self.cartridge.config_toml.as_bytes().to_vec());
+        }
+        if p == "bebox.lock" || p == "dimedb.lock" {
+            return self.cartridge.lock_toml.as_ref().map(|s| s.as_bytes().to_vec());
+        }
+        self.cartridge.modules.get(&p).cloned()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        let p = normalize_rel(path);
+        p == self.config_file
+            || ((p == "bebox.lock" || p == "dimedb.lock") && self.cartridge.lock_toml.is_some())
+            || self.cartridge.modules.contains_key(&p)
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<String>, String> {
+        let prefix = normalize_rel(dir);
+        let prefix_slash = if prefix.is_empty() || prefix == "." {
+            String::new()
+        } else {
+            format!("{prefix}/")
+        };
+        let mut out = Vec::new();
+        for k in self.cartridge.modules.keys() {
+            if prefix_slash.is_empty() {
+                out.push(k.clone());
+            } else if let Some(rest) = k.strip_prefix(&prefix_slash) {
+                out.push(rest.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    fn env(&self, key: &str) -> Option<String> {
+        self.env
+            .get(key)
+            .cloned()
+            .or_else(|| std::env::var(key).ok())
+    }
+}
+
+/// Packs a project from any [`ProjectSource`] into a self-contained, versioned [`Cartridge`].
+pub fn pack_cartridge(
+    source: &dyn ProjectSource,
+    config_file: &str,
+    version: u64,
+    created_at_ms: u64,
+) -> Result<Cartridge, String> {
+    let config_toml = source
+        .read_text(config_file)
+        .ok_or_else(|| format!("could not read `{config_file}`"))?;
+    let compiled = compile_project(source, config_file)?;
+    let lock_toml = source
+        .read_text("bebox.lock")
+        .or_else(|| source.read_text("dimedb.lock"));
+
+    let mut files = std::collections::BTreeSet::new();
+    for route in &compiled.unsworn_project.routes {
+        if let project::Action::Handler(h) = &route.action {
+            files.insert(normalize_rel(&h.file));
+        }
+        if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
+            for b in list {
+                files.insert(normalize_rel(&b.file));
+            }
+        }
+        if let Some(unsworn_core::config::OrOff::On(list)) = &route.high.before {
+            for b in list {
+                files.insert(normalize_rel(&b.file));
+            }
+        }
+    }
+    for func in compiled.unsworn_project.functions.values() {
+        files.insert(normalize_rel(&func.handler.file));
+    }
+    if let Some(db_cfg) = &compiled.db_config {
+        if let Some(s) = &db_cfg.schema {
+            files.insert(normalize_rel(s));
+        }
+        if let Some(r) = &db_cfg.rules {
+            files.insert(normalize_rel(r));
+        }
+    }
+
+    let mut modules = BTreeMap::new();
+    for f in files {
+        let bytes = source
+            .read_bytes(&f)
+            .ok_or_else(|| format!("missing cartridge asset `{f}`"))?;
+        modules.insert(f, bytes);
+    }
+
+    Ok(Cartridge {
+        manifest: CartridgeManifest {
+            name: compiled.app.name,
+            version,
+            created_at_ms,
+        },
+        config_toml,
+        lock_toml,
+        modules,
+    })
+}
+
+/// Filesystem-backed [`ProjectSource`] rooted at a project directory.
+pub struct FsSource {
+    root: std::path::PathBuf,
+}
+
+impl FsSource {
+    pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+}
+
+impl ProjectSource for FsSource {
+    fn read_text(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.join(path)).ok()
+    }
+
+    fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.root.join(path)).ok()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.root.join(path).exists()
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<String>, String> {
+        let base = self.root.join(dir);
+        if !base.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        collect_dir(&base, &base, &mut out).map_err(|e| e.to_string())?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn env(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+}
+
+fn collect_dir(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<String>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_dir(root, &path, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_rel(p: &str) -> String {
+    p.trim_start_matches("./").replace('\\', "/")
+}
+
+/// Adapter letting `unsworn_core::compile` read our synthesized `unsworn.toml`
+/// while resolving schemas/route files against the real [`ProjectSource`].
+struct SynthesizedHost<'a> {
+    source: &'a dyn ProjectSource,
+    virtual_config_name: &'a str,
+    virtual_config_toml: &'a str,
+}
+
+impl project::Host for SynthesizedHost<'_> {
+    fn read(&self, path: &str) -> Option<String> {
+        if path == self.virtual_config_name {
+            Some(self.virtual_config_toml.to_string())
+        } else {
+            self.source.read_text(path)
+        }
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        path == self.virtual_config_name || self.source.exists(path)
+    }
+
+    fn list(&self, dir: &str) -> Result<Vec<String>, String> {
+        self.source.list(dir)
+    }
+
+    fn env(&self, key: &str) -> Option<String> {
+        self.source.env(key)
+    }
+}
+
+/// Compiles a unified `bebox.toml` from `source` into an `unsworn-core` [`Project`]
+/// and (when `[db]` is present) a `dimedb` [`DynamicSchema`].
+pub fn compile_project(
+    source: &dyn ProjectSource,
+    config_file: &str,
+) -> Result<CompiledBebox, String> {
+    let raw_src = source
+        .read_text(config_file)
+        .ok_or_else(|| format!("could not read `{config_file}`"))?;
+    let mut table: toml::Table =
+        toml::from_str(&raw_src).map_err(|e| format!("invalid TOML in `{config_file}`: {e}"))?;
+
+    // 1. Extract `[app]`
+    let app: AppConfig = match table.remove("app") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[app]` section: {e}"))?,
+        None => AppConfig {
+            name: "bebox-app".to_string(),
+            version: 1,
+        },
+    };
+
+    // 2. Extract `[[stream]]`, `[admin]`, and `[cluster]`
+    let streams: Vec<StreamRoute> = match table.remove("stream") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[[stream]]` section: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let mut admin: AdminConfig = match table.remove("admin") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[admin]` section: {e}"))?,
+        None => AdminConfig::default(),
+    };
+    if let Some(ref tok) = admin.token {
+        admin.token = Some(resolve_env_template(source, tok)?);
+    }
+
+    let mut cluster: Option<ClusterConfig> = match table.remove("cluster") {
+        Some(v) => Some(
+            v.try_into()
+                .map_err(|e| format!("invalid `[cluster]` section: {e}"))?,
+        ),
+        None => None,
+    };
+    if let Some(ref mut c) = cluster {
+        if let Some(ref tok) = c.auth_token {
+            c.auth_token = Some(resolve_env_template(source, tok)?);
+        }
+        if !is_loopback_addr(&c.listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
+            return Err(format!(
+                "`[cluster].auth_token` is required when listening on non-loopback address `{}`",
+                c.listen
+            ));
+        }
+    }
+
+    let tls: Option<TlsConfig> = match table.remove("tls") {
+        Some(v) => Some(
+            v.try_into()
+                .map_err(|e| format!("invalid `[tls]` section: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let mut workers: BTreeMap<String, WorkerConfig> = match table.remove("workers") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[workers]` section: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    for w in workers.values_mut() {
+        let mut resolved_env = BTreeMap::new();
+        for (k, v) in &w.env {
+            resolved_env.insert(k.clone(), resolve_env_template(source, v)?);
+        }
+        w.env = resolved_env;
+    }
+
+    // 3. Extract `[db]` and synthesize `DynamicSchema`
+    let (db_config, db_schema, db_schema_toml, db_rules_wasm) = match table.remove("db") {
+        Some(db_val) => {
+            let db_table = db_val
+                .as_table()
+                .ok_or_else(|| "`[db]` must be a TOML table".to_string())?
+                .clone();
+            let db_cfg: DbConfig = TomlValue::Table(db_table.clone())
+                .try_into()
+                .map_err(|e| format!("invalid `[db]` config: {e}"))?;
+
+            let schema_toml = if let Some(schema_path) = &db_cfg.schema {
+                source
+                    .read_text(schema_path)
+                    .ok_or_else(|| format!("could not read `[db].schema` at `{schema_path}`"))?
+            } else {
+                synthesize_dimedb_toml(&app, &db_table)?
+            };
+
+            let lock_src = source
+                .read_text("bebox.lock")
+                .or_else(|| source.read_text("dimedb.lock"));
+            let (schema, _tag_lock, _changed) =
+                DynamicSchema::from_toml_with_lock(&schema_toml, lock_src.as_deref())?;
+            schema.validate()?;
+
+            let rules_wasm = match &db_cfg.rules {
+                Some(path) => Some(
+                    source
+                        .read_bytes(path)
+                        .ok_or_else(|| format!("could not read `[db].rules` at `{path}`"))?,
+                ),
+                None => None,
+            };
+
+            (Some(db_cfg), Some(schema), Some(schema_toml), rules_wasm)
+        }
+        None => (None, None, None, None),
+    };
+
+    // 4. Inject virtual in-process runtimes for `.wasm` and `.js` so `unsworn-core`
+    //    accepts in-process polyglot handler references cleanly.
+    let runtimes = table
+        .entry("runtimes")
+        .or_insert_with(|| TomlValue::Table(toml::Table::new()));
+    if let Some(rt_table) = runtimes.as_table_mut() {
+        let claims_ext = |tbl: &toml::Table, ext: &str| {
+            tbl.values().any(|v| {
+                v.get("extensions")
+                    .and_then(TomlValue::as_array)
+                    .is_some_and(|arr| arr.iter().any(|e| e.as_str() == Some(ext)))
+            })
+        };
+        let has_wasm = claims_ext(rt_table, ".wasm");
+        let has_js = claims_ext(rt_table, ".js")
+            || claims_ext(rt_table, ".mjs")
+            || claims_ext(rt_table, ".ts")
+            || claims_ext(rt_table, ".mts");
+        let has_native = claims_ext(rt_table, ".rs");
+        if !has_wasm {
+            let mut t = toml::Table::new();
+            t.insert(
+                "extensions".into(),
+                TomlValue::Array(vec![TomlValue::String(".wasm".into())]),
+            );
+            t.insert(
+                "command".into(),
+                TomlValue::String("bebox-in-process-wasm".into()),
+            );
+            rt_table.insert("bebox_wasm".into(), TomlValue::Table(t));
+        }
+        if !has_js {
+            let mut t = toml::Table::new();
+            t.insert(
+                "extensions".into(),
+                TomlValue::Array(vec![
+                    TomlValue::String(".js".into()),
+                    TomlValue::String(".mjs".into()),
+                    TomlValue::String(".ts".into()),
+                    TomlValue::String(".mts".into()),
+                ]),
+            );
+            t.insert(
+                "command".into(),
+                TomlValue::String("bebox-in-process-js".into()),
+            );
+            rt_table.insert("bebox_js".into(), TomlValue::Table(t));
+        }
+        if !has_native {
+            let mut t = toml::Table::new();
+            t.insert(
+                "extensions".into(),
+                TomlValue::Array(vec![TomlValue::String(".rs".into())]),
+            );
+            t.insert(
+                "command".into(),
+                TomlValue::String("bebox-in-process-native".into()),
+            );
+            rt_table.insert("bebox_native".into(), TomlValue::Table(t));
+        }
+        // Register every Tier 3 `[workers.<name>]` file extension so `unsworn-core`
+        // accepts routes like `handler = "workers/ml.py#predict"` or `.go`/`.rb` files.
+        for (wname, wcfg) in &workers {
+            let exts: Vec<TomlValue> = wcfg
+                .extensions
+                .iter()
+                .filter(|ext| !claims_ext(rt_table, ext))
+                .map(|ext| TomlValue::String(ext.clone()))
+                .collect();
+            if !exts.is_empty() {
+                let mut t = toml::Table::new();
+                t.insert("extensions".into(), TomlValue::Array(exts));
+                t.insert(
+                    "command".into(),
+                    TomlValue::String(format!("bebox-tier3-worker-{wname}")),
+                );
+                rt_table.insert(format!("bebox_worker_{wname}"), TomlValue::Table(t));
+            }
+        }
+    }
+
+    // 5. Serialize synthesized `unsworn.toml` and compile through `unsworn-core`.
+    let unsworn_toml = toml::to_string(&table)
+        .map_err(|e| format!("failed to synthesize unsworn config: {e}"))?;
+
+    let synth_name = "__bebox_unsworn__.toml";
+    let host = SynthesizedHost {
+        source,
+        virtual_config_name: synth_name,
+        virtual_config_toml: &unsworn_toml,
+    };
+    let compiled = project::compile(&host, synth_name);
+    let errors: Vec<String> = compiled
+        .diagnostics
+        .iter()
+        .filter(|d| d.level == unsworn_core::Level::Error)
+        .map(|d| format!("{}: {}", d.location, d.message))
+        .collect();
+
+    let unsworn_project = compiled.project.ok_or_else(|| {
+        if errors.is_empty() {
+            "failed to compile unsworn project".to_string()
+        } else {
+            format!("bebox.toml validation errors:\n  - {}", errors.join("\n  - "))
+        }
+    })?;
+
+    if !errors.is_empty() {
+        return Err(format!(
+            "bebox.toml validation errors:\n  - {}",
+            errors.join("\n  - ")
+        ));
+    }
+
+    Ok(CompiledBebox {
+        app,
+        unsworn_project: Arc::new(unsworn_project),
+        unsworn_toml,
+        admin,
+        cluster,
+        tls,
+        workers,
+        db_config,
+        db_schema,
+        db_schema_toml,
+        db_rules_wasm,
+        streams,
+        diagnostics: compiled.diagnostics,
+    })
+}
+
+/// Checks security policy safety between `old_project` and `new_project` using
+/// `unsworn_core::plan::diff`. Returns `Ok(rendered_diff)` if safe or `allow_looser`
+/// is true; returns `Err(message)` when any rule is loosened or newly opened without
+/// explicit opt-in.
+pub fn check_plan_safety(
+    old_project: &Project,
+    new_project: &Project,
+    allow_looser: bool,
+) -> Result<(usize, usize, String), String> {
+    let old_plan = unsworn_core::plan::Plan::of(old_project);
+    let new_plan = unsworn_core::plan::Plan::of(new_project);
+    let diff = unsworn_core::plan::diff(&old_plan, &new_plan);
+    let looser = diff.looser();
+    let opened = diff.opened();
+    let rendered = diff.render();
+    if (looser > 0 || opened > 0) && !allow_looser {
+        return Err(format!(
+            "deploy rejected by unsworn plan safety gate ({looser} loosened rule(s), {opened} newly opened route(s)); pass --allow-looser to override:\n{rendered}"
+        ));
+    }
+    Ok((looser, opened, rendered))
+}
+
+fn resolve_env_template(source: &dyn ProjectSource, raw: &str) -> Result<String, String> {
+    if let Some(inner) = raw.strip_prefix("{env.").and_then(|s| s.strip_suffix('}')) {
+        source
+            .env(inner)
+            .ok_or_else(|| format!("missing required environment variable `{inner}`"))
+    } else {
+        Ok(raw.to_string())
+    }
+}
+
+fn is_loopback_addr(addr: &str) -> bool {
+    addr.starts_with("127.") || addr.starts_with("localhost:") || addr.starts_with("[::1]:")
+}
+
+fn synthesize_dimedb_toml(app: &AppConfig, db_table: &toml::Table) -> Result<String, String> {
+    let mut out = toml::Table::new();
+    let mut app_tbl = toml::Table::new();
+    app_tbl.insert("name".into(), TomlValue::String(app.name.clone()));
+    app_tbl.insert("version".into(), TomlValue::Integer(app.version as i64));
+    if let Some(p) = db_table.get("preset") {
+        app_tbl.insert("preset".into(), p.clone());
+    }
+    if let Some(ps) = db_table.get("presets") {
+        app_tbl.insert("presets".into(), ps.clone());
+    }
+    out.insert("app".into(), TomlValue::Table(app_tbl));
+
+    for key in ["tables", "commands", "replies"] {
+        if let Some(v) = db_table.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+
+    toml::to_string(&out).map_err(|e| format!("failed to synthesize dimedb schema: {e}"))
+}

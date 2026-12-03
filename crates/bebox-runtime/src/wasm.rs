@@ -1,0 +1,646 @@
+//! Tier 1A in-process WebAssembly handler runtime powered by `wasmtime`.
+//!
+//! Supports both standard `.wasm` bytecode (when feature `wasm-jit` is enabled)
+//! and AOT-precompiled `.cwasm` modules (`BEBOXCW1` header, requiring ONLY
+//! `wasmtime/runtime` with zero Cranelift JIT in production `boxc` binaries!).
+
+#[cfg(feature = "wasm")]
+use std::collections::HashMap;
+use std::sync::Arc;
+#[cfg(feature = "wasm")]
+use std::sync::RwLock;
+
+use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
+#[cfg(feature = "wasm")]
+use bebox_abi::{
+    WASM_GUEST_ALLOC, WASM_GUEST_HANDLE, WASM_HOST_CALL, WASM_HOST_MODULE, dispatch_host_op,
+    pack_ptr_len, unpack_ptr_len,
+};
+#[cfg(feature = "wasm")]
+use serde_json::{Value, json};
+#[cfg(feature = "wasm")]
+use wasmtime::{
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    TypedFunc,
+};
+
+/// Header magic for AOT-precompiled `wasmtime` handler artifacts produced by `boxc`.
+pub const PRECOMPILED_WASM_MAGIC: &[u8; 8] = b"BEBOXCW1";
+
+#[derive(Debug, Clone, Copy)]
+pub struct WasmHandlerConfig {
+    pub consume_fuel: bool,
+    pub fuel_per_request: u64,
+    pub max_memory_bytes: usize,
+}
+
+impl Default for WasmHandlerConfig {
+    fn default() -> Self {
+        Self {
+            consume_fuel: true,
+            fuel_per_request: 50_000_000,
+            max_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+/// Precompiles a `.wasm` module into a native AOT `.cwasm` blob prefixed with
+/// [`PRECOMPILED_WASM_MAGIC`] so production binaries can run without Cranelift JIT.
+#[cfg(feature = "wasm-jit")]
+pub fn precompile_wasm(wasm_bytes: &[u8], config: WasmHandlerConfig) -> Result<Vec<u8>, String> {
+    let mut wt = Config::new();
+    wt.consume_fuel(config.consume_fuel);
+    let engine = Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+    let aot = engine
+        .precompile_module(wasm_bytes)
+        .map_err(|e| format!("AOT Wasm precompile failed: {e}"))?;
+    let mut out = Vec::with_capacity(PRECOMPILED_WASM_MAGIC.len() + aot.len());
+    out.extend_from_slice(PRECOMPILED_WASM_MAGIC);
+    out.extend_from_slice(&aot);
+    Ok(out)
+}
+
+#[cfg(feature = "wasm")]
+struct GuestState {
+    host: Arc<dyn BoxHost>,
+    limits: StoreLimits,
+}
+
+/// Manages compiled Wasm handler modules for fast in-process invocation.
+pub struct WasmHandlerRuntime {
+    #[cfg(feature = "wasm")]
+    engine: Engine,
+    #[cfg(feature = "wasm")]
+    config: WasmHandlerConfig,
+    #[cfg(feature = "wasm")]
+    modules: RwLock<HashMap<String, Module>>,
+}
+
+impl WasmHandlerRuntime {
+    pub fn new(config: WasmHandlerConfig) -> Result<Self, String> {
+        #[cfg(feature = "wasm")]
+        {
+            let mut wt = Config::new();
+            wt.consume_fuel(config.consume_fuel);
+            let engine =
+                Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+            Ok(Self {
+                engine,
+                config,
+                modules: RwLock::new(HashMap::new()),
+            })
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = config;
+            Ok(Self {})
+        }
+    }
+
+    /// Registers a `.wasm` bytecode module or AOT-precompiled `BEBOXCW1` blob.
+    pub fn register_module(&self, path: &str, wasm_bytes: &[u8]) -> Result<(), String> {
+        #[cfg(feature = "wasm")]
+        {
+            let module = if let Some(aot_bytes) = wasm_bytes.strip_prefix(PRECOMPILED_WASM_MAGIC) {
+                // SAFETY: `aot_bytes` were produced by `boxc` using the matching `wasmtime`
+                // version and embedded directly inside this binary's Cartridge.
+                unsafe { Module::deserialize(&self.engine, aot_bytes) }
+                    .map_err(|e| format!("failed to load AOT Wasm handler `{path}`: {e}"))?
+            } else {
+                #[cfg(feature = "wasm-jit")]
+                {
+                    Module::new(&self.engine, wasm_bytes)
+                        .map_err(|e| format!("failed to compile Wasm handler `{path}`: {e}"))?
+                }
+                #[cfg(not(feature = "wasm-jit"))]
+                {
+                    return Err(format!(
+                        "Wasm handler `{path}` is uncompiled bytecode, but this slim binary was built without `wasm-jit` (Cranelift)"
+                    ));
+                }
+            };
+            self.modules
+                .write()
+                .unwrap()
+                .insert(path.to_string(), module);
+            Ok(())
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = wasm_bytes;
+            Err(format!(
+                "cannot load Wasm handler `{path}`: binary was built without `wasm` feature"
+            ))
+        }
+    }
+
+    pub fn has_module(&self, path: &str) -> bool {
+        #[cfg(feature = "wasm")]
+        {
+            self.modules.read().unwrap().contains_key(path)
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = path;
+            false
+        }
+    }
+
+    /// Executes `handler_name` inside the Wasm module at `module_path`.
+    pub fn invoke(
+        &self,
+        module_path: &str,
+        handler_name: &str,
+        req: &HandlerRequest,
+        host: Arc<dyn BoxHost>,
+    ) -> Result<HandlerResponse, String> {
+        #[cfg(feature = "wasm")]
+        {
+            let module = self
+                .modules
+                .read()
+                .unwrap()
+                .get(module_path)
+                .cloned()
+                .ok_or_else(|| format!("Wasm module `{module_path}` not loaded"))?;
+
+            let limits = StoreLimitsBuilder::new()
+                .memory_size(self.config.max_memory_bytes)
+                .build();
+            let mut store = Store::new(&self.engine, GuestState { host, limits });
+            store.limiter(|s| &mut s.limits);
+            if self.config.consume_fuel {
+                store
+                    .set_fuel(self.config.fuel_per_request)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let mut linker = Linker::new(&self.engine);
+            register_wasi_preview1_shims(&mut linker)?;
+            linker
+                .func_wrap(
+                    WASM_HOST_MODULE,
+                    WASM_HOST_CALL,
+                    |mut caller: Caller<'_, GuestState>,
+                     op_ptr: u32,
+                     op_len: u32,
+                     arg_ptr: u32,
+                     arg_len: u32|
+                     -> u64 {
+                        let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
+                        else {
+                            return 0;
+                        };
+                        let op_bytes = read_guest_bytes(&mem, &caller, op_ptr, op_len);
+                        let arg_bytes = read_guest_bytes(&mem, &caller, arg_ptr, arg_len);
+
+                        let response_json = match (op_bytes, arg_bytes) {
+                            (Ok(op_b), Ok(arg_b)) => {
+                                let op = String::from_utf8_lossy(&op_b).to_string();
+                                let arg_val: Value =
+                                    serde_json::from_slice(&arg_b).unwrap_or(Value::Null);
+                                let host_ref = Arc::clone(&caller.data().host);
+                                match dispatch_host_op(host_ref.as_ref(), &op, &arg_val) {
+                                    Ok(v) => json!({ "ok": v }),
+                                    Err(e) => json!({ "err": e }),
+                                }
+                            }
+                            _ => json!({ "err": "invalid guest memory slice in host_call" }),
+                        };
+
+                        let bytes = serde_json::to_vec(&response_json).unwrap_or_default();
+                        write_guest_allocated(&mut caller, &bytes).unwrap_or(0)
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+            let instance = linker
+                .instantiate(&mut store, &module)
+                .map_err(|e| format!("failed to instantiate `{module_path}`: {e}"))?;
+
+            // WASI Preview 1 Reactor modules (e.g. Go `GOOS=wasip1 -buildmode=c-shared`,
+            // TinyGo, WASI libc) export `_initialize` to bootstrap their runtime once.
+            if let Ok(init_fn) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
+                init_fn
+                    .call(&mut store, ())
+                    .map_err(|e| format!("WASI reactor `_initialize` failed in `{module_path}`: {e}"))?;
+            }
+
+            let memory = instance
+                .get_memory(&mut store, "memory")
+                .ok_or_else(|| format!("Wasm handler `{module_path}` missing `memory` export"))?;
+            let alloc: TypedFunc<u32, u32> = instance
+                .get_typed_func(&mut store, WASM_GUEST_ALLOC)
+                .map_err(|e| {
+                    format!("Wasm handler `{module_path}` missing `{WASM_GUEST_ALLOC}`: {e}")
+                })?;
+            let handle: TypedFunc<(u32, u32, u32, u32), u64> = instance
+                .get_typed_func(&mut store, WASM_GUEST_HANDLE)
+                .map_err(|e| {
+                    format!("Wasm handler `{module_path}` missing `{WASM_GUEST_HANDLE}`: {e}")
+                })?;
+
+            let h_bytes = handler_name.as_bytes();
+            let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+
+            let h_ptr = alloc
+                .call(&mut store, h_bytes.len() as u32)
+                .map_err(|e| format!("guest alloc failed: {e}"))?;
+            memory
+                .write(&mut store, h_ptr as usize, h_bytes)
+                .map_err(|e| format!("guest memory write failed: {e}"))?;
+
+            let req_ptr = alloc
+                .call(&mut store, req_bytes.len() as u32)
+                .map_err(|e| format!("guest alloc failed: {e}"))?;
+            memory
+                .write(&mut store, req_ptr as usize, &req_bytes)
+                .map_err(|e| format!("guest memory write failed: {e}"))?;
+
+            let packed = handle
+                .call(
+                    &mut store,
+                    (h_ptr, h_bytes.len() as u32, req_ptr, req_bytes.len() as u32),
+                )
+                .map_err(|e| {
+                    format!("Wasm handler `{module_path}#{handler_name}` trapped: {e}")
+                })?;
+
+            let (out_ptr, out_len) = unpack_ptr_len(packed);
+            let mut out_bytes = vec![0u8; out_len as usize];
+            memory
+                .read(&store, out_ptr as usize, &mut out_bytes)
+                .map_err(|e| format!("failed to read Wasm handler response: {e}"))?;
+
+            serde_json::from_slice(&out_bytes)
+                .map_err(|e| format!("invalid JSON response from Wasm handler: {e}"))
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = (req, host);
+            Err(format!(
+                "cannot invoke `{module_path}#{handler_name}`: binary was built without `wasm` feature"
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "wasm")]
+fn read_guest_bytes(
+    mem: &Memory,
+    caller: &Caller<'_, GuestState>,
+    ptr: u32,
+    len: u32,
+) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; len as usize];
+    mem.read(caller, ptr as usize, &mut buf)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+#[cfg(feature = "wasm")]
+fn write_guest_allocated(caller: &mut Caller<'_, GuestState>, bytes: &[u8]) -> Result<u64, String> {
+    let alloc_fn = caller
+        .get_export(WASM_GUEST_ALLOC)
+        .and_then(|e| e.into_func())
+        .ok_or_else(|| format!("missing `{WASM_GUEST_ALLOC}`"))?;
+    let alloc: TypedFunc<u32, u32> = alloc_fn.typed(&caller).map_err(|e| e.to_string())?;
+    let ptr = alloc
+        .call(&mut *caller, bytes.len() as u32)
+        .map_err(|e| e.to_string())?;
+    let mem = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| "missing `memory`".to_string())?;
+    mem.write(caller, ptr as usize, bytes)
+        .map_err(|e| e.to_string())?;
+    Ok(pack_ptr_len(ptr, bytes.len() as u32))
+}
+
+/// Deterministic WASI Preview 1 host shims wired directly to [`BoxHost`].
+///
+/// Enables standard Go 1.24+ (`GOOS=wasip1 GOARCH=wasm -buildmode=c-shared`),
+/// TinyGo, and WASI C/C++/Zig reactor modules to run in-process inside Wasmtime
+/// while remaining 100% deterministic in `bebox-sim`.
+#[cfg(feature = "wasm")]
+fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), String> {
+    const WASI: &str = "wasi_snapshot_preview1";
+    const EBADF: i32 = 8;
+    const ENOSYS: i32 = 52;
+
+    linker
+        .func_wrap(
+            WASI,
+            "args_sizes_get",
+            |mut c: Caller<'_, GuestState>, argc: u32, argv_buf: u32| -> i32 {
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, argc as usize, &0u32.to_le_bytes());
+                    let _ = m.write(&mut c, argv_buf as usize, &0u32.to_le_bytes());
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "args_get", |_: u32, _: u32| -> i32 { 0 })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "environ_sizes_get",
+            |mut c: Caller<'_, GuestState>, cnt: u32, sz: u32| -> i32 {
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, cnt as usize, &0u32.to_le_bytes());
+                    let _ = m.write(&mut c, sz as usize, &0u32.to_le_bytes());
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "environ_get", |_: u32, _: u32| -> i32 { 0 })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "clock_time_get",
+            |mut c: Caller<'_, GuestState>, _id: u32, _prec: u64, out_ptr: u32| -> i32 {
+                let ns = c.data().host.now_ms().saturating_mul(1_000_000);
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, out_ptr as usize, &ns.to_le_bytes());
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "clock_res_get",
+            |mut c: Caller<'_, GuestState>, _id: u32, out_ptr: u32| -> i32 {
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, out_ptr as usize, &1_000_000u64.to_le_bytes());
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "random_get",
+            |mut c: Caller<'_, GuestState>, buf_ptr: u32, buf_len: u32| -> i32 {
+                let mut out = vec![0u8; buf_len as usize];
+                let mut i = 0;
+                while i < out.len() {
+                    let r = c.data().host.rand_u64().to_le_bytes();
+                    let n = (out.len() - i).min(8);
+                    out[i..i + n].copy_from_slice(&r[..n]);
+                    i += n;
+                }
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, buf_ptr as usize, &out);
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_write",
+            |mut c: Caller<'_, GuestState>,
+             fd: u32,
+             iovs_ptr: u32,
+             iovs_len: u32,
+             nwritten_ptr: u32|
+             -> i32 {
+                let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return EBADF;
+                };
+                let mut total = 0u32;
+                let mut text = Vec::new();
+                for idx in 0..iovs_len {
+                    let mut entry = [0u8; 8];
+                    if m.read(&c, (iovs_ptr + idx * 8) as usize, &mut entry).is_err() {
+                        break;
+                    }
+                    let ptr = u32::from_le_bytes(entry[0..4].try_into().unwrap());
+                    let len = u32::from_le_bytes(entry[4..8].try_into().unwrap());
+                    let mut chunk = vec![0u8; len as usize];
+                    if m.read(&c, ptr as usize, &mut chunk).is_ok() {
+                        total = total.saturating_add(len);
+                        text.extend_from_slice(&chunk);
+                    }
+                }
+                if !text.is_empty() && (fd == 1 || fd == 2) {
+                    let level = if fd == 2 { "warn" } else { "info" };
+                    c.data()
+                        .host
+                        .log(level, String::from_utf8_lossy(&text).trim_end());
+                }
+                let _ = m.write(&mut c, nwritten_ptr as usize, &total.to_le_bytes());
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_read",
+            |mut c: Caller<'_, GuestState>,
+             _fd: u32,
+             _iovs: u32,
+             _iovs_len: u32,
+             nread_ptr: u32|
+             -> i32 {
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, nread_ptr as usize, &0u32.to_le_bytes());
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_fdstat_get",
+            |mut c: Caller<'_, GuestState>, fd: u32, stat_ptr: u32| -> i32 {
+                if fd > 2 {
+                    return EBADF;
+                }
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let mut stat = [0u8; 24];
+                    stat[0] = 2; // filetype = character_device
+                    let _ = m.write(&mut c, stat_ptr as usize, &stat);
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "fd_fdstat_set_flags", |_: u32, _: u32| -> i32 { 0 })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "fd_close", |_: u32| -> i32 { 0 })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "fd_sync", |_: u32| -> i32 { 0 })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_seek",
+            |_: u32, _: i64, _: u32, _: u32| -> i32 { EBADF },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "fd_filestat_get", |_: u32, _: u32| -> i32 { EBADF })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "fd_filestat_set_size", |_: u32, _: u64| -> i32 {
+            EBADF
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_filestat_set_times",
+            |_: u32, _: u64, _: u64, _: u32| -> i32 { EBADF },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "fd_prestat_get", |_: u32, _: u32| -> i32 { EBADF })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_prestat_dir_name",
+            |_: u32, _: u32, _: u32| -> i32 { EBADF },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_readdir",
+            |_: u32, _: u32, _: u32, _: u64, _: u32| -> i32 { EBADF },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_pread",
+            |_: u32, _: u32, _: u32, _: u64, _: u32| -> i32 { EBADF },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "fd_pwrite",
+            |_: u32, _: u32, _: u32, _: u64, _: u32| -> i32 { EBADF },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_open",
+            |_: u32, _: u32, _: u32, _: u32, _: u32, _: u64, _: u64, _: u32, _: u32| -> i32 {
+                ENOSYS
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_filestat_get",
+            |_: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_create_directory",
+            |_: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_remove_directory",
+            |_: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "path_unlink_file", |_: u32, _: u32, _: u32| -> i32 {
+            ENOSYS
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_rename",
+            |_: u32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_readlink",
+            |_: u32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_symlink",
+            |_: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_link",
+            |_: u32, _: u32, _: u32, _: u32, _: u32, _: u32, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "path_filestat_set_times",
+            |_: u32, _: u32, _: u32, _: u32, _: u64, _: u64, _: u32| -> i32 { ENOSYS },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            WASI,
+            "poll_oneoff",
+            |mut c: Caller<'_, GuestState>,
+             _in_ptr: u32,
+             _out_ptr: u32,
+             _nsubs: u32,
+             nevents_ptr: u32|
+             -> i32 {
+                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
+                    let _ = m.write(&mut c, nevents_ptr as usize, &0u32.to_le_bytes());
+                }
+                0
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "sched_yield", || -> i32 { 0 })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "proc_exit", |_code: i32| {})
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "sock_accept", |_: u32, _: u32, _: u32| -> i32 {
+            ENOSYS
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(WASI, "sock_shutdown", |_: u32, _: u32| -> i32 { ENOSYS })
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}

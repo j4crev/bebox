@@ -1,0 +1,15 @@
+{
+  "name": "@bebox/sdk",
+  "version": "0.1.0",
+  "description": "TypeScript and JavaScript SDK for in-process bebox handlers.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  }
+}

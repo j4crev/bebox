@@ -1,0 +1,53 @@
+[package]
+name = "bebox-runtime"
+description = "In-process Wasmtime (Tier 1A), QuickJS-NG (Tier 1B), and unified BeboxEngine host over unsworn-core and dimedb."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls"]
+js = ["dep:rquickjs"]
+ts-compiler = ["js", "dep:oxc"]
+wasm = ["dep:wasmtime"]
+wasm-jit = ["wasm", "wasmtime/cranelift"]
+cluster = ["dep:dimedb-consensus", "bebox-core/cluster", "dimedb-wasm/consensus"]
+tls = [
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:rustls-pemfile",
+    "dep:rcgen",
+    "dep:quinn",
+    "dep:h3",
+    "dep:h3-quinn",
+]
+
+[dependencies]
+bebox-abi = { workspace = true }
+bebox-core = { path = "../bebox-core", default-features = false }
+bytes = { workspace = true }
+dimedb = { workspace = true }
+dimedb-consensus = { workspace = true, optional = true }
+dimedb-wasm = { workspace = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = "0.2"
+oxc = { workspace = true, optional = true }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+rcgen = { version = "0.13", optional = true }
+rquickjs = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+tracing = { workspace = true }
+unsworn-core = { workspace = true }
+unsworn-proto = { workspace = true }
+wasmtime = { version = "51.0.0", default-features = false, features = ["runtime"], optional = true }

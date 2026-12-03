@@ -1,0 +1,279 @@
+//! Whole-backend Deterministic Simulation Testing (`bebox-sim`).
+//!
+//! Runs the entire `bebox` stack—`unsworn-core` router & policies, Tier 1A Wasm
+//! handlers, Tier 1B QuickJS handlers, real `dimedb` WAL/snapshots on [`SimDir`],
+//! `ReadSetCache`, `DurableJournal`, and mocked `[outbound]` HTTP—under a single
+//! `u64` seed and controllable virtual clock with zero real sockets or files.
+
+pub mod cluster;
+pub mod sim_dir;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bebox_abi::{OutboundRequest, OutboundResponse};
+use bebox_core::config::ProjectSource;
+use bebox_runtime::{BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor};
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+pub use cluster::{SimCluster, SimNode};
+pub use sim_dir::SimDir;
+
+/// Controllable deterministic virtual clock.
+pub struct SimClock {
+    now_ms: AtomicU64,
+    start_ms: u64,
+}
+
+impl SimClock {
+    pub fn new(start_ms: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(start_ms),
+            start_ms,
+        }
+    }
+
+    pub fn advance_ms(&self, delta: u64) -> u64 {
+        self.now_ms.fetch_add(delta, Ordering::SeqCst) + delta
+    }
+}
+
+impl BoxClock for SimClock {
+    fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+
+    fn monotonic(&self) -> Duration {
+        let cur = self.now_ms.load(Ordering::SeqCst);
+        Duration::from_millis(cur.saturating_sub(self.start_ms))
+    }
+}
+
+/// Deterministic SplitMix64 PRNG driven by a single `u64` seed.
+pub struct SimRng {
+    state: AtomicU64,
+}
+
+impl SimRng {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            state: AtomicU64::new(seed),
+        }
+    }
+}
+
+impl BoxRng for SimRng {
+    fn next_u64(&self) -> u64 {
+        let mut z = self
+            .state
+            .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::SeqCst)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// Recorded outbound call captured by [`MockOutbound`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordedOutbound {
+    pub service: String,
+    pub url: String,
+    pub method: String,
+    pub path: String,
+    pub injected_headers: BTreeMap<String, String>,
+    pub body: Option<Value>,
+}
+
+type OutboundResponder =
+    Box<dyn Fn(&str, &BTreeMap<String, String>, &OutboundRequest) -> Result<OutboundResponse, String> + Send + Sync>;
+
+/// Deterministic mock `[outbound]` responder with full call recording.
+pub struct MockOutbound {
+    calls: Mutex<Vec<RecordedOutbound>>,
+    responder: Mutex<OutboundResponder>,
+}
+
+impl MockOutbound {
+    pub fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            responder: Mutex::new(Box::new(|_url, _hdrs, req| {
+                Ok(OutboundResponse {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body: json!({
+                        "mock": true,
+                        "service": req.service,
+                        "method": req.method,
+                        "path": req.path,
+                    }),
+                })
+            })),
+        }
+    }
+
+    pub fn set_responder<F>(&self, f: F)
+    where
+        F: Fn(&str, &BTreeMap<String, String>, &OutboundRequest) -> Result<OutboundResponse, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        *self.responder.lock().unwrap() = Box::new(f);
+    }
+
+    pub fn calls(&self) -> Vec<RecordedOutbound> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Default for MockOutbound {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutboundExecutor for MockOutbound {
+    fn execute(
+        &self,
+        service_url: &str,
+        injected_headers: &BTreeMap<String, String>,
+        req: &OutboundRequest,
+    ) -> Result<OutboundResponse, String> {
+        self.calls.lock().unwrap().push(RecordedOutbound {
+            service: req.service.clone(),
+            url: service_url.to_string(),
+            method: req.method.clone(),
+            path: req.path.clone(),
+            injected_headers: injected_headers.clone(),
+            body: req.body.clone(),
+        });
+        let f = self.responder.lock().unwrap();
+        (f)(service_url, injected_headers, req)
+    }
+}
+
+/// One recorded HTTP exchange in the simulation flight recorder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlightRecord {
+    pub now_ms: u64,
+    pub method: String,
+    pub uri: String,
+    pub status: u16,
+    pub body_json: Value,
+    pub steps: Vec<String>,
+}
+
+/// Whole-backend deterministic simulator.
+pub struct SimBox {
+    pub seed: u64,
+    pub engine: Arc<BeboxEngine>,
+    pub clock: Arc<SimClock>,
+    pub rng: Arc<SimRng>,
+    pub outbound: Arc<MockOutbound>,
+    pub dir: SimDir,
+    pub sys_dir: SimDir,
+    transcript: Mutex<Vec<FlightRecord>>,
+}
+
+impl SimBox {
+    /// Boots the full `bebox` stack deterministically from `seed` with zero real I/O.
+    pub fn start(
+        source: &dyn ProjectSource,
+        config_file: &str,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let base_time_ms = 1_700_000_000_000u64.wrapping_add(seed % 1_000_000);
+        let clock = Arc::new(SimClock::new(base_time_ms));
+        let outbound = Arc::new(MockOutbound::new());
+        let dir = SimDir::new(seed);
+        let sys_dir = SimDir::new(seed.wrapping_add(0x5157_E110));
+        Self::start_with_state(source, config_file, seed, dir, sys_dir, clock, outbound)
+    }
+
+    /// Boots a `SimBox` against pre-existing simulated disks, clock, and outbound
+    /// recorder—allowing tests to drop a `SimBox` and restart a brand-new process
+    /// against the exact same WAL/snapshots to verify crash-recovery semantics.
+    pub fn start_with_state(
+        source: &dyn ProjectSource,
+        config_file: &str,
+        seed: u64,
+        dir: SimDir,
+        sys_dir: SimDir,
+        clock: Arc<SimClock>,
+        outbound: Arc<MockOutbound>,
+    ) -> Result<Self, String> {
+        let rng = Arc::new(SimRng::new(seed));
+        let engine = BeboxEngine::start_with_dirs(
+            source,
+            config_file,
+            Some(dir.clone()),
+            Some(sys_dir.clone()),
+            Arc::clone(&clock) as Arc<dyn BoxClock>,
+            Arc::clone(&rng) as Arc<dyn BoxRng>,
+            Arc::clone(&outbound) as Arc<dyn OutboundExecutor>,
+            true,
+        )?;
+
+        Ok(Self {
+            seed,
+            engine,
+            clock,
+            rng,
+            outbound,
+            dir,
+            sys_dir,
+            transcript: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn advance_ms(&self, delta: u64) -> u64 {
+        self.clock.advance_ms(delta)
+    }
+
+    pub async fn send(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> HandledResponse {
+        let mut builder = http::Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            builder = builder.header(*k, *v);
+        }
+        let body_bytes = match body {
+            Some(v) => {
+                builder = builder.header("content-type", "application/json");
+                Bytes::from(serde_json::to_vec(&v).unwrap_or_default())
+            }
+            None => Bytes::new(),
+        };
+        let req = builder.body(body_bytes).unwrap();
+        let resp = self
+            .engine
+            .handle_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await;
+
+        let body_json = serde_json::from_slice(&resp.body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp.body).to_string()));
+        self.transcript.lock().unwrap().push(FlightRecord {
+            now_ms: self.clock.now_ms(),
+            method: method.to_string(),
+            uri: uri.to_string(),
+            status: resp.status.as_u16(),
+            body_json,
+            steps: resp.steps.clone(),
+        });
+        resp
+    }
+
+    pub fn transcript(&self) -> Vec<FlightRecord> {
+        self.transcript.lock().unwrap().clone()
+    }
+}

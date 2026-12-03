@@ -1,0 +1,151 @@
+//! `bebox dev` filesystem live-reload controller.
+//!
+//! Watches `bebox.toml`, handlers (`.ts`, `.js`, `.wasm`, `.py`, `.go`, etc.),
+//! and schema files. On any change, packs a new [`Cartridge`] and hot-swaps the
+//! live [`BeboxEngine`] via `CartridgeOp::Deploy` in milliseconds without
+//! restarting `dimedb`, losing state, or dropping active `[[stream]]` SSE streams.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+use bebox_abi::CartridgeOp;
+use bebox_core::config::{FsSource, pack_cartridge};
+use sha2::{Digest, Sha256};
+
+use crate::engine::{BeboxEngine, DeployReceipt};
+
+/// Snapshot of watched project file digests.
+type FileSnapshot = BTreeMap<String, [u8; 32]>;
+
+/// Result of one live-reload check pass.
+#[derive(Debug)]
+pub enum ReloadOutcome {
+    Unchanged,
+    Reloaded(DeployReceipt),
+    Error(String),
+}
+
+/// Stateful filesystem watcher that hot-swaps Cartridges into a live [`BeboxEngine`].
+pub struct DevReloader {
+    root: PathBuf,
+    config_file: String,
+    engine: Arc<BeboxEngine>,
+    last_snapshot: FileSnapshot,
+}
+
+impl DevReloader {
+    pub fn new(root: impl Into<PathBuf>, config_file: impl Into<String>, engine: Arc<BeboxEngine>) -> Self {
+        let root = root.into();
+        let last_snapshot = scan_project_files(&root);
+        Self {
+            root,
+            config_file: config_file.into(),
+            engine,
+            last_snapshot,
+        }
+    }
+
+    /// Scans the project directory once; if any watched file changed, packs a new
+    /// Cartridge and hot-swaps it into `self.engine` without restarting `dimedb`.
+    pub fn check_once(&mut self) -> ReloadOutcome {
+        let current = scan_project_files(&self.root);
+        if current == self.last_snapshot {
+            return ReloadOutcome::Unchanged;
+        }
+        self.last_snapshot = current;
+
+        let source = FsSource::new(&self.root);
+        let next_ver = self.engine.active_version() + 1;
+        let now_ms = self.engine.clock.now_ms();
+        match pack_cartridge(&source, &self.config_file, next_ver, now_ms)
+            .and_then(|c| self.engine.apply_cartridge_op_checked(0, CartridgeOp::Deploy(c), true))
+        {
+            Ok(receipt) => ReloadOutcome::Reloaded(receipt),
+            Err(e) => ReloadOutcome::Error(e),
+        }
+    }
+
+    /// Spawns a background live-reload task on the Tokio runtime. Returns a stop handle.
+    pub fn spawn(
+        mut self,
+        interval: Duration,
+    ) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                match self.check_once() {
+                    ReloadOutcome::Unchanged => {}
+                    ReloadOutcome::Reloaded(receipt) => {
+                        tracing::info!(
+                            version = receipt.active_version,
+                            compile_us = receipt.compile_us,
+                            "bebox dev hot-swapped cartridge (zero restart, dimedb preserved)"
+                        );
+                    }
+                    ReloadOutcome::Error(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            active_version = self.engine.active_version(),
+                            "bebox dev reload failed; keeping previous healthy cartridge"
+                        );
+                    }
+                }
+            }
+        });
+        stop
+    }
+}
+
+fn scan_project_files(root: &Path) -> FileSnapshot {
+    let mut out = BTreeMap::new();
+    walk_dir(root, root, &mut out);
+    out
+}
+
+fn walk_dir(root: &Path, dir: &Path, out: &mut FileSnapshot) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "dist" | "data" | "node_modules" | "__pycache__"
+        ) || name_str.starts_with('.')
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_dir(root, &path, out);
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if let Ok(bytes) = std::fs::read(&path) {
+                let mut h = Sha256::new();
+                if let Ok(meta) = entry.metadata()
+                    && let Ok(mt) = meta.modified()
+                    && let Ok(dur) = mt.duration_since(UNIX_EPOCH)
+                {
+                    h.update(dur.as_nanos().to_le_bytes());
+                }
+                h.update(&bytes);
+                out.insert(rel, h.finalize().into());
+            }
+        }
+    }
+}

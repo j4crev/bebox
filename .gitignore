@@ -1,0 +1,9 @@
+/target
+**/target
+data/
+dist/
+.bebox/
+*.cartridge
+*.log
+__pycache__/
+*.pyc

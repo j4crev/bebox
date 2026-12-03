@@ -1,0 +1,20 @@
+[package]
+name = "bebox-core"
+description = "Unified bebox.toml compiler (to unsworn-core + dimedb), ReadSetCache, and DurableJournal."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["cluster"]
+cluster = ["dep:dimedb-consensus"]
+
+[dependencies]
+bebox-abi = { workspace = true }
+dimedb = { workspace = true }
+dimedb-consensus = { workspace = true, optional = true }
+dimedb-wasm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+unsworn-core = { workspace = true }

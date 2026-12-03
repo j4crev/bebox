@@ -1,0 +1,78 @@
+[app]
+name = "polyglot-wallet"
+version = 1
+
+[server]
+listen = "127.0.0.1:8080"
+
+[auth.api_key]
+type = "api_key"
+header = "x-api-key"
+keys = ["dev-key", "temp-key"]
+
+[outbound.webhooks]
+url = "https://hooks.example.com"
+methods = ["POST"]
+paths = ["/events/{*rest}"]
+headers = { Authorization = "Bearer top-secret-webhook-token" }
+
+[db]
+dir = "data/polyglot-wallet"
+preset = "ledger"
+
+[[function]]
+name = "audit_risk"
+handler = "handlers/audit.wasm#auditRisk"
+
+[[route]]
+path = "/accounts"
+method = "POST"
+auth = "api_key"
+handler = "handlers/wallet.ts#createAccount"
+
+[[route]]
+path = "/accounts/{id}"
+method = "GET"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+cache = { ttl = "60s", vary = ["x-api-key"] }
+handler = "handlers/wallet.ts#getAccount"
+
+[[route]]
+path = "/accounts/{id}/debit"
+method = "POST"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+handler = "handlers/wallet.ts#debitAccount"
+
+[[route]]
+path = "/accounts/{id}/audit"
+method = "GET"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+handler = "handlers/audit.wasm#auditAccount"
+
+[[route]]
+path = "/accounts/{id}/fast-audit"
+method = "GET"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+cache = { ttl = "60s", vary = ["x-api-key"] }
+handler = "handlers/fast_audit.rs#fast_audit"
+
+[[route]]
+path = "/panic-demo"
+method = "GET"
+auth = "api_key"
+handler = "handlers/fast_audit.rs#panic_demo"
+
+[[route]]
+path = "/limited"
+method = "GET"
+auth = "api_key"
+rate_limit = { requests = 2, per = "10s", key = "header.x-api-key" }
+respond = { status = 200, json = { ok = true } }
+
+[[stream]]
+path = "/events/accounts"
+table = "accounts"

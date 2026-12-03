@@ -1,0 +1,279 @@
+//! Native TLS 1.3 (HTTPS / HTTP/2), ACME (Let's Encrypt) HTTP-01 challenge +
+//! live certificate hot-swapping, and HTTP/3 (QUIC via `quinn` + `h3`) for `bebox`.
+
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+use bebox_core::config::TlsConfig;
+use bytes::{Buf, Bytes};
+use http::StatusCode;
+use quinn::crypto::rustls::QuicServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use tokio_rustls::TlsAcceptor;
+
+use crate::engine::BeboxEngine;
+
+/// Thread-safe ACME HTTP-01 challenge token store (`/.well-known/acme-challenge/{token}`).
+#[derive(Debug, Default, Clone)]
+pub struct AcmeChallengeStore {
+    tokens: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl AcmeChallengeStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an ACME HTTP-01 `token -> key_authorization` pair.
+    pub fn set(&self, token: impl Into<String>, key_auth: impl Into<String>) {
+        self.tokens
+            .write()
+            .unwrap()
+            .insert(token.into(), key_auth.into());
+    }
+
+    /// Removes a completed ACME HTTP-01 token.
+    pub fn remove(&self, token: &str) {
+        self.tokens.write().unwrap().remove(token);
+    }
+
+    /// Looks up the `key_authorization` for an incoming `/.well-known/acme-challenge/{token}` request.
+    pub fn get(&self, token: &str) -> Option<String> {
+        self.tokens.read().unwrap().get(token).cloned()
+    }
+}
+
+/// Live hot-swappable TLS certificate resolver supporting zero-downtime ACME renewals.
+#[derive(Debug)]
+pub struct DynamicCertResolver {
+    active: RwLock<Arc<CertifiedKey>>,
+    cert_pem: RwLock<String>,
+}
+
+impl DynamicCertResolver {
+    pub fn new(key: CertifiedKey, cert_pem: String) -> Self {
+        Self {
+            active: RwLock::new(Arc::new(key)),
+            cert_pem: RwLock::new(cert_pem),
+        }
+    }
+
+    /// Atomically swaps in a newly issued or renewed certificate chain (zero downtime).
+    pub fn swap(&self, new_key: CertifiedKey, new_cert_pem: String) {
+        *self.active.write().unwrap() = Arc::new(new_key);
+        *self.cert_pem.write().unwrap() = new_cert_pem;
+    }
+
+    /// Returns the currently active PEM certificate chain (useful for tests/diagnostics).
+    pub fn active_cert_pem(&self) -> String {
+        self.cert_pem.read().unwrap().clone()
+    }
+}
+
+impl ResolvesServerCert for DynamicCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.active.read().unwrap()))
+    }
+}
+
+/// Built TLS + HTTP/3 + ACME runtime bundle.
+pub struct TlsRuntime {
+    pub acceptor: TlsAcceptor,
+    pub resolver: Arc<DynamicCertResolver>,
+    pub acme_challenges: AcmeChallengeStore,
+    pub quic_server_config: Option<quinn::ServerConfig>,
+    pub cert_der: Vec<u8>,
+}
+
+impl TlsRuntime {
+    /// Initializes TLS 1.3 (ALPN `h2`, `http/1.1`) and optional HTTP/3 (`h3` QUIC)
+    /// from `[tls]` in `bebox.toml`.
+    pub fn from_config(cfg: &TlsConfig) -> Result<Self, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let (certs, key, cert_pem) = load_or_generate_certs(cfg)?;
+        let cert_der = certs
+            .first()
+            .map(|c| c.as_ref().to_vec())
+            .unwrap_or_default();
+
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|e| format!("invalid TLS private key: {e}"))?;
+        let certified = CertifiedKey::new(certs, signing_key);
+        let resolver = Arc::new(DynamicCertResolver::new(certified, cert_pem));
+
+        // 1. TCP HTTPS ServerConfig (ALPN: h2, http/1.1)
+        let mut tls_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+        tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        // 2. UDP HTTP/3 QUIC ServerConfig (ALPN: h3)
+        let quic_server_config = if cfg.http3 {
+            let mut h3_tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
+            h3_tls.max_early_data_size = u32::MAX;
+            h3_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let quic_crypto = QuicServerConfig::try_from(h3_tls)
+                .map_err(|e| format!("failed to build HTTP/3 QUIC crypto config: {e}"))?;
+            Some(quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            acceptor,
+            resolver,
+            acme_challenges: AcmeChallengeStore::new(),
+            quic_server_config,
+            cert_der,
+        })
+    }
+
+    /// Hot-swaps the active TLS certificate from PEM bytes (used by ACME renewal).
+    pub fn swap_pem(&self, cert_pem: &str, key_pem: &str) -> Result<(), String> {
+        let (certs, key) = parse_pem_pair(cert_pem.as_bytes(), key_pem.as_bytes())?;
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|e| format!("invalid renewed private key: {e}"))?;
+        self.resolver
+            .swap(CertifiedKey::new(certs, signing_key), cert_pem.to_string());
+        Ok(())
+    }
+
+    /// Binds a live HTTP/3 (QUIC) UDP endpoint on `addr` and spawns its server loop
+    /// routing requests straight into [`BeboxEngine::handle_request`].
+    pub fn start_http3(
+        &self,
+        addr: SocketAddr,
+        engine: Arc<BeboxEngine>,
+    ) -> Result<quinn::Endpoint, String> {
+        let Some(ref qcfg) = self.quic_server_config else {
+            return Err("HTTP/3 is disabled in `[tls]`".into());
+        };
+        let endpoint = quinn::Endpoint::server(qcfg.clone(), addr)
+            .map_err(|e| format!("failed to bind HTTP/3 UDP socket `{addr}`: {e}"))?;
+        let ep_bg = endpoint.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = ep_bg.accept().await {
+                let eng = Arc::clone(&engine);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let peer_ip = conn.remote_address().ip();
+                    let h3_conn = h3_quinn::Connection::new(conn);
+                    let Ok(mut server) = h3::server::builder().build::<_, Bytes>(h3_conn).await
+                    else {
+                        return;
+                    };
+                    while let Ok(Some(resolver)) = server.accept().await {
+                        let eng_req = Arc::clone(&eng);
+                        tokio::spawn(async move {
+                            let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                return;
+                            };
+                            let mut body_buf = Vec::new();
+                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                body_buf.extend_from_slice(chunk.chunk());
+                                chunk.advance(chunk.remaining());
+                            }
+                            let (parts, _) = req.into_parts();
+                            let full_req = http::Request::from_parts(parts, Bytes::from(body_buf));
+                            let handled = eng_req.handle_request(full_req, peer_ip).await;
+
+                            let mut rb = http::Response::builder()
+                                .status(handled.status)
+                                .header("x-bebox-protocol", "h3");
+                            for (k, v) in &handled.headers {
+                                rb = rb.header(k, v);
+                            }
+                            let resp = rb.body(()).unwrap_or_else(|_| {
+                                http::Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(())
+                                    .unwrap()
+                            });
+                            if stream.send_response(resp).await.is_ok() {
+                                if !handled.body.is_empty() {
+                                    let _ = stream.send_data(handled.body).await;
+                                }
+                                let _ = stream.finish().await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        Ok(endpoint)
+    }
+}
+
+fn load_or_generate_certs(
+    cfg: &TlsConfig,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String), String> {
+    // 1. Explicit static PEM cert/key paths.
+    if let (Some(cert_path), Some(key_path)) = (&cfg.cert, &cfg.key) {
+        let cert_bytes = std::fs::read(cert_path)
+            .map_err(|e| format!("failed to read `[tls].cert` `{cert_path}`: {e}"))?;
+        let key_bytes = std::fs::read(key_path)
+            .map_err(|e| format!("failed to read `[tls].key` `{key_path}`: {e}"))?;
+        let cert_pem = String::from_utf8_lossy(&cert_bytes).into_owned();
+        let (certs, key) = parse_pem_pair(&cert_bytes, &key_bytes)?;
+        return Ok((certs, key, cert_pem));
+    }
+
+    // 2. Cached ACME certificate on disk (`[tls].cache_dir` / `domains`).
+    if !cfg.domains.is_empty() {
+        let cache_dir = cfg.cache_dir.as_deref().unwrap_or("data/acme");
+        let cached_cert = Path::new(cache_dir).join("fullchain.pem");
+        let cached_key = Path::new(cache_dir).join("privkey.pem");
+        if cached_cert.exists() && cached_key.exists() {
+            let cert_bytes = std::fs::read(&cached_cert)
+                .map_err(|e| format!("failed reading cached ACME cert: {e}"))?;
+            let key_bytes = std::fs::read(&cached_key)
+                .map_err(|e| format!("failed reading cached ACME key: {e}"))?;
+            let cert_pem = String::from_utf8_lossy(&cert_bytes).into_owned();
+            let (certs, key) = parse_pem_pair(&cert_bytes, &key_bytes)?;
+            return Ok((certs, key, cert_pem));
+        }
+    }
+
+    // 3. Generate a self-signed certificate for the requested domains (or localhost)
+    //    so TLS/HTTP3 boots immediately while ACME HTTP-01 provisions or in dev mode.
+    let sans = if cfg.domains.is_empty() {
+        vec!["localhost".to_string(), "127.0.0.1".to_string()]
+    } else {
+        cfg.domains.clone()
+    };
+    let generated = rcgen::generate_simple_self_signed(sans)
+        .map_err(|e| format!("failed to generate self-signed TLS certificate: {e}"))?;
+    let cert_pem = generated.cert.pem();
+    let key_pem = generated.key_pair.serialize_pem();
+    let (certs, key) = parse_pem_pair(cert_pem.as_bytes(), key_pem.as_bytes())?;
+    Ok((certs, key, cert_pem))
+}
+
+fn parse_pem_pair(
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let mut cert_reader = BufReader::new(cert_bytes);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid PEM certificate: {e}"))?;
+    if certs.is_empty() {
+        return Err("no certificates found in PEM file".into());
+    }
+    let mut key_reader = BufReader::new(key_bytes);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("invalid PEM private key: {e}"))?
+        .ok_or_else(|| "no private key found in PEM file".to_string())?;
+    Ok((certs, key))
+}

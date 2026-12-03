@@ -1,0 +1,459 @@
+//! `boxc` — Static whole-backend single-binary compiler.
+//!
+//! Synthesizes a slim, self-contained Rust executable crate from `bebox.toml` + handlers:
+//! - Transpiles `.ts`/`.mts` → `.js` at build time (dropping `oxc` from the runtime binary).
+//! - AOT-compiles `.wasm` → `.cwasm` at build time (dropping `cranelift` JIT from the runtime binary).
+//! - Auto-detects the minimal `bebox-runtime` Cargo features (`js`, `wasm`, `cluster`) and
+//!   omits `bebox-sim` completely from production builds.
+//! - Statically compiles every `.rs` Tier 2 native handler with `#![forbid(unsafe_code)]`.
+//! - Emits `[profile.dist]` (`lto = "thin"`, `strip = true`, `opt-level = "s"`, `codegen-units = 1`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use unsworn_core::project::Action;
+
+use crate::config::{ProjectSource, compile_project, pack_cartridge};
+use crate::tier0::{can_fuse_tier0, generate_tier0_db_module};
+
+/// Optional build-time asset optimizers supplied by the `bebox` CLI so `boxc`
+/// strips TypeScript (`oxc`) and AOT-compiles Wasm (`cranelift`) at build time
+/// instead of shipping those compilers inside the production binary.
+#[derive(Default)]
+pub struct BuildOptimizers<'a> {
+    pub transpile_ts: Option<&'a dyn Fn(&str, &str) -> Result<String, String>>,
+    pub precompile_wasm: Option<&'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>>,
+}
+
+/// Metadata about a synthesized standalone native build project.
+#[derive(Debug, Clone)]
+pub struct GeneratedNativeBuild {
+    pub app_name: String,
+    pub crate_dir: PathBuf,
+    pub binary_name: String,
+    pub native_handlers: Vec<(String, String)>,
+    pub enabled_features: Vec<String>,
+    pub embedded_cartridge_bytes: usize,
+    pub precompiled_ts_count: usize,
+    pub precompiled_wasm_count: usize,
+    pub tier0_fused: bool,
+}
+
+/// Generates a slim, self-contained Rust crate at `build_dir` for `bebox build --target native`.
+pub fn generate_native_crate(
+    source: &dyn ProjectSource,
+    config_file: &str,
+    build_dir: &Path,
+    bebox_workspace_root: &Path,
+    optimizers: BuildOptimizers<'_>,
+) -> Result<GeneratedNativeBuild, String> {
+    let compiled = compile_project(source, config_file)?;
+    let mut cartridge = pack_cartridge(source, config_file, 1, 0)?;
+
+    // Discover handler types so we link ONLY the runtime features this app actually uses.
+    let mut native_refs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut needs_js = false;
+    let mut needs_wasm = false;
+
+    let mut inspect_handler = |file: &str, export: Option<&str>| {
+        if file.ends_with(".rs") {
+            let exp = export.unwrap_or("handler").to_string();
+            native_refs.insert((file.to_string(), exp));
+        } else if file.ends_with(".wasm") {
+            needs_wasm = true;
+        } else if file.ends_with(".js")
+            || file.ends_with(".mjs")
+            || file.ends_with(".ts")
+            || file.ends_with(".mts")
+        {
+            needs_js = true;
+        }
+    };
+
+    for route in &compiled.unsworn_project.routes {
+        if let Action::Handler(h) = &route.action {
+            inspect_handler(&h.file, h.name.as_deref());
+        }
+        if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
+            for b in list {
+                inspect_handler(&b.file, b.name.as_deref());
+            }
+        }
+        if let Some(unsworn_core::config::OrOff::On(list)) = &route.high.before {
+            for b in list {
+                inspect_handler(&b.file, b.name.as_deref());
+            }
+        }
+    }
+    for func in compiled.unsworn_project.functions.values() {
+        inspect_handler(&func.handler.file, func.handler.name.as_deref());
+    }
+
+    // Build-time asset optimization:
+    // 1) Strip TypeScript -> precompiled JS (removes `oxc` from runtime binary).
+    // 2) AOT-precompile Wasm -> native `.cwasm` (removes `cranelift` JIT from runtime binary).
+    let mut precompiled_ts_count = 0usize;
+    let mut precompiled_wasm_count = 0usize;
+    let mut needs_ts_fallback = false;
+    let mut needs_wasm_jit_fallback = false;
+
+    let module_keys: Vec<String> = cartridge.modules.keys().cloned().collect();
+    for key in module_keys {
+        if key.ends_with(".ts") || key.ends_with(".mts") {
+            if let Some(transpile) = optimizers.transpile_ts {
+                let raw = cartridge.modules.get(&key).cloned().unwrap_or_default();
+                let ts_src = String::from_utf8(raw)
+                    .map_err(|e| format!("invalid UTF-8 in `{key}`: {e}"))?;
+                let js = transpile(&key, &ts_src)?;
+                let tagged = format!("// bebox:precompiled-js\n{js}");
+                cartridge.modules.insert(key, tagged.into_bytes());
+                precompiled_ts_count += 1;
+            } else {
+                needs_ts_fallback = true;
+            }
+        } else if key.ends_with(".wasm") {
+            if let Some(precompile) = optimizers.precompile_wasm {
+                let raw = cartridge.modules.get(&key).cloned().unwrap_or_default();
+                let aot = precompile(&raw)?;
+                cartridge.modules.insert(key, aot);
+                precompiled_wasm_count += 1;
+            } else {
+                needs_wasm_jit_fallback = true;
+            }
+        }
+    }
+
+    let cartridge_bytes = cartridge.to_bytes()?;
+
+    let mut enabled_features: Vec<String> = Vec::new();
+    if needs_js {
+        enabled_features.push("js".to_string());
+    }
+    if needs_ts_fallback {
+        enabled_features.push("ts-compiler".to_string());
+    }
+    if needs_wasm {
+        enabled_features.push("wasm".to_string());
+    }
+    if needs_wasm_jit_fallback {
+        enabled_features.push("wasm-jit".to_string());
+    }
+    if compiled.cluster.is_some() {
+        enabled_features.push("cluster".to_string());
+    }
+    if compiled.tls.is_some() {
+        enabled_features.push("tls".to_string());
+    }
+
+    // Prepare output directories.
+    let src_dir = build_dir.join("src");
+    let handlers_dir = src_dir.join("handlers");
+    std::fs::create_dir_all(&handlers_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", handlers_dir.display()))?;
+
+    std::fs::write(src_dir.join("embedded.cartridge"), &cartridge_bytes)
+        .map_err(|e| format!("failed to write embedded.cartridge: {e}"))?;
+
+    // Copy each unique `.rs` file with `#![forbid(unsafe_code)]`.
+    let mut file_to_mod: BTreeMap<String, String> = BTreeMap::new();
+    for (file, _) in &native_refs {
+        if file_to_mod.contains_key(file) {
+            continue;
+        }
+        let mod_ident = sanitize_mod_ident(file);
+        let raw_rs = source
+            .read_text(file)
+            .ok_or_else(|| format!("could not read Tier 2 native handler `{file}`"))?;
+        let wrapped = format!(
+            "#![forbid(unsafe_code)]\n// Generated by `boxc` from `{file}`.\n{raw_rs}\n"
+        );
+        std::fs::write(handlers_dir.join(format!("{mod_ident}.rs")), wrapped)
+            .map_err(|e| format!("failed to write handler module `{mod_ident}.rs`: {e}"))?;
+        file_to_mod.insert(file.clone(), mod_ident);
+    }
+
+    let mut mod_rs = String::from("// Auto-generated by `boxc`.\n");
+    for mod_ident in file_to_mod.values() {
+        mod_rs.push_str(&format!("pub mod {mod_ident};\n"));
+    }
+    std::fs::write(handlers_dir.join("mod.rs"), mod_rs)
+        .map_err(|e| format!("failed to write handlers/mod.rs: {e}"))?;
+
+    let mut reg_lines = String::new();
+    let mut native_handlers = Vec::new();
+    for (file, export) in &native_refs {
+        let mod_ident = &file_to_mod[file];
+        let full_ref = format!("{file}#{export}");
+        reg_lines.push_str(&format!(
+            "    engine.native.register(\"{full_ref}\", handlers::{mod_ident}::{export});\n"
+        ));
+        native_handlers.push((file.clone(), export.clone()));
+    }
+
+    let bin_name = sanitize_bin_name(&compiled.app.name);
+    let ws = bebox_workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| bebox_workspace_root.to_path_buf());
+    let ws_str = ws.to_string_lossy().replace('\\', "/");
+
+    let feature_list = enabled_features
+        .iter()
+        .map(|f| format!("\"{f}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let core_feature_list = if compiled.cluster.is_some() {
+        "\"cluster\""
+    } else {
+        ""
+    };
+
+    // Tier 0 fusion: when `[db]` uses declarative rules/presets, compile the schema
+    // straight into native Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>`.
+    let mut tier0_fused = false;
+    if let Some(ref schema) = compiled.db_schema
+        && can_fuse_tier0(schema)
+    {
+        let tier0_src = generate_tier0_db_module(schema)?;
+        std::fs::write(src_dir.join("tier0_db.rs"), tier0_src)
+            .map_err(|e| format!("failed to write tier0_db.rs: {e}"))?;
+        tier0_fused = true;
+    }
+
+    let tier0_mod_decl = if tier0_fused {
+        "pub mod tier0_db;\n"
+    } else {
+        ""
+    };
+
+    let cargo_toml = format!(
+        r#"[package]
+name = "{bin_name}"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[[bin]]
+name = "{bin_name}"
+path = "src/main.rs"
+
+[dependencies]
+bebox-abi = {{ path = "{ws_str}/crates/bebox-abi" }}
+bebox-core = {{ path = "{ws_str}/crates/bebox-core", default-features = false, features = [{core_feature_list}] }}
+bebox-runtime = {{ path = "{ws_str}/crates/bebox-runtime", default-features = false, features = [{feature_list}] }}
+bytes = "1.12.1"
+dimedb = {{ path = "{ws_str}/../dimedb" }}
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = {{ version = "1.13.0", features = ["server", "http1", "http2"] }}
+hyper-util = {{ version = "0.1.21", features = ["server-auto", "server-graceful", "tokio", "http1", "http2", "service"] }}
+serde = {{ version = "1.0.228", features = ["derive"] }}
+serde_json = "1.0.154"
+tokio = {{ version = "1.54.1", features = ["full"] }}
+
+[profile.dev]
+debug = 0
+
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+"#
+    );
+    std::fs::write(build_dir.join("Cargo.toml"), cargo_toml)
+        .map_err(|e| format!("failed to write generated Cargo.toml: {e}"))?;
+
+    let main_rs = format!(
+        r#"//! Slim standalone single-binary backend compiled by `boxc` (`bebox build --target native`).
+//! Links ONLY the features required by this project (`[{feature_list}]`), with zero
+//! `oxc` TypeScript compiler, zero `cranelift` Wasm JIT, and zero `bebox-sim`.
+
+mod handlers;
+{tier0_mod_decl}
+
+use std::convert::Infallible;
+use std::net::{{IpAddr, Ipv4Addr, SocketAddr}};
+use std::sync::Arc;
+
+use bebox_abi::Cartridge;
+use bebox_core::CartridgeSource;
+use bebox_runtime::{{BeboxEngine, HyperOutbound, SystemClock, SystemRng}};
+use bytes::Bytes;
+use http::StatusCode;
+use http_body_util::{{BodyExt, Full}};
+use hyper::service::service_fn;
+use hyper_util::rt::{{TokioExecutor, TokioIo}};
+use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use tokio::net::TcpListener;
+
+const EMBEDDED_CARTRIDGE: &[u8] = include_bytes!("embedded.cartridge");
+
+fn register_native(engine: &BeboxEngine) {{
+{reg_lines}}}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {{
+    let args: Vec<String> = std::env::args().collect();
+    let cartridge = Cartridge::from_bytes(EMBEDDED_CARTRIDGE)?;
+    let source = CartridgeSource::new(&cartridge);
+
+    let outbound = Arc::new(HyperOutbound::new(tokio::runtime::Handle::current()));
+    let engine = BeboxEngine::open_from_source(
+        &source,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        outbound,
+        false,
+    )?;
+    register_native(&engine);
+
+    if args.iter().any(|a| a == "--check") {{
+        let pku = engine.pku.status();
+        println!(
+            "OK: slim standalone `{{}}` v{{}} (routes={{}}, native_handlers={{}}, pku_hw={{}}, pkey={{:?}})",
+            cartridge.manifest.name,
+            cartridge.manifest.version,
+            engine.compiled().unsworn_project.routes.len(),
+            {native_count},
+            pku.hardware_enabled,
+            pku.pkey,
+        );
+        return Ok(());
+    }}
+
+    if args.iter().any(|a| a == "--self-test") {{
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let req_create = http::Request::builder()
+            .method("POST")
+            .uri("/accounts")
+            .header("x-api-key", "dev-key")
+            .header("idempotency-key", "slim-self-test-1")
+            .header("content-type", "application/json")
+            .body(Bytes::from("{{\"account\":42,\"balance\":777}}"))?;
+        let c = engine.handle_request(req_create, ip).await;
+
+        let req_audit = http::Request::builder()
+            .method("GET")
+            .uri("/accounts/42/fast-audit")
+            .header("x-api-key", "dev-key")
+            .body(Bytes::new())?;
+        let g = engine.handle_request(req_audit, ip).await;
+
+        let req_wasm = http::Request::builder()
+            .method("GET")
+            .uri("/accounts/42/audit")
+            .header("x-api-key", "dev-key")
+            .body(Bytes::new())?;
+        let w = engine.handle_request(req_wasm, ip).await;
+
+        println!(
+            "SELF_TEST ts_create={{}} native_audit={{}} aot_wasm_audit={{}} body={{}}",
+            c.status.as_u16(),
+            g.status.as_u16(),
+            w.status.as_u16(),
+            String::from_utf8_lossy(&g.body)
+        );
+        if c.status.as_u16() != 201 || g.status.as_u16() != 200 || w.status.as_u16() != 200 {{
+            std::process::exit(1);
+        }}
+        return Ok(());
+    }}
+
+    let listen_addr = args
+        .windows(2)
+        .find(|w| w[0] == "--listen")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| engine.compiled().unsworn_project.server.listen.clone());
+    let addr: SocketAddr = listen_addr.parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    let pku = engine.pku.status();
+    eprintln!(
+        "bebox standalone `{{}}` listening on {{addr}} (pku_hw={{}})",
+        cartridge.manifest.name, pku.hardware_enabled
+    );
+
+    loop {{
+        let (stream, peer) = listener.accept().await?;
+        let io = TokioIo::new(stream);
+        let eng = Arc::clone(&engine);
+        let peer_ip = peer.ip();
+        tokio::spawn(async move {{
+            let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {{
+                let eng = Arc::clone(&eng);
+                async move {{
+                    let (parts, incoming) = req.into_parts();
+                    let body = incoming
+                        .collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    let handled = eng
+                        .handle_request(http::Request::from_parts(parts, body), peer_ip)
+                        .await;
+                    let mut b = http::Response::builder().status(handled.status);
+                    for (k, v) in &handled.headers {{
+                        b = b.header(k, v);
+                    }}
+                    Ok::<_, Infallible>(b.body(Full::new(handled.body)).unwrap_or_else(|_| {{
+                        http::Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap()
+                    }}))
+                }}
+            }});
+            let _ = ConnBuilder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        }});
+    }}
+}}
+"#,
+        native_count = native_handlers.len(),
+    );
+    std::fs::write(src_dir.join("main.rs"), main_rs)
+        .map_err(|e| format!("failed to write generated main.rs: {e}"))?;
+
+    Ok(GeneratedNativeBuild {
+        app_name: compiled.app.name,
+        crate_dir: build_dir.to_path_buf(),
+        binary_name: bin_name,
+        native_handlers,
+        enabled_features,
+        embedded_cartridge_bytes: cartridge_bytes.len(),
+        precompiled_ts_count,
+        precompiled_wasm_count,
+        tier0_fused,
+    })
+}
+
+fn sanitize_mod_ident(path: &str) -> String {
+    let stem = path
+        .trim_end_matches(".rs")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>();
+    format!("m_{stem}")
+}
+
+fn sanitize_bin_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "bebox-app".to_string()
+    } else {
+        cleaned
+    }
+}
