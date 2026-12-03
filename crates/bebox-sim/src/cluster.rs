@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bebox_abi::CartridgeOp;
 use bebox_core::config::ProjectSource;
+use bebox_runtime::{BeboxEngine, BoxClock};
+use dimedb::ShipBatch;
 use dimedb_consensus::{Message, NodeId, RaftConfig, RaftCore, RaftPayload, Ready, Role};
+use serde_json::{Value, json};
 
 use crate::{SimBox, SimDir};
 
@@ -21,14 +24,18 @@ pub struct SimNode {
     pub box_node: SimBox,
     /// History of `(raft_index, active_version)` applied on this node.
     pub applied_ops: Vec<(u64, u64)>,
+    /// History of Raft indices that applied a `rodedb` `ReplicationFrame` (Single-Cluster Mode).
+    pub applied_store_indices: Vec<u64>,
 }
 
 /// Deterministic multi-node Raft cluster for testing atomic Cartridge deploys,
-/// network partitions, follower catch-up, live shadow testing, and rollback.
+/// Single-Cluster `dimedb` + `rodedb` `MultiCommit` replication, network partitions,
+/// follower catch-up, live shadow testing, and rollback.
 pub struct SimCluster {
     pub nodes: BTreeMap<NodeId, SimNode>,
     in_flight: VecDeque<(NodeId, NodeId, Message)>,
     partitioned: BTreeSet<NodeId>,
+    next_batch_no: u64,
 }
 
 impl SimCluster {
@@ -61,6 +68,7 @@ impl SimCluster {
                     raft,
                     box_node,
                     applied_ops: Vec::new(),
+                    applied_store_indices: Vec::new(),
                 },
             );
         }
@@ -69,6 +77,7 @@ impl SimCluster {
             nodes,
             in_flight: VecDeque::new(),
             partitioned: BTreeSet::new(),
+            next_batch_no: 1,
         };
         cluster.elect_leader()?;
         Ok(cluster)
@@ -150,6 +159,108 @@ impl SimCluster {
         ))
     }
 
+    /// Proposes a standalone `rodedb` SQL mutation on the Raft leader as a
+    /// `ReplicationFrame` inside `RaftPayload::AppBlob`, pumps replication until
+    /// all connected nodes apply it, and returns the committed Raft index.
+    pub fn propose_store_sql(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
+        let leader_id = self
+            .leader_id()
+            .ok_or_else(|| "no active Raft leader".to_string())?;
+        let (_res, frame) = self
+            .nodes
+            .get(&leader_id)
+            .unwrap()
+            .box_node
+            .engine
+            .prepare_store_sql_frame(sql, params)?;
+        let (raft_idx_opt, ready) = self
+            .nodes
+            .get_mut(&leader_id)
+            .unwrap()
+            .raft
+            .propose(RaftPayload::AppBlob(frame))
+            .map_err(|e| format!("raft propose failed: {e}"))?;
+        let raft_idx = raft_idx_opt.ok_or_else(|| "leader refused proposal".to_string())?;
+        self.handle_ready(leader_id, ready)?;
+        self.wait_for_store_commit(raft_idx)?;
+        Ok(raft_idx)
+    }
+
+    /// **Single-Cluster Mode**: atomically proposes BOTH a `dimedb` transactional command
+    /// AND a `rodedb` SQL mutation inside ONE `RaftPayload::MultiCommit` Raft log entry!
+    ///
+    /// Either BOTH engines commit on the quorum at `raft_idx`, or NEITHER commits — zero
+    /// 2PC coordinator, zero split-brain between ledger and relational store.
+    pub fn propose_multi_commit(
+        &mut self,
+        db_cmd: &str,
+        db_req_id: u128,
+        db_args: &Value,
+        store_sql: &str,
+        store_params: &[Value],
+    ) -> Result<u64, String> {
+        let leader_id = self
+            .leader_id()
+            .ok_or_else(|| "no active Raft leader".to_string())?;
+        let (_res, frame) = self
+            .nodes
+            .get(&leader_id)
+            .unwrap()
+            .box_node
+            .engine
+            .prepare_store_sql_frame(store_sql, store_params)?;
+
+        let cmd_bytes = serde_json::to_vec(&json!({
+            "command": db_cmd,
+            "request_id": db_req_id.to_string(),
+            "args": db_args,
+        }))
+        .map_err(|e| format!("failed to encode MultiCommit db command: {e}"))?;
+        let now_ms = self.nodes.get(&leader_id).unwrap().box_node.clock.now_ms();
+        let batch_no = self.next_batch_no;
+        self.next_batch_no += 1;
+
+        let batch = ShipBatch {
+            first_seq: batch_no,
+            count: 1,
+            time_ms: now_ms,
+            payload: cmd_bytes,
+        };
+
+        let (raft_idx_opt, ready) = self
+            .nodes
+            .get_mut(&leader_id)
+            .unwrap()
+            .raft
+            .propose(RaftPayload::MultiCommit {
+                batch,
+                app_blob: frame,
+            })
+            .map_err(|e| format!("raft MultiCommit propose failed: {e}"))?;
+        let raft_idx = raft_idx_opt.ok_or_else(|| "leader refused MultiCommit".to_string())?;
+        self.handle_ready(leader_id, ready)?;
+        self.wait_for_store_commit(raft_idx)?;
+        Ok(raft_idx)
+    }
+
+    fn wait_for_store_commit(&mut self, raft_idx: u64) -> Result<(), String> {
+        for _ in 0..50 {
+            self.deliver_all()?;
+            self.tick_all()?;
+            self.deliver_all()?;
+            let all_connected_applied = self.nodes.values().all(|n| {
+                self.partitioned.contains(&n.id)
+                    || n.applied_store_indices.contains(&raft_idx)
+            });
+            if all_connected_applied {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "store/MultiCommit at raft_index={raft_idx} did not commit across connected nodes"
+        ))
+    }
+
     /// Pumps `rounds` of Raft heartbeats + RPC delivery (used after [`Self::heal`] so
     /// partitioned followers catch up and apply any missed Cartridge deploys).
     pub fn pump(&mut self, rounds: usize) -> Result<(), String> {
@@ -198,9 +309,56 @@ impl SimCluster {
         if !ready.committed.is_empty() {
             let node = self.nodes.get_mut(&node_id).unwrap();
             for entry in ready.committed {
-                if let RaftPayload::AppBlob(bytes) = entry.payload {
-                    let receipt = node.box_node.engine.apply_raft_blob(entry.index, &bytes)?;
-                    node.applied_ops.push((entry.index, receipt.active_version));
+                match entry.payload {
+                    RaftPayload::AppBlob(bytes) => {
+                        if BeboxEngine::is_store_raft_blob(&bytes) {
+                            node.box_node
+                                .engine
+                                .apply_store_raft_frame(entry.index, &bytes)?;
+                            node.applied_store_indices.push(entry.index);
+                        } else {
+                            let receipt =
+                                node.box_node.engine.apply_raft_blob(entry.index, &bytes)?;
+                            node.applied_ops.push((entry.index, receipt.active_version));
+                        }
+                    }
+                    RaftPayload::MultiCommit { batch, app_blob } => {
+                        // Single-Cluster Mode: apply BOTH `dimedb` commands AND `rodedb`
+                        // `ReplicationFrame` atomically at the same Raft log index!
+                        if let Some(ref db) = node.box_node.engine.db
+                            && !batch.payload.is_empty()
+                        {
+                            let v: Value = serde_json::from_slice(&batch.payload).map_err(|e| {
+                                format!("invalid MultiCommit db command JSON: {e}")
+                            })?;
+                            let name = v
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| "missing MultiCommit command name".to_string())?;
+                            let req_id: u128 = v
+                                .get("request_id")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(entry.index as u128);
+                            let args = v.get("args").unwrap_or(&Value::Null);
+                            db.call_json(name, req_id, args)?;
+                        }
+                        if !app_blob.is_empty() {
+                            if BeboxEngine::is_store_raft_blob(&app_blob) {
+                                node.box_node
+                                    .engine
+                                    .apply_store_raft_frame(entry.index, &app_blob)?;
+                                node.applied_store_indices.push(entry.index);
+                            } else {
+                                let receipt = node
+                                    .box_node
+                                    .engine
+                                    .apply_raft_blob(entry.index, &app_blob)?;
+                                node.applied_ops.push((entry.index, receipt.active_version));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

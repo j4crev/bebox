@@ -36,6 +36,8 @@ struct DepState {
     scan_deps: HashMap<String, HashSet<String>>,
     /// Reverse index: `cache_key` -> `(read_seq, ReadSet)`.
     entry_deps: HashMap<String, (u64, ReadSet)>,
+    /// Cache keys that depend on `[store]` (`rodedb`) point keys or `StoreRangeDep`s.
+    store_dep_entries: HashSet<String>,
     /// Highest committed `dimedb` `seq` observed per `(table, key)` on the change feed.
     row_last_seq: HashMap<ReadKey, u64>,
     /// Highest committed `dimedb` `seq` observed per `table` on the change feed.
@@ -209,6 +211,9 @@ impl ReadSetCache {
                         .or_default()
                         .insert(key.clone());
                 }
+                if !deps.store_keys.is_empty() || !deps.store_ranges.is_empty() {
+                    st.store_dep_entries.insert(key.clone());
+                }
                 st.entry_deps.insert(key.clone(), (read_seq, deps));
             }
             self.dep_count.store(st.entry_deps.len(), Ordering::Release);
@@ -267,6 +272,55 @@ impl ReadSetCache {
             }
             if evicted.is_empty() {
                 return 0;
+            }
+            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
+            evicted
+        };
+
+        let mut removed = 0usize;
+        for key in &doomed {
+            if self.shards[shard_index(key)]
+                .entries
+                .write()
+                .unwrap()
+                .remove(key)
+                .is_some()
+            {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.entry_count.fetch_sub(removed, Ordering::Release);
+        }
+        let count = doomed.len();
+        self.invalidations.fetch_add(count as u64, Ordering::Relaxed);
+        count
+    }
+
+    /// Surgically evicts cached HTTP responses whose `rodedb` `ReadSet` (`store_keys`
+    /// or `StoreRangeDep` intervals) intersects `touched_raw_keys`.
+    pub fn invalidate_store_change(&self, touched_raw_keys: &[Vec<u8>]) -> usize {
+        if touched_raw_keys.is_empty() || self.dep_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let doomed: Vec<String> = {
+            let mut st = self.deps.lock().unwrap();
+            if st.store_dep_entries.is_empty() {
+                return 0;
+            }
+            let mut evicted = Vec::new();
+            for cache_key in &st.store_dep_entries {
+                if let Some((_, rs)) = st.entry_deps.get(cache_key)
+                    && rs.intersects_store_keys(touched_raw_keys)
+                {
+                    evicted.push(cache_key.clone());
+                }
+            }
+            if evicted.is_empty() {
+                return 0;
+            }
+            for k in &evicted {
+                Self::remove_deps_locked(&mut st, k);
             }
             self.dep_count.store(st.entry_deps.len(), Ordering::Release);
             evicted
@@ -398,6 +452,7 @@ impl ReadSetCache {
                     }
                 }
             }
+            st.store_dep_entries.remove(cache_key);
         }
     }
 }

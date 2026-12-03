@@ -334,6 +334,25 @@ fn build_module_init_script(transformed: &str) -> String {
     call: (command, requestId, args) => hostCall("db.call", {{ command, request_id: requestId, args: args || {{}} }}),
     lookup: (requestId) => hostCall("db.lookup", {{ request_id: requestId }}),
   }};
+  const storeApi = {{
+    query: (sql, params) => hostCall("store.query", {{ sql: String(sql), params: params || [] }}),
+    exec: (sql, params) => hostCall("store.exec", {{ sql: String(sql), params: params || [] }}),
+    tx: (fn) => {{
+      const txId = hostCall("store.tx.begin", {{}});
+      const txHandle = {{
+        query: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+        exec: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+      }};
+      try {{
+        const out = fn(txHandle);
+        hostCall("store.tx.commit", {{ tx_id: txId }});
+        return out;
+      }} catch (e) {{
+        try {{ hostCall("store.tx.rollback", {{ tx_id: txId }}); }} catch (_) {{}}
+        throw e;
+      }}
+    }},
+  }};
   const fetchFn = (service, method, path, opts) => {{
     const o = opts || {{}};
     return hostCall("fetch", {{
@@ -384,6 +403,7 @@ fn build_module_init_script(transformed: &str) -> String {
       rand: randFn,
       log: logFn,
       db: dbApi,
+      store: storeApi,
       fetch: fetchFn,
       call: callFn,
       journal: (step, stepFn) => {{

@@ -796,45 +796,71 @@ fn serve_sse(
         })
     });
 
-    let mut rx = engine.subscribe_changes();
     let (tx, rx_frames) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
 
-    tokio::spawn(async move {
-        let _ = tx
-            .send(Ok(Frame::data(Bytes::from_static(
-                b": bebox-stream connected\n\n",
-            ))))
-            .await;
-        while let Ok(ev) = rx.recv().await {
-            let matching: Vec<_> = ev
-                .changes
-                .iter()
-                .filter(|c| {
-                    let table_ok = stream_cfg.table == "*" || c.table == stream_cfg.table;
-                    let key_ok = match &filter_key {
-                        None => true,
-                        Some(fk) => {
-                            c.key.as_str() == Some(fk.as_str())
-                                || c.key.to_string() == *fk
-                        }
-                    };
-                    table_ok && key_ok
-                })
-                .collect();
-            if matching.is_empty() {
-                continue;
+    if let Some(store_table) = stream_cfg.store_table.clone() {
+        let mut rx = engine.subscribe_store_changes();
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(
+                    b": bebox-store-stream connected\n\n",
+                ))))
+                .await;
+            while let Ok(ev) = rx.recv().await {
+                if store_table != "*" && ev.table != store_table {
+                    continue;
+                }
+                let payload = serde_json::json!({
+                    "seq": ev.seq,
+                    "table": ev.table,
+                    "kind": ev.kind,
+                    "row": ev.row,
+                });
+                let line = format!("event: change\ndata: {payload}\n\n");
+                if tx.send(Ok(Frame::data(Bytes::from(line)))).await.is_err() {
+                    break;
+                }
             }
-            let payload = serde_json::json!({
-                "seq": ev.seq,
-                "now_ms": ev.now_ms,
-                "changes": matching,
-            });
-            let line = format!("event: change\ndata: {payload}\n\n");
-            if tx.send(Ok(Frame::data(Bytes::from(line)))).await.is_err() {
-                break;
+        });
+    } else {
+        let mut rx = engine.subscribe_changes();
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(Frame::data(Bytes::from_static(
+                    b": bebox-stream connected\n\n",
+                ))))
+                .await;
+            while let Ok(ev) = rx.recv().await {
+                let matching: Vec<_> = ev
+                    .changes
+                    .iter()
+                    .filter(|c| {
+                        let table_ok = stream_cfg.table == "*" || c.table == stream_cfg.table;
+                        let key_ok = match &filter_key {
+                            None => true,
+                            Some(fk) => {
+                                c.key.as_str() == Some(fk.as_str())
+                                    || c.key.to_string() == *fk
+                            }
+                        };
+                        table_ok && key_ok
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    continue;
+                }
+                let payload = serde_json::json!({
+                    "seq": ev.seq,
+                    "now_ms": ev.now_ms,
+                    "changes": matching,
+                });
+                let line = format!("event: change\ndata: {payload}\n\n");
+                if tx.send(Ok(Frame::data(Bytes::from(line)))).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
     let stream = ReceiverStream(rx_frames);
     http::Response::builder()

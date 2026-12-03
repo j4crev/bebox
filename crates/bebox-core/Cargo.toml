@@ -14,6 +14,7 @@ bebox-abi = { workspace = true }
 dimedb = { workspace = true }
 dimedb-consensus = { workspace = true, optional = true }
 dimedb-wasm = { workspace = true }
+rodedb = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }

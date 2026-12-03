@@ -54,13 +54,68 @@ fn default_db_dir() -> String {
     "data/dimedb".to_string()
 }
 
+/// Declarative `dimedb` → `rodedb` change-feed projection (`[[store.projection]]`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StoreProjectionConfig {
+    /// Source `dimedb` table name whose committed row mutations are projected.
+    pub from_db_table: String,
+    /// Target `rodedb` table name to upsert/delete projected rows into.
+    pub into_table: String,
+    /// Primary-key column name in `into_table` receiving the `dimedb` row key (default: `"id"`).
+    #[serde(default = "default_proj_key_col")]
+    pub key_column: String,
+    /// JSONB column name in `into_table` receiving the full `dimedb` row document (default: `"data"`).
+    #[serde(default = "default_proj_row_col")]
+    pub row_column: String,
+}
+
+fn default_proj_key_col() -> String {
+    "id".to_string()
+}
+
+fn default_proj_row_col() -> String {
+    "data".to_string()
+}
+
+/// `[store]` section of `bebox.toml` configuring the embedded `rodedb` general-purpose store.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StoreConfig {
+    /// Local storage directory for `rodedb` paged data & WAL files.
+    #[serde(default = "default_store_dir")]
+    pub dir: String,
+    /// Optional path to a `.sql` schema script (`CREATE TABLE`, `CREATE INDEX`, etc.).
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// Optional inline SQL DDL script (`CREATE TABLE ...; CREATE INDEX ...;`).
+    #[serde(default)]
+    pub schema_sql: Option<String>,
+    /// SIEVE page buffer pool budget in MiB (default: 64 MiB).
+    #[serde(default = "default_store_memory_mb")]
+    pub memory_limit_mb: usize,
+    /// Declarative `dimedb` → `rodedb` live projections (`[[store.projection]]`).
+    #[serde(default, alias = "projection")]
+    pub projections: Vec<StoreProjectionConfig>,
+}
+
+fn default_store_dir() -> String {
+    "data/rodedb".to_string()
+}
+
+fn default_store_memory_mb() -> usize {
+    64
+}
+
 /// Declarative reactive SSE stream (`[[stream]]` in `bebox.toml`) fed directly
-/// by `dimedb`'s in-process change feed.
+/// by `dimedb`'s or `rodedb`'s in-process change feed.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StreamRoute {
     pub path: String,
-    /// Table name to subscribe to (or `"*"` for all tables).
+    /// `dimedb` table name to subscribe to (or `"*"` for all tables).
+    #[serde(default)]
     pub table: String,
+    /// Optional `rodedb` `[store]` table name to subscribe to.
+    #[serde(default)]
+    pub store_table: Option<String>,
     /// Optional auth scheme name (matching `[auth.<name>]` in `bebox.toml`, or `"none"`).
     #[serde(default)]
     pub auth: Option<String>,
@@ -228,6 +283,8 @@ pub struct CompiledBebox {
     pub db_schema: Option<DynamicSchema>,
     pub db_schema_toml: Option<String>,
     pub db_rules_wasm: Option<Vec<u8>>,
+    pub store_config: Option<StoreConfig>,
+    pub store_schema_sql: Option<String>,
     pub streams: Vec<StreamRoute>,
     pub diagnostics: Vec<unsworn_core::Diagnostic>,
 }
@@ -462,6 +519,11 @@ pub fn pack_cartridge(
             files.insert(normalize_rel(r));
         }
     }
+    if let Some(store_cfg) = &compiled.store_config {
+        if let Some(s) = &store_cfg.schema {
+            files.insert(normalize_rel(s));
+        }
+    }
 
     let mut modules = BTreeMap::new();
     for f in files {
@@ -617,6 +679,32 @@ fn compile_project_inner(
             name: "bebox-app".to_string(),
             version: 1,
         },
+    };
+
+    // 1b. Extract `[store]` (`rodedb` general-purpose store) and validate its SQL schema offline!
+    let (store_config, store_schema_sql) = match table.remove("store") {
+        Some(v) => {
+            let cfg: StoreConfig = v
+                .try_into()
+                .map_err(|e| format!("invalid `[store]` section: {e}"))?;
+            let schema_sql = if let Some(ref sql) = cfg.schema_sql {
+                Some(sql.clone())
+            } else if let Some(ref path) = cfg.schema {
+                let text = source
+                    .read_text(path)
+                    .ok_or_else(|| format!("could not read `[store].schema` file `{path}`"))?;
+                Some(text)
+            } else {
+                None
+            };
+            if let Some(ref sql) = schema_sql {
+                // Static build-time schema verification via `rodedb::catalog_from_sql`!
+                rodedb::catalog_from_sql(sql)
+                    .map_err(|e| format!("invalid `[store]` SQL schema: {e}"))?;
+            }
+            (Some(cfg), schema_sql)
+        }
+        None => (None, None),
     };
 
     // 2. Extract `[[stream]]`, `[admin]`, and `[cluster]`
@@ -848,6 +936,8 @@ fn compile_project_inner(
         db_schema,
         db_schema_toml,
         db_rules_wasm,
+        store_config,
+        store_schema_sql,
         streams,
         diagnostics: compiled.diagnostics,
     })

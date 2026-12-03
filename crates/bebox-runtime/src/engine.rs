@@ -43,6 +43,7 @@ use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
 use crate::static_files::{StaticAssetSource, serve_static_asset};
+use crate::store_bridge::{AppStore, AppTx, StoreStreamEvent, merge_rode_read_set};
 use crate::wasm::{WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
 
@@ -589,6 +590,7 @@ pub struct BeboxEngine {
     gen_write_lock: Mutex<()>,
     keys: Arc<KeyCache>,
     pub db: Option<AppDb>,
+    pub store: Option<Arc<AppStore>>,
     pub system_db: Arc<SystemDb>,
     pub cache: Arc<ReadSetCache>,
     pub journal: Arc<DurableJournal>,
@@ -599,6 +601,7 @@ pub struct BeboxEngine {
     pub outbound: Arc<dyn OutboundExecutor>,
     shadow_reports: Mutex<Vec<ShadowReport>>,
     change_tx: broadcast::Sender<DynamicChangeEvent>,
+    store_change_tx: broadcast::Sender<StoreStreamEvent>,
     req_seq: AtomicU64,
     dev: bool,
 }
@@ -612,6 +615,39 @@ impl BeboxEngine {
         config_file: &str,
         db_dir: Option<D>,
         sys_dir: Option<S>,
+        clock: Arc<dyn BoxClock>,
+        rng: Arc<dyn BoxRng>,
+        outbound: Arc<dyn OutboundExecutor>,
+        dev: bool,
+    ) -> Result<Arc<Self>, String>
+    where
+        D: Dir + Clone + Send + Sync + 'static,
+        D::File: Send,
+        S: Dir + Clone + Send + Sync + 'static,
+        S::File: Send,
+    {
+        Self::start_with_dirs_and_store(
+            source,
+            config_file,
+            db_dir,
+            sys_dir,
+            None,
+            clock,
+            rng,
+            outbound,
+            dev,
+        )
+    }
+
+    /// Builds a [`BeboxEngine`] with custom [`Dir`] backends AND an optional
+    /// pre-opened [`AppStore`] (`rodedb`, e.g. `AppStore::open_sim` in `bebox-sim`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_dirs_and_store<D, S>(
+        source: &dyn ProjectSource,
+        config_file: &str,
+        db_dir: Option<D>,
+        sys_dir: Option<S>,
+        store_override: Option<Arc<AppStore>>,
         clock: Arc<dyn BoxClock>,
         rng: Arc<dyn BoxRng>,
         outbound: Arc<dyn OutboundExecutor>,
@@ -672,10 +708,63 @@ impl BeboxEngine {
             _ => None,
         };
 
-        Self::from_parts(
+        if let Some(store) = store_override {
+            Self::from_parts_with_store(
+                source,
+                config_file,
+                db,
+                Some(store),
+                system_db,
+                clock,
+                rng,
+                outbound,
+                dev,
+            )
+        } else {
+            Self::from_parts(
+                source,
+                config_file,
+                db,
+                system_db,
+                clock,
+                rng,
+                outbound,
+                dev,
+            )
+        }
+    }
+
+    /// Builds a [`BeboxEngine`] from pre-opened [`AppDb`] and [`SystemDb`] handles
+    /// (opening a file-backed `[store]` `rodedb` automatically if declared in `bebox.toml`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        source: &dyn ProjectSource,
+        config_file: &str,
+        db: Option<AppDb>,
+        system_db: Arc<SystemDb>,
+        clock: Arc<dyn BoxClock>,
+        rng: Arc<dyn BoxRng>,
+        outbound: Arc<dyn OutboundExecutor>,
+        dev: bool,
+    ) -> Result<Arc<Self>, String> {
+        let compiled = compile_project(source, config_file)?;
+        let store = match &compiled.store_config {
+            Some(scfg) => {
+                std::fs::create_dir_all(&scfg.dir)
+                    .map_err(|e| format!("failed to create store dir `{}`: {e}", scfg.dir))?;
+                Some(Arc::new(AppStore::open_file(
+                    &scfg.dir,
+                    scfg.memory_limit_mb,
+                    compiled.store_schema_sql.as_deref(),
+                )?))
+            }
+            None => None,
+        };
+        Self::from_parts_with_store(
             source,
             config_file,
             db,
+            store,
             system_db,
             clock,
             rng,
@@ -684,14 +773,14 @@ impl BeboxEngine {
         )
     }
 
-    /// Builds a [`BeboxEngine`] from pre-opened [`AppDb`] and [`SystemDb`] handles
-    /// (used by single-node `start_with_dirs`, `boxc` fused Tier 0 builds, and
-    /// clustered `BeboxClusterNode::start_node`).
+    /// Builds a [`BeboxEngine`] from pre-opened [`AppDb`], optional [`AppStore`] (`rodedb`),
+    /// and [`SystemDb`] handles (used by `from_parts`, `bebox-sim`, and Single-Cluster Mode).
     #[allow(clippy::too_many_arguments)]
-    pub fn from_parts(
+    pub fn from_parts_with_store(
         source: &dyn ProjectSource,
         config_file: &str,
         db: Option<AppDb>,
+        store: Option<Arc<AppStore>>,
         system_db: Arc<SystemDb>,
         clock: Arc<dyn BoxClock>,
         rng: Arc<dyn BoxRng>,
@@ -715,6 +804,45 @@ impl BeboxEngine {
         let (change_tx, _) = broadcast::channel(1024);
         if let Some(ref app_db) = db {
             app_db.start_change_feed(Arc::clone(&cache), change_tx.clone())?;
+        }
+
+        // Wire `rodedb`'s live change feed directly into `ReadSetCache::invalidate_store_change`
+        // AND `[[stream]]` SSE (`store_table`).
+        let (store_change_tx, _) = broadcast::channel(1024);
+        if let Some(ref app_store) = store {
+            app_store.start_change_feed(Arc::clone(&cache), store_change_tx.clone())?;
+
+            // Wire declarative `[[store.projection]]` (`dimedb` -> `rodedb` with transactional watermark).
+            if let Some(ref scfg) = compiled.store_config
+                && !scfg.projections.is_empty()
+                && db.is_some()
+            {
+                let mut rx = change_tx.subscribe();
+                let proj_store = Arc::clone(app_store);
+                let projections = scfg.projections.clone();
+                std::thread::Builder::new()
+                    .name("bebox-store-projector".into())
+                    .spawn(move || {
+                        loop {
+                            match rx.blocking_recv() {
+                                Ok(ev) => {
+                                    if let Err(e) =
+                                        proj_store.apply_dimedb_projection(&projections, &ev)
+                                    {
+                                        tracing::warn!(
+                                            seq = ev.seq,
+                                            error = %e,
+                                            "dimedb -> rodedb projection failed"
+                                        );
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    })
+                    .map_err(|e| format!("failed to spawn store projector thread: {e}"))?;
+            }
         }
 
         // Store all declared `[outbound.*]` credential headers inside the hardware
@@ -757,6 +885,7 @@ impl BeboxEngine {
             gen_write_lock: Mutex::new(()),
             keys,
             db,
+            store,
             system_db,
             cache,
             journal,
@@ -767,9 +896,43 @@ impl BeboxEngine {
             outbound,
             shadow_reports: Mutex::new(Vec::new()),
             change_tx,
+            store_change_tx,
             req_seq: AtomicU64::new(1),
             dev,
         }))
+    }
+
+    /// Subscribes to live `[store]` (`rodedb`) change events for `[[stream]]` SSE routes.
+    pub fn subscribe_store_changes(&self) -> broadcast::Receiver<StoreStreamEvent> {
+        self.store_change_tx.subscribe()
+    }
+
+    /// Returns true if a Raft `AppBlob` payload is a `rodedb` `ReplicationFrame`.
+    pub fn is_store_raft_blob(bytes: &[u8]) -> bool {
+        bytes.starts_with(b"RODERP01")
+    }
+
+    /// Applies a Raft-replicated `rodedb` `ReplicationFrame` atomically at `raft_index`
+    /// (Single-Cluster Mode).
+    pub fn apply_store_raft_frame(&self, raft_index: u64, frame: &[u8]) -> Result<u64, String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| "no [store] configured in bebox.toml".to_string())?;
+        store.apply_replication_frame(raft_index, frame)
+    }
+
+    /// Prepares a deterministic `rodedb` `ReplicationFrame` for a SQL mutation (Single-Cluster Mode).
+    pub fn prepare_store_sql_frame(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(Value, Vec<u8>), String> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| "no [store] configured in bebox.toml".to_string())?;
+        store.prepare_sql_frame(sql, params)
     }
 
     /// Convenience wrapper when both `db_dir` and `sys_dir` are opened on disk.
@@ -1170,8 +1333,12 @@ impl BeboxEngine {
             Arc::clone(active_slot)
         };
 
-        // Keep a copy of read-only requests ONLY when live shadow execution is active.
-        let shadow_pair = if !is_mutating && let Some(ref sh_slot) = snap.shadow_slot {
+        // Keep a copy of requests when live shadow execution is active.
+        // Read-only requests always shadow; mutating requests also shadow when `[store]`
+        // (`rodedb`) is configured because `rodedb` provides a discardable CoW write-overlay.
+        let shadow_pair = if (!is_mutating || self.store.is_some())
+            && let Some(ref sh_slot) = snap.shadow_slot
+        {
             Some((
                 Arc::clone(sh_slot),
                 req.method().as_str().to_string(),
@@ -1363,6 +1530,9 @@ struct RequestCapHost {
     read_set: Arc<Mutex<ReadSet>>,
     logs: Arc<Mutex<Vec<(String, String)>>>,
     shadow_mode: bool,
+    open_txs: Mutex<BTreeMap<u64, AppTx>>,
+    shadow_tx: Mutex<Option<AppTx>>,
+    next_tx_id: AtomicU64,
 }
 
 impl BoxHost for RequestCapHost {
@@ -1446,6 +1616,79 @@ impl BoxHost for RequestCapHost {
         db.lookup_json(request_id)
     }
 
+    fn store_query(&self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        let store = self
+            .engine
+            .store
+            .as_ref()
+            .ok_or_else(|| "no [store] configured in bebox.toml".to_string())?;
+        if self.shadow_mode {
+            let mut guard = self.shadow_tx.lock().unwrap();
+            let tx = guard.get_or_insert_with(|| store.begin_tx(true));
+            let res = run_blocking_io(|| tx.query_sql_json(sql, params))?;
+            let rode_rs = tx.read_set();
+            merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rode_rs);
+            return Ok(res);
+        }
+        let (res, rode_rs, touched) =
+            run_blocking_io(|| store.run_sql_json(sql, params, false))?;
+        merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rode_rs);
+        if !touched.is_empty() && self.engine.cache.has_tracked_deps() {
+            self.engine.cache.invalidate_store_change(&touched);
+        }
+        Ok(res)
+    }
+
+    fn store_exec(&self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        self.store_query(sql, params)
+    }
+
+    fn store_tx_begin(&self) -> Result<u64, String> {
+        let store = self
+            .engine
+            .store
+            .as_ref()
+            .ok_or_else(|| "no [store] configured in bebox.toml".to_string())?;
+        let tx = store.begin_tx(self.shadow_mode);
+        let id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        self.open_txs.lock().unwrap().insert(id, tx);
+        Ok(id)
+    }
+
+    fn store_tx_query(&self, tx_id: u64, sql: &str, params: &[Value]) -> Result<Value, String> {
+        let mut guard = self.open_txs.lock().unwrap();
+        let tx = guard
+            .get_mut(&tx_id)
+            .ok_or_else(|| format!("unknown or closed store tx `{tx_id}`"))?;
+        run_blocking_io(|| tx.query_sql_json(sql, params))
+    }
+
+    fn store_tx_commit(&self, tx_id: u64) -> Result<Value, String> {
+        let tx = self
+            .open_txs
+            .lock()
+            .unwrap()
+            .remove(&tx_id)
+            .ok_or_else(|| format!("unknown or closed store tx `{tx_id}`"))?;
+        if self.shadow_mode {
+            let rs = tx.finish_shadow();
+            merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
+            return Ok(json!({ "committed": false, "shadow": true }));
+        }
+        let touched = tx.pending_write_keys();
+        let (seq, rs) = run_blocking_io(|| tx.commit())?;
+        merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
+        if !touched.is_empty() && self.engine.cache.has_tracked_deps() {
+            self.engine.cache.invalidate_store_change(&touched);
+        }
+        Ok(json!({ "committed": true, "seq": seq }))
+    }
+
+    fn store_tx_rollback(&self, tx_id: u64) -> Result<(), String> {
+        let _ = self.open_txs.lock().unwrap().remove(&tx_id);
+        Ok(())
+    }
+
     fn fetch(&self, req: OutboundRequest) -> Result<OutboundResponse, String> {
         if self.shadow_mode {
             return Err("shadow execution may not fire live outbound calls".to_string());
@@ -1506,6 +1749,9 @@ impl BoxHost for RequestCapHost {
             read_set: Arc::clone(&self.read_set),
             logs: Arc::clone(&self.logs),
             shadow_mode: self.shadow_mode,
+            open_txs: Mutex::new(BTreeMap::new()),
+            shadow_tx: Mutex::new(None),
+            next_tx_id: AtomicU64::new(1),
         });
 
         let resp = self
@@ -1704,6 +1950,9 @@ impl PipelineHost for RequestHost {
             read_set: self.ensure_read_set(),
             logs: self.ensure_logs(),
             shadow_mode: self.shadow_mode,
+            open_txs: Mutex::new(BTreeMap::new()),
+            shadow_tx: Mutex::new(None),
+            next_tx_id: AtomicU64::new(1),
         });
 
         // On multi-threaded Tokio runtimes (`bebox serve`, `boxc`, `bebox-bench`),

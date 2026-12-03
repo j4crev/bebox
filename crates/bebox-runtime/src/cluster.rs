@@ -90,6 +90,16 @@ impl BeboxClusterNode {
         };
         sys_raft_cfg.on_app_blob = Some(Arc::new(move |raft_index: u64, bytes: &[u8]| {
             if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
+                if BeboxEngine::is_store_raft_blob(bytes) {
+                    if let Err(e) = eng.apply_store_raft_frame(raft_index, bytes) {
+                        tracing::error!(
+                            raft_index,
+                            error = %e,
+                            "failed to apply Raft rodedb ReplicationFrame"
+                        );
+                    }
+                    return;
+                }
                 match eng.apply_raft_blob(raft_index, bytes) {
                     Ok(receipt) => {
                         tracing::info!(

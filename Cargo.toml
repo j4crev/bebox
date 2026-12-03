@@ -25,6 +25,7 @@ bebox-sim = { path = "crates/bebox-sim" }
 dimedb = { path = "../dimedb" }
 dimedb-consensus = { path = "../dimedb/consensus" }
 dimedb-wasm = { path = "../dimedb/wasm" }
+rodedb = { path = "../rodedb" }
 unsworn-core = { path = "../unsworn/crates/unsworn-core" }
 unsworn-proto = { path = "../unsworn/crates/unsworn-proto" }
 

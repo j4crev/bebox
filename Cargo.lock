@@ -238,6 +238,7 @@ dependencies = [
  "dimedb",
  "dimedb-consensus",
  "dimedb-wasm",
+ "rodedb",
  "serde",
  "serde_json",
  "toml",
@@ -267,6 +268,7 @@ dependencies = [
  "oxc",
  "quinn",
  "rcgen",
+ "rodedb",
  "rquickjs",
  "rustls",
  "rustls-pemfile",
@@ -310,6 +312,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "ring",
+ "rodedb",
  "rustls",
  "serde",
  "serde_json",
@@ -2898,6 +2901,14 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rodedb"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "crc32c",
 ]
 
 [[package]]

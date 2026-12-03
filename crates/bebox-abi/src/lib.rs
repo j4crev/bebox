@@ -60,15 +60,56 @@ impl ReadKey {
     }
 }
 
-/// Exact set of `dimedb` rows and table scans read while answering a request.
+/// Exact key-range bound recorded when a handler queries `[store]` (`rodedb`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum KeyBound {
+    Unbounded,
+    Included(Vec<u8>),
+    Excluded(Vec<u8>),
+}
+
+/// Surgical index/primary key-range dependency recorded from a `[store]` (`rodedb`) query.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StoreRangeDep {
+    pub table: String,
+    pub index: String,
+    pub start: KeyBound,
+    pub end: KeyBound,
+}
+
+impl StoreRangeDep {
+    #[inline]
+    pub fn contains(&self, raw_key: &[u8]) -> bool {
+        let ge_start = match &self.start {
+            KeyBound::Unbounded => true,
+            KeyBound::Included(s) => raw_key >= s.as_slice(),
+            KeyBound::Excluded(s) => raw_key > s.as_slice(),
+        };
+        if !ge_start {
+            return false;
+        }
+        match &self.end {
+            KeyBound::Unbounded => true,
+            KeyBound::Included(e) => raw_key <= e.as_slice(),
+            KeyBound::Excluded(e) => raw_key < e.as_slice(),
+        }
+    }
+}
+
+/// Exact set of `dimedb` rows/table scans AND `rodedb` point keys/index ranges
+/// read while answering a request.
 ///
 /// Used by `ReadSetCache` to invalidate cached HTTP responses with surgical
-/// precision the instant a committed `dimedb` transaction touches any tracked
-/// row or scanned table.
+/// precision the instant a committed `dimedb` or `rodedb` transaction touches
+/// any tracked key or index range.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadSet {
     pub rows: BTreeSet<ReadKey>,
     pub table_scans: BTreeSet<String>,
+    #[serde(default)]
+    pub store_keys: BTreeSet<Vec<u8>>,
+    #[serde(default)]
+    pub store_ranges: Vec<StoreRangeDep>,
 }
 
 impl ReadSet {
@@ -80,13 +121,43 @@ impl ReadSet {
         self.table_scans.insert(table.into());
     }
 
+    pub fn record_store_key(&mut self, raw_key: Vec<u8>) {
+        self.store_keys.insert(raw_key);
+    }
+
+    pub fn record_store_range(&mut self, dep: StoreRangeDep) {
+        self.store_ranges.push(dep);
+    }
+
+    pub fn intersects_store_keys(&self, touched: &[Vec<u8>]) -> bool {
+        if (self.store_keys.is_empty() && self.store_ranges.is_empty()) || touched.is_empty() {
+            return false;
+        }
+        for key in touched {
+            if self.store_keys.contains(key) {
+                return true;
+            }
+            for range in &self.store_ranges {
+                if range.contains(key) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn merge(&mut self, other: &ReadSet) {
         self.rows.extend(other.rows.iter().cloned());
         self.table_scans.extend(other.table_scans.iter().cloned());
+        self.store_keys.extend(other.store_keys.iter().cloned());
+        self.store_ranges.extend(other.store_ranges.iter().cloned());
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.table_scans.is_empty()
+        self.rows.is_empty()
+            && self.table_scans.is_empty()
+            && self.store_keys.is_empty()
+            && self.store_ranges.is_empty()
     }
 }
 
@@ -198,6 +269,26 @@ pub trait BoxHost: Send + Sync {
         args: &Value,
     ) -> Result<Value, String>;
     fn db_lookup(&self, request_id: u128) -> Result<Value, String>;
+
+    // --- General-purpose `[store]` (`rodedb`) capabilities ---
+    fn store_query(&self, _sql: &str, _params: &[Value]) -> Result<Value, String> {
+        Err("no [store] configured in bebox.toml".to_string())
+    }
+    fn store_exec(&self, _sql: &str, _params: &[Value]) -> Result<Value, String> {
+        Err("no [store] configured in bebox.toml".to_string())
+    }
+    fn store_tx_begin(&self) -> Result<u64, String> {
+        Err("no [store] configured in bebox.toml".to_string())
+    }
+    fn store_tx_query(&self, _tx_id: u64, _sql: &str, _params: &[Value]) -> Result<Value, String> {
+        Err("no [store] configured in bebox.toml".to_string())
+    }
+    fn store_tx_commit(&self, _tx_id: u64) -> Result<Value, String> {
+        Err("no [store] configured in bebox.toml".to_string())
+    }
+    fn store_tx_rollback(&self, _tx_id: u64) -> Result<(), String> {
+        Err("no [store] configured in bebox.toml".to_string())
+    }
 
     fn fetch(&self, req: OutboundRequest) -> Result<OutboundResponse, String>;
     fn call_fn(&self, name: &str, args: &Value) -> Result<Value, String>;
@@ -354,6 +445,62 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
                     .ok_or_else(|| "db.lookup requires `request_id`".to_string())?,
             )?;
             host.db_lookup(request_id)
+        }
+        "store.query" => {
+            let sql = arg
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "store.query requires string `sql`".to_string())?;
+            let params: Vec<Value> = arg
+                .get("params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            host.store_query(sql, &params)
+        }
+        "store.exec" => {
+            let sql = arg
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "store.exec requires string `sql`".to_string())?;
+            let params: Vec<Value> = arg
+                .get("params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            host.store_exec(sql, &params)
+        }
+        "store.tx.begin" => Ok(Value::from(host.store_tx_begin()?)),
+        "store.tx.query" => {
+            let tx_id = arg
+                .get("tx_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "store.tx.query requires integer `tx_id`".to_string())?;
+            let sql = arg
+                .get("sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "store.tx.query requires string `sql`".to_string())?;
+            let params: Vec<Value> = arg
+                .get("params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            host.store_tx_query(tx_id, sql, &params)
+        }
+        "store.tx.commit" => {
+            let tx_id = arg
+                .get("tx_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "store.tx.commit requires integer `tx_id`".to_string())?;
+            host.store_tx_commit(tx_id)
+        }
+        "store.tx.rollback" => {
+            let tx_id = arg
+                .get("tx_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "store.tx.rollback requires integer `tx_id`".to_string())?;
+            host.store_tx_rollback(tx_id)?;
+            Ok(Value::Bool(true))
         }
         "fetch" => {
             let req: OutboundRequest =

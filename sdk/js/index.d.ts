@@ -83,6 +83,27 @@ export interface FetchOptions {
   body?: JsonValue;
 }
 
+export interface StoreQueryResult<TRow = Record<string, any>> {
+  columns: string[];
+  rows: TRow[];
+  rows_affected: number;
+  plan: string;
+}
+
+export interface StoreTx {
+  query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): StoreQueryResult<TRow>;
+  exec(sql: string, params?: JsonValue[]): StoreQueryResult;
+}
+
+export interface StoreClient {
+  /** Executes a SQL query against embedded rodedb (automatically records surgical IndexRangeDep in ReadSet). */
+  query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): StoreQueryResult<TRow>;
+  /** Executes a SQL DML statement (INSERT / UPDATE / DELETE) in an auto-retrying SSI transaction. */
+  exec(sql: string, params?: JsonValue[]): StoreQueryResult;
+  /** Runs a multi-statement interactive SSI transaction (or write-capable CoW shadow overlay). */
+  tx<T>(fn: (tx: StoreTx) => T): T;
+}
+
 export interface BeboxContext {
   readonly requestId: string;
   readonly auth: Record<string, any> | null;
@@ -92,8 +113,10 @@ export interface BeboxContext {
   rand(): number;
   /** Structured log captured by bebox and bebox-sim. */
   log(level: "debug" | "info" | "warn" | "error", message: string): void;
-  /** Embedded dimedb client. */
+  /** Embedded dimedb transactional state machine client. */
   readonly db: DbClient;
+  /** Embedded rodedb general-purpose relational + JSONB + FTS + vector store client. */
+  readonly store: StoreClient;
   /** Calls a declared `[outbound.<service>]` endpoint; host injects credentials. */
   fetch<TBody = any>(
     service: string,

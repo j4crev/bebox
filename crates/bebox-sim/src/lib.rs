@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use bebox_abi::{OutboundRequest, OutboundResponse};
 use bebox_core::config::ProjectSource;
-use bebox_runtime::{BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor};
+use bebox_runtime::{
+    AppStore, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor,
+};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -282,11 +284,21 @@ impl SimBox {
         outbound: Arc<MockOutbound>,
     ) -> Result<Self, String> {
         let rng = Arc::new(SimRng::new(seed));
-        let engine = BeboxEngine::start_with_dirs(
+        let compiled = bebox_core::compile_project(source, config_file)?;
+        let sim_store = match &compiled.store_config {
+            Some(scfg) => Some(Arc::new(AppStore::open_sim(
+                seed.wrapping_add(0x5702_E000),
+                scfg.memory_limit_mb,
+                compiled.store_schema_sql.as_deref(),
+            )?)),
+            None => None,
+        };
+        let engine = BeboxEngine::start_with_dirs_and_store(
             source,
             config_file,
             Some(dir.clone()),
             Some(sys_dir.clone()),
+            sim_store,
             Arc::clone(&clock) as Arc<dyn BoxClock>,
             Arc::clone(&rng) as Arc<dyn BoxRng>,
             Arc::clone(&outbound) as Arc<dyn OutboundExecutor>,
