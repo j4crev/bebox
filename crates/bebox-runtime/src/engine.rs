@@ -1,13 +1,15 @@
 //! Unified `BeboxEngine` wiring `unsworn-core`, embedded `dimedb`, `SystemDb`,
-//! `ReadSetCache`, `DurableJournal`, Tier 1A Wasmtime, Tier 1B QuickJS-NG,
-//! and hot-swappable versioned [`CartridgeSlot`]s inside one live stateful binary.
+//! `ReadSetCache`, `DurableJournal`, Tier 0 fused DB, Tier 1A Wasmtime, Tier 1B
+//! QuickJS-NG, Tier 2 native Rust, and hot-swappable versioned [`CartridgeSlot`]s
+//! inside one live stateful binary.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwap;
 use bebox_abi::{
     BoxHost, Cartridge, CartridgeOp, HandlerRequest, HandlerResponse, OutboundRequest,
     OutboundResponse, ReadSet, ShadowReport,
@@ -20,11 +22,9 @@ use bytes::Bytes;
 use dimedb::Options;
 use dimedb::disk::Dir;
 use dimedb_wasm::WasmConfig;
-use dimedb_wasm::dynamic::{
-    DynamicChangeEvent, DynamicEngine, DynamicFeedSubscription, DynamicSchema,
-};
 #[cfg(feature = "cluster")]
 use dimedb_wasm::dynamic::DynamicClusterNode;
+use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicEngine, DynamicSchema};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -42,6 +42,20 @@ use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
 use crate::wasm::{WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
+
+/// Runs potentially blocking synchronous work (`dimedb` WAL `fsync`, Tier 3 IPC)
+/// safely when called inline on a multi-threaded Tokio worker thread, allowing
+/// Tokio to promote spare threads so concurrent group-commit writers never starve.
+#[inline]
+pub(crate) fn run_blocking_io<R>(f: impl FnOnce() -> R) -> R {
+    if let Ok(h) = tokio::runtime::Handle::try_current()
+        && h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
 
 /// Pluggable clock interface (real wall/monotonic clock in prod, virtual clock in `bebox-sim`).
 pub trait BoxClock: Send + Sync {
@@ -148,6 +162,38 @@ impl OutboundExecutor for NoopOutbound {
     }
 }
 
+/// Zero-overhead statically fused Tier 0 `dimedb` backend synthesized by `boxc`.
+pub trait FusedDbBackend: Send + Sync {
+    fn schema(&self) -> &DynamicSchema;
+    fn published_seq(&self) -> u64;
+    fn get_json(&self, table: &str, key: &Value) -> Result<Option<Value>, String>;
+    fn list_json(
+        &self,
+        table: &str,
+        after: Option<&Value>,
+        limit: usize,
+    ) -> Result<Value, String>;
+    fn find_json(
+        &self,
+        table: &str,
+        index: &str,
+        value: &Value,
+        limit: usize,
+    ) -> Result<Value, String>;
+    fn call_json(
+        &self,
+        command: &str,
+        request_id: u128,
+        args: &Value,
+    ) -> Result<Value, String>;
+    fn lookup_json(&self, request_id: u128) -> Result<Value, String>;
+    fn spawn_change_forwarder(
+        &self,
+        cache: Arc<ReadSetCache>,
+        tx: broadcast::Sender<DynamicChangeEvent>,
+    ) -> Result<(), String>;
+}
+
 /// Receipt returned when a [`CartridgeOp`] is applied to a live [`BeboxEngine`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeployReceipt {
@@ -165,6 +211,7 @@ pub struct DeployReceipt {
 /// can run side-by-side, and rollbacks complete in microseconds.
 pub struct CartridgeSlot {
     pub version: u64,
+    pub version_header: http::HeaderValue,
     pub raft_index: u64,
     pub compiled: Arc<CompiledBebox>,
     pub router: Arc<Router>,
@@ -224,8 +271,12 @@ impl CartridgeSlot {
             }
         }
 
+        let version_header = http::HeaderValue::from_str(&version.to_string())
+            .unwrap_or_else(|_| http::HeaderValue::from_static("1"));
+
         Ok(Arc::new(Self {
             version,
+            version_header,
             raft_index,
             compiled,
             router,
@@ -245,9 +296,11 @@ impl CartridgeSlot {
     ) -> Result<HandlerResponse, CallError> {
         let export_name = handler.name.as_deref().unwrap_or("handler");
         if self.workers.handles_file(&handler.file) {
-            self.workers
-                .invoke(&handler.file, export_name, req, cap_host.as_ref())
-                .map_err(CallError::Handler)
+            run_blocking_io(|| {
+                self.workers
+                    .invoke(&handler.file, export_name, req, cap_host.as_ref())
+            })
+            .map_err(CallError::Handler)
         } else if handler.file.ends_with(".rs") {
             native
                 .invoke(&handler.file, export_name, req, cap_host.as_ref(), Some(pku))
@@ -269,10 +322,38 @@ impl CartridgeSlot {
     }
 }
 
-struct GenerationTable {
+/// Immutable wait-free snapshot of loaded Cartridge generations.
+#[derive(Clone)]
+struct GenerationSnapshot {
     active_version: u64,
     shadow_version: Option<u64>,
+    active_slot: Arc<CartridgeSlot>,
+    shadow_slot: Option<Arc<CartridgeSlot>>,
     slots: BTreeMap<u64, Arc<CartridgeSlot>>,
+}
+
+impl GenerationSnapshot {
+    fn build(
+        active_version: u64,
+        shadow_version: Option<u64>,
+        slots: BTreeMap<u64, Arc<CartridgeSlot>>,
+    ) -> Arc<Self> {
+        let active_slot = Arc::clone(
+            slots
+                .get(&active_version)
+                .expect("active cartridge version must exist"),
+        );
+        let shadow_slot = shadow_version
+            .filter(|&sv| sv != active_version)
+            .and_then(|sv| slots.get(&sv).cloned());
+        Arc::new(Self {
+            active_version,
+            shadow_version,
+            active_slot,
+            shadow_slot,
+            slots,
+        })
+    }
 }
 
 /// Result of handling one HTTP request through [`BeboxEngine`].
@@ -288,18 +369,28 @@ pub struct HandledResponse {
     pub cartridge_version: u64,
 }
 
-/// Application `[db]` storage engine: either single-node embedded `DynamicEngine`
-/// or a live multi-host TCP Raft `DynamicClusterNode` (`RPO = 0`).
+/// Application `[db]` storage engine: single-node embedded `DynamicEngine`,
+/// statically fused Tier 0 `FusedDbBackend`, or a live multi-host TCP Raft
+/// `DynamicClusterNode` (`RPO = 0`).
 pub enum AppDb {
     Embedded(Arc<DynamicEngine>),
+    Fused(Arc<dyn FusedDbBackend>),
     #[cfg(feature = "cluster")]
     Cluster(Arc<DynamicClusterNode>),
 }
 
 #[cfg(feature = "cluster")]
-fn run_cluster_fut<F: std::future::Future>(fut: F) -> F::Output {
+fn run_cluster_fut<F: std::future::Future + Send>(fut: F) -> F::Output
+where
+    F::Output: Send,
+{
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.block_on(fut)
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        } else {
+            let h = handle.clone();
+            std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+        }
     } else {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -313,14 +404,26 @@ impl AppDb {
     pub fn schema(&self) -> &DynamicSchema {
         match self {
             AppDb::Embedded(e) => e.schema(),
+            AppDb::Fused(f) => f.schema(),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => c.schema(),
+        }
+    }
+
+    #[inline]
+    pub fn published_seq(&self) -> u64 {
+        match self {
+            AppDb::Embedded(e) => e.published_seq(),
+            AppDb::Fused(f) => f.published_seq(),
+            #[cfg(feature = "cluster")]
+            AppDb::Cluster(_) => 0,
         }
     }
 
     pub fn get_json(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {
         match self {
             AppDb::Embedded(e) => e.get_json(table, key),
+            AppDb::Fused(f) => f.get_json(table, key),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => {
                 run_cluster_fut(c.get_json_async(table, key)).map_err(|e| e.to_string())
@@ -336,6 +439,7 @@ impl AppDb {
     ) -> Result<Value, String> {
         match self {
             AppDb::Embedded(e) => e.list_json(table, after, limit),
+            AppDb::Fused(f) => f.list_json(table, after, limit),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => {
                 run_cluster_fut(c.list_json_async(table, after, limit)).map_err(|e| e.to_string())
@@ -352,6 +456,7 @@ impl AppDb {
     ) -> Result<Value, String> {
         match self {
             AppDb::Embedded(e) => e.find_json(table, index, value, limit),
+            AppDb::Fused(f) => f.find_json(table, index, value, limit),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => run_cluster_fut(c.find_json_async(table, index, value, limit))
                 .map_err(|e| e.to_string()),
@@ -365,7 +470,8 @@ impl AppDb {
         args: &Value,
     ) -> Result<Value, String> {
         match self {
-            AppDb::Embedded(e) => e.call_json(command, request_id, args),
+            AppDb::Embedded(e) => run_blocking_io(|| e.call_json(command, request_id, args)),
+            AppDb::Fused(f) => run_blocking_io(|| f.call_json(command, request_id, args)),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => {
                 run_cluster_fut(c.call_json_async(command, request_id, args))
@@ -376,7 +482,8 @@ impl AppDb {
 
     pub fn lookup_json(&self, request_id: u128) -> Result<Value, String> {
         match self {
-            AppDb::Embedded(e) => e.lookup_json(request_id),
+            AppDb::Embedded(e) => run_blocking_io(|| e.lookup_json(request_id)),
+            AppDb::Fused(f) => run_blocking_io(|| f.lookup_json(request_id)),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => {
                 run_cluster_fut(c.lookup_json_async(request_id)).map_err(|e| e.to_string())
@@ -384,17 +491,49 @@ impl AppDb {
         }
     }
 
-    pub fn subscribe_changes(&self) -> DynamicFeedSubscription {
+    fn start_change_feed(
+        &self,
+        cache: Arc<ReadSetCache>,
+        tx: broadcast::Sender<DynamicChangeEvent>,
+    ) -> Result<(), String> {
         match self {
-            AppDb::Embedded(e) => e.subscribe_changes(),
+            AppDb::Embedded(e) => {
+                let mut sub = e.subscribe_changes();
+                std::thread::Builder::new()
+                    .name("bebox-change-feed".into())
+                    .spawn(move || {
+                        while let Some(ev) = sub.recv() {
+                            cache.invalidate_change(&ev);
+                            let _ = tx.send(ev);
+                        }
+                    })
+                    .map(|_| ())
+                    .map_err(|e| format!("failed to spawn change-feed thread: {e}"))
+            }
+            AppDb::Fused(f) => f.spawn_change_forwarder(cache, tx),
             #[cfg(feature = "cluster")]
-            AppDb::Cluster(c) => c.subscribe_changes(),
+            AppDb::Cluster(c) => {
+                let mut sub = c.subscribe_changes();
+                std::thread::Builder::new()
+                    .name("bebox-change-feed".into())
+                    .spawn(move || {
+                        while let Some(ev) = sub.recv() {
+                            cache.invalidate_change(&ev);
+                            let _ = tx.send(ev);
+                        }
+                    })
+                    .map(|_| ())
+                    .map_err(|e| format!("failed to spawn change-feed thread: {e}"))
+            }
         }
     }
 
     pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<(), String> {
         match self {
             AppDb::Embedded(e) => e.hot_swap(wasm_bytes).map(|_| ()),
+            AppDb::Fused(_) => Err(
+                "cannot hot-swap Wasm DB rules on a statically fused Tier 0 native engine".into(),
+            ),
             #[cfg(feature = "cluster")]
             AppDb::Cluster(c) => {
                 // Only the App DB leader replicates Wasm rule swaps across the App Raft group.
@@ -410,7 +549,8 @@ impl AppDb {
 
 /// The unified single-process `bebox` live stateful kernel.
 pub struct BeboxEngine {
-    generations: RwLock<GenerationTable>,
+    generations: ArcSwap<GenerationSnapshot>,
+    gen_write_lock: Mutex<()>,
     keys: Arc<KeyCache>,
     pub db: Option<AppDb>,
     pub system_db: Arc<SystemDb>,
@@ -509,7 +649,8 @@ impl BeboxEngine {
     }
 
     /// Builds a [`BeboxEngine`] from pre-opened [`AppDb`] and [`SystemDb`] handles
-    /// (used both by single-node `start_with_dirs` and clustered `BeboxClusterNode::start_node`).
+    /// (used by single-node `start_with_dirs`, `boxc` fused Tier 0 builds, and
+    /// clustered `BeboxClusterNode::start_node`).
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         source: &dyn ProjectSource,
@@ -533,22 +674,11 @@ impl BeboxEngine {
         );
         let journal = Arc::new(DurableJournal::with_system_db(Arc::clone(&system_db)));
 
-        // Wire `dimedb`'s live change feed (both embedded AND clustered Raft followers!)
+        // Wire `dimedb`'s live change feed (embedded, fused Tier 0, AND clustered Raft followers!)
         // directly into `ReadSetCache` invalidation AND the `[[stream]]` SSE broadcast channel.
         let (change_tx, _) = broadcast::channel(1024);
         if let Some(ref app_db) = db {
-            let mut sub = app_db.subscribe_changes();
-            let cache_bg = Arc::clone(&cache);
-            let tx_bg = change_tx.clone();
-            std::thread::Builder::new()
-                .name("bebox-change-feed".into())
-                .spawn(move || {
-                    while let Some(ev) = sub.recv() {
-                        cache_bg.invalidate_change(&ev);
-                        let _ = tx_bg.send(ev);
-                    }
-                })
-                .map_err(|e| format!("failed to spawn change-feed thread: {e}"))?;
+            app_db.start_change_feed(Arc::clone(&cache), change_tx.clone())?;
         }
 
         // Store all declared `[outbound.*]` credential headers inside the hardware
@@ -584,12 +714,11 @@ impl BeboxEngine {
             .filter(|v| slots.contains_key(v))
             .unwrap_or(initial_version);
 
+        let initial_snap = GenerationSnapshot::build(active_version, None, slots);
+
         Ok(Arc::new(Self {
-            generations: RwLock::new(GenerationTable {
-                active_version,
-                shadow_version: None,
-                slots,
-            }),
+            generations: ArcSwap::from(initial_snap),
+            gen_write_lock: Mutex::new(()),
             keys,
             db,
             system_db,
@@ -629,13 +758,9 @@ impl BeboxEngine {
     }
 
     /// Returns the currently active [`CartridgeSlot`].
+    #[inline]
     pub fn active_slot(&self) -> Arc<CartridgeSlot> {
-        let g = self.generations.read().unwrap();
-        Arc::clone(
-            g.slots
-                .get(&g.active_version)
-                .expect("active cartridge version must exist"),
-        )
+        Arc::clone(&self.generations.load().active_slot)
     }
 
     /// Returns the currently active [`CompiledBebox`] snapshot.
@@ -644,15 +769,15 @@ impl BeboxEngine {
     }
 
     pub fn active_version(&self) -> u64 {
-        self.generations.read().unwrap().active_version
+        self.generations.load().active_version
     }
 
     pub fn shadow_version(&self) -> Option<u64> {
-        self.generations.read().unwrap().shadow_version
+        self.generations.load().shadow_version
     }
 
     pub fn loaded_versions(&self) -> Vec<u64> {
-        self.generations.read().unwrap().slots.keys().copied().collect()
+        self.generations.load().slots.keys().copied().collect()
     }
 
     pub fn shadow_reports(&self) -> Vec<ShadowReport> {
@@ -679,7 +804,10 @@ impl BeboxEngine {
             let provided = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+                .and_then(|s| {
+                    s.strip_prefix("Bearer ")
+                        .or_else(|| s.strip_prefix("bearer "))
+                })
                 .unwrap_or("");
             if ct_eq(provided.as_bytes(), expected.as_bytes()) {
                 return Ok(());
@@ -704,7 +832,8 @@ impl BeboxEngine {
     /// or proposing it to Raft. Rejects deploys that loosen auth/policies or open
     /// new unauthenticated routes unless `allow_looser` is true.
     pub fn check_op_safety(&self, op: &CartridgeOp, allow_looser: bool) -> Result<(), String> {
-        let current_project = Arc::clone(&self.active_slot().compiled.unsworn_project);
+        let snap = self.generations.load();
+        let current_project = Arc::clone(&snap.active_slot.compiled.unsworn_project);
         match op {
             CartridgeOp::Deploy(cartridge) => {
                 let src = CartridgeSource::new(cartridge);
@@ -713,13 +842,11 @@ impl BeboxEngine {
                 Ok(())
             }
             CartridgeOp::Activate { version } => {
-                let target_proj = {
-                    let g = self.generations.read().unwrap();
-                    g.slots
-                        .get(version)
-                        .map(|s| Arc::clone(&s.compiled.unsworn_project))
-                        .ok_or_else(|| format!("cartridge version {version} is not loaded"))?
-                };
+                let target_proj = snap
+                    .slots
+                    .get(version)
+                    .map(|s| Arc::clone(&s.compiled.unsworn_project))
+                    .ok_or_else(|| format!("cartridge version {version} is not loaded"))?;
                 check_plan_safety(&current_project, &target_proj, allow_looser)?;
                 Ok(())
             }
@@ -757,13 +884,18 @@ impl BeboxEngine {
                 if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
                     let _ = self.system_db.store_cartridge(version, raw_bytes, true);
                 }
-                let mut g = self.generations.write().unwrap();
-                g.slots.insert(version, slot);
-                g.active_version = version;
+                let _wg = self.gen_write_lock.lock().unwrap();
+                let cur = self.generations.load();
+                let mut next_slots = cur.slots.clone();
+                next_slots.insert(version, slot);
+                let next = GenerationSnapshot::build(version, cur.shadow_version, next_slots);
+                let loaded_versions = next.slots.keys().copied().collect();
+                let shadow_version = next.shadow_version;
+                self.generations.store(next);
                 Ok(DeployReceipt {
-                    active_version: g.active_version,
-                    shadow_version: g.shadow_version,
-                    loaded_versions: g.slots.keys().copied().collect(),
+                    active_version: version,
+                    shadow_version,
+                    loaded_versions,
                     raft_index,
                     compile_us: t0.elapsed().as_micros() as u64,
                 })
@@ -774,45 +906,61 @@ impl BeboxEngine {
                 if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
                     let _ = self.system_db.store_cartridge(version, raw_bytes, false);
                 }
-                let mut g = self.generations.write().unwrap();
-                g.slots.insert(version, slot);
+                let _wg = self.gen_write_lock.lock().unwrap();
+                let cur = self.generations.load();
+                let mut next_slots = cur.slots.clone();
+                next_slots.insert(version, slot);
+                let next =
+                    GenerationSnapshot::build(cur.active_version, cur.shadow_version, next_slots);
+                let active_version = next.active_version;
+                let shadow_version = next.shadow_version;
+                let loaded_versions = next.slots.keys().copied().collect();
+                self.generations.store(next);
                 Ok(DeployReceipt {
-                    active_version: g.active_version,
-                    shadow_version: g.shadow_version,
-                    loaded_versions: g.slots.keys().copied().collect(),
+                    active_version,
+                    shadow_version,
+                    loaded_versions,
                     raft_index,
                     compile_us: t0.elapsed().as_micros() as u64,
                 })
             }
             CartridgeOp::Activate { version } => {
-                let mut g = self.generations.write().unwrap();
-                if !g.slots.contains_key(&version) {
+                let _wg = self.gen_write_lock.lock().unwrap();
+                let cur = self.generations.load();
+                if !cur.slots.contains_key(&version) {
                     return Err(format!("cartridge version {version} is not loaded"));
                 }
-                g.active_version = version;
+                let next = GenerationSnapshot::build(version, cur.shadow_version, cur.slots.clone());
+                let shadow_version = next.shadow_version;
+                let loaded_versions = next.slots.keys().copied().collect();
+                self.generations.store(next);
                 if persist_to_system_db {
                     let _ = self.system_db.set_active_cartridge(version);
                 }
                 Ok(DeployReceipt {
-                    active_version: g.active_version,
-                    shadow_version: g.shadow_version,
-                    loaded_versions: g.slots.keys().copied().collect(),
+                    active_version: version,
+                    shadow_version,
+                    loaded_versions,
                     raft_index,
                     compile_us: t0.elapsed().as_micros() as u64,
                 })
             }
             CartridgeOp::SetShadow { version } => {
-                let mut g = self.generations.write().unwrap();
+                let _wg = self.gen_write_lock.lock().unwrap();
+                let cur = self.generations.load();
                 if let Some(v) = version
-                    && !g.slots.contains_key(&v)
+                    && !cur.slots.contains_key(&v)
                 {
                     return Err(format!("shadow cartridge version {v} is not loaded"));
                 }
-                g.shadow_version = version;
+                let next = GenerationSnapshot::build(cur.active_version, version, cur.slots.clone());
+                let active_version = next.active_version;
+                let loaded_versions = next.slots.keys().copied().collect();
+                self.generations.store(next);
                 Ok(DeployReceipt {
-                    active_version: g.active_version,
-                    shadow_version: g.shadow_version,
-                    loaded_versions: g.slots.keys().copied().collect(),
+                    active_version,
+                    shadow_version: version,
+                    loaded_versions,
                     raft_index,
                     compile_us: t0.elapsed().as_micros() as u64,
                 })
@@ -867,18 +1015,8 @@ impl BeboxEngine {
         req: http::Request<Bytes>,
         client_ip: IpAddr,
     ) -> HandledResponse {
-        let method_str = req.method().as_str().to_string();
-        let path_str = req.uri().path().to_string();
-
-        let (active_slot, shadow_slot) = {
-            let g = self.generations.read().unwrap();
-            let active = Arc::clone(g.slots.get(&g.active_version).unwrap());
-            let shadow = g
-                .shadow_version
-                .filter(|&sv| sv != g.active_version)
-                .and_then(|sv| g.slots.get(&sv).cloned());
-            (active, shadow)
-        };
+        let snap = self.generations.load();
+        let active_slot = &snap.active_slot;
 
         // 1. Instant wait-free API key / bearer token revocation check (zero Redis!).
         if let Some(revoked) = self.check_revoked_credential(req.headers()) {
@@ -897,8 +1035,12 @@ impl BeboxEngine {
                 status: StatusCode::UNAUTHORIZED,
                 headers,
                 body: Bytes::from(body),
-                route: path_str,
-                steps: vec!["Revoked".to_string()],
+                route: req.uri().path().to_string(),
+                steps: if self.dev {
+                    vec!["Revoked".to_string()]
+                } else {
+                    Vec::new()
+                },
                 read_set: ReadSet::default(),
                 logs: Vec::new(),
                 cartridge_version: active_slot.version,
@@ -906,51 +1048,58 @@ impl BeboxEngine {
         }
 
         let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let is_mutating = matches!(
+            req.method().as_str(),
+            "POST" | "PUT" | "PATCH" | "DELETE"
+        );
+
         let idempotency_hdr = req
             .headers()
             .get("idempotency-key")
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty())
             .map(String::from);
-        let is_mutating = matches!(
-            method_str.as_str(),
-            "POST" | "PUT" | "PATCH" | "DELETE"
-        );
+
+        let mut mutating_meta: Option<(String, String)> = None;
 
         // 2. Router-level `Idempotency-Key` short-circuiting backed durably by `SystemDb`.
-        if is_mutating
-            && let Some(ref idem_key) = idempotency_hdr
-            && let Some(stored) = self
-                .system_db
-                .get_idempotent(&method_str, &path_str, idem_key)
-        {
-            let mut headers = http::HeaderMap::new();
-            for (k, v) in stored.headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    http::header::HeaderName::from_bytes(k.as_bytes()),
-                    http::HeaderValue::from_str(&v),
-                ) {
-                    headers.insert(hn, hv);
+        if is_mutating && let Some(ref idem_key) = idempotency_hdr {
+            let m_str = req.method().as_str().to_string();
+            let p_str = req.uri().path().to_string();
+            if let Some(stored) = self.system_db.get_idempotent(&m_str, &p_str, idem_key) {
+                let mut headers = http::HeaderMap::new();
+                for (k, v) in stored.headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        http::header::HeaderName::from_bytes(k.as_bytes()),
+                        http::HeaderValue::from_str(&v),
+                    ) {
+                        headers.insert(hn, hv);
+                    }
                 }
+                headers.insert(
+                    "x-bebox-idempotent-replay",
+                    http::HeaderValue::from_static("true"),
+                );
+                let ver = self
+                    .system_db
+                    .get_workflow_version(idem_key)
+                    .unwrap_or(active_slot.version);
+                return HandledResponse {
+                    status: StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK),
+                    headers,
+                    body: Bytes::from(stored.body),
+                    route: p_str,
+                    steps: if self.dev {
+                        vec!["Idempotency(Hit)".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    read_set: ReadSet::default(),
+                    logs: Vec::new(),
+                    cartridge_version: ver,
+                };
             }
-            headers.insert(
-                "x-bebox-idempotent-replay",
-                http::HeaderValue::from_static("true"),
-            );
-            let ver = self
-                .system_db
-                .get_workflow_version(idem_key)
-                .unwrap_or(active_slot.version);
-            return HandledResponse {
-                status: StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK),
-                headers,
-                body: Bytes::from(stored.body),
-                route: path_str,
-                steps: vec!["Idempotency(Hit)".to_string()],
-                read_set: ReadSet::default(),
-                logs: Vec::new(),
-                cartridge_version: ver,
-            };
+            mutating_meta = Some((m_str, p_str));
         }
 
         // 3. Version-Pinned Durable Workflows:
@@ -958,47 +1107,44 @@ impl BeboxEngine {
         //    `SystemDb`. If a deploy happens while a workflow is in-flight/retrying after
         //    a crash, the retry automatically runs on the exact Cartridge version that
         //    started it—zero workflow-versioning boilerplate!
-        let selected_slot = if is_mutating
-            && let Some(ref idem_key) = idempotency_hdr
-        {
-            let pinned = self
-                .system_db
-                .pin_workflow_version(idem_key, active_slot.version)
-                .unwrap_or(active_slot.version);
-            self.generations
-                .read()
-                .unwrap()
-                .slots
+        let selected_slot = if is_mutating && let Some(ref idem_key) = idempotency_hdr {
+            let ver = active_slot.version;
+            let key_clone = idem_key.clone();
+            let sys = Arc::clone(&self.system_db);
+            let pinned = run_blocking_io(move || sys.pin_workflow_version(&key_clone, ver))
+                .unwrap_or(ver);
+            snap.slots
                 .get(&pinned)
                 .cloned()
-                .unwrap_or_else(|| Arc::clone(&active_slot))
+                .unwrap_or_else(|| Arc::clone(active_slot))
         } else {
-            Arc::clone(&active_slot)
+            Arc::clone(active_slot)
         };
 
-        // Keep a copy of read-only requests when live shadow execution is active.
-        let shadow_req = if !is_mutating && shadow_slot.is_some() {
-            Some(req.clone())
+        // Keep a copy of read-only requests ONLY when live shadow execution is active.
+        let shadow_pair = if !is_mutating && let Some(ref sh_slot) = snap.shadow_slot {
+            Some((
+                Arc::clone(sh_slot),
+                req.method().as_str().to_string(),
+                req.uri().path().to_string(),
+                req.clone(),
+            ))
         } else {
             None
         };
 
-        let request_id = idempotency_hdr
-            .clone()
-            .unwrap_or_else(|| format!("req-{seq}"));
-
         let mut handled_resp = self
-            .run_on_slot(&selected_slot, req, client_ip, request_id, false)
+            .run_on_slot(&selected_slot, req, client_ip, seq, idempotency_hdr.clone(), false)
             .await;
 
-        if let Ok(hv) = http::HeaderValue::from_str(&selected_slot.version.to_string()) {
-            handled_resp.headers.insert("x-bebox-cartridge-version", hv);
-        }
+        handled_resp.headers.insert(
+            "x-bebox-cartridge-version",
+            selected_slot.version_header.clone(),
+        );
 
         // 4. Persist committed non-transient responses for future `Idempotency-Key` retries.
         let status_code = handled_resp.status.as_u16();
-        if is_mutating
-            && let Some(ref idem_key) = idempotency_hdr
+        if let (Some((m_str, p_str)), Some(idem_key)) = (mutating_meta, idempotency_hdr)
             && status_code < 500
             && !matches!(status_code, 401 | 403 | 429)
         {
@@ -1008,28 +1154,25 @@ impl BeboxEngine {
                     hdr_pairs.push((k.as_str().to_string(), s.to_string()));
                 }
             }
-            let _ = self.system_db.put_idempotent(
-                &method_str,
-                &path_str,
-                idem_key,
-                StoredHttpRow {
-                    status: status_code,
-                    headers: hdr_pairs,
-                    body: handled_resp.body.to_vec(),
-                    stored_at_ms: self.clock.now_ms(),
-                },
-            );
+            let row = StoredHttpRow {
+                status: status_code,
+                headers: hdr_pairs,
+                body: handled_resp.body.to_vec(),
+                stored_at_ms: self.clock.now_ms(),
+            };
+            let sys = Arc::clone(&self.system_db);
+            let _ = run_blocking_io(move || sys.put_idempotent(&m_str, &p_str, &idem_key, row));
         }
 
         // 5. Live in-process shadow execution against staged Cartridge version (read-only).
-        if let (Some(shadow), Some(s_req)) = (shadow_slot, shadow_req) {
-            let shadow_id = format!("shadow-{seq}");
+        if let Some((shadow, m_str, p_str, s_req)) = shadow_pair {
+            let shadow_id = Some(format!("shadow-{seq}"));
             let s_resp = self
-                .run_on_slot(&shadow, s_req, client_ip, shadow_id, true)
+                .run_on_slot(&shadow, s_req, client_ip, seq, shadow_id, true)
                 .await;
             let report = ShadowReport {
-                method: method_str,
-                path: path_str,
+                method: m_str,
+                path: p_str,
                 active_version: selected_slot.version,
                 shadow_version: shadow.version,
                 active_status: handled_resp.status.as_u16(),
@@ -1047,20 +1190,19 @@ impl BeboxEngine {
         slot: &Arc<CartridgeSlot>,
         req: http::Request<Bytes>,
         client_ip: IpAddr,
-        request_id: String,
+        seq: u64,
+        explicit_id: Option<String>,
         shadow_mode: bool,
     ) -> HandledResponse {
-        let read_set = Arc::new(Mutex::new(ReadSet::default()));
-        let steps = Arc::new(Mutex::new(Vec::new()));
-        let logs = Arc::new(Mutex::new(Vec::new()));
-
         let host = RequestHost {
             engine: Arc::clone(self),
             slot: Arc::clone(slot),
-            request_id,
-            read_set: Arc::clone(&read_set),
-            steps: Arc::clone(&steps),
-            logs: Arc::clone(&logs),
+            seq,
+            explicit_id,
+            read_set: OnceLock::new(),
+            read_seq: AtomicU64::new(0),
+            steps: Mutex::new(Vec::new()),
+            logs: OnceLock::new(),
             shadow_mode,
         };
 
@@ -1072,18 +1214,35 @@ impl BeboxEngine {
             Body::Host(b) => b,
         };
 
+        let steps_out = if self.dev {
+            std::mem::take(&mut *host.steps.lock().unwrap())
+        } else {
+            Vec::new()
+        };
+        let read_set_out = host
+            .read_set
+            .get()
+            .map(|rs| rs.lock().unwrap().clone())
+            .unwrap_or_default();
+        let logs_out = host
+            .logs
+            .get()
+            .map(|l| l.lock().unwrap().clone())
+            .unwrap_or_default();
+
         HandledResponse {
             status: resp_parts.status,
             headers: resp_parts.headers,
             body: body_out,
             route: handled.route,
-            steps: steps.lock().unwrap().clone(),
-            read_set: read_set.lock().unwrap().clone(),
-            logs: logs.lock().unwrap().clone(),
+            steps: steps_out,
+            read_set: read_set_out,
+            logs: logs_out,
             cartridge_version: slot.version,
         }
     }
 
+    #[inline]
     fn check_revoked_credential(
         &self,
         headers: &http::HeaderMap,
@@ -1124,7 +1283,7 @@ fn is_js_or_ts(path: &str) -> bool {
         || path.ends_with(".mts")
 }
 
-/// Per-request capability host passed into Tier 1 Wasm / QuickJS handlers.
+/// Per-request capability host passed into Tier 1/2/3 handlers.
 struct RequestCapHost {
     engine: Arc<BeboxEngine>,
     slot: Arc<CartridgeSlot>,
@@ -1191,7 +1350,8 @@ impl BoxHost for RequestCapHost {
             .as_ref()
             .ok_or_else(|| "no [db] configured in bebox.toml".to_string())?;
         let res = db.call_json(command, request_id, args)?;
-        if res.get("outcome").and_then(Value::as_str) == Some("done")
+        if self.engine.cache.has_tracked_deps()
+            && res.get("outcome").and_then(Value::as_str) == Some("done")
             && let Some(obj) = args.as_object()
         {
             for table in &db.schema().tables {
@@ -1308,7 +1468,8 @@ impl BoxHost for RequestCapHost {
 
     fn journal_put(&self, request_id: &str, step_key: &str, value: &Value) {
         if !self.shadow_mode {
-            self.engine.journal.put(request_id, step_key, value.clone());
+            let val = value.clone();
+            run_blocking_io(|| self.engine.journal.put(request_id, step_key, val));
         }
     }
 
@@ -1325,14 +1486,37 @@ impl BoxHost for RequestCapHost {
 }
 
 /// Per-request adapter implementing `unsworn_core::pipeline::Host`.
+///
+/// Allocates zero `Arc<Mutex<...>>` or formatted step strings on static routes
+/// and `ReadSetCache` hits; lazily initializes handler capability tracking only
+/// when a handler actually executes.
 struct RequestHost {
     engine: Arc<BeboxEngine>,
     slot: Arc<CartridgeSlot>,
-    request_id: String,
-    read_set: Arc<Mutex<ReadSet>>,
-    steps: Arc<Mutex<Vec<String>>>,
-    logs: Arc<Mutex<Vec<(String, String)>>>,
+    seq: u64,
+    explicit_id: Option<String>,
+    read_set: OnceLock<Arc<Mutex<ReadSet>>>,
+    read_seq: AtomicU64,
+    steps: Mutex<Vec<String>>,
+    logs: OnceLock<Arc<Mutex<Vec<(String, String)>>>>,
     shadow_mode: bool,
+}
+
+impl RequestHost {
+    #[inline]
+    fn ensure_read_set(&self) -> Arc<Mutex<ReadSet>> {
+        Arc::clone(self.read_set.get_or_init(|| {
+            if let Some(ref db) = self.engine.db {
+                self.read_seq.store(db.published_seq(), Ordering::Release);
+            }
+            Arc::new(Mutex::new(ReadSet::default()))
+        }))
+    }
+
+    #[inline]
+    fn ensure_logs(&self) -> Arc<Mutex<Vec<(String, String)>>> {
+        Arc::clone(self.logs.get_or_init(|| Arc::new(Mutex::new(Vec::new()))))
+    }
 }
 
 impl PipelineHost for RequestHost {
@@ -1340,26 +1524,33 @@ impl PipelineHost for RequestHost {
     type ResponseBody = Bytes;
     type Store = RequestStore;
 
+    #[inline]
     fn store(&self) -> Self::Store {
+        let rseq = self.read_seq.load(Ordering::Acquire);
         if self.shadow_mode {
             // Shadow requests bypass the live HTTP cache so they always execute the
             // staged cartridge code and never pollute production cache entries.
             let clock = Arc::clone(&self.engine.clock);
             ReadSetCache::new_with_clock(Arc::new(move || clock.now_ms()))
-                .for_request(Arc::clone(&self.read_set))
+                .for_request_opt(self.read_set.get().cloned(), rseq)
         } else {
-            self.engine.cache.for_request(Arc::clone(&self.read_set))
+            self.engine
+                .cache
+                .for_request_opt(self.read_set.get().cloned(), rseq)
         }
     }
 
+    #[inline]
     fn now_ms(&self) -> u64 {
         self.engine.clock.now_ms()
     }
 
+    #[inline]
     fn monotonic(&self) -> Duration {
         self.engine.clock.monotonic()
     }
 
+    #[inline]
     fn dev(&self) -> bool {
         self.engine.dev
     }
@@ -1415,37 +1606,59 @@ impl PipelineHost for RequestHost {
         };
 
         let auth = request.context.get("auth").cloned().unwrap_or(Value::Null);
+        let req_id = self
+            .explicit_id
+            .clone()
+            .unwrap_or_else(|| format!("req-{}", self.seq));
 
         let hreq = HandlerRequest {
-            request_id: self.request_id.clone(),
-            method: request.method.clone(),
-            path: request.path.clone(),
-            params: request.params.clone(),
-            query: request.query.clone(),
-            headers: request.headers.clone(),
+            request_id: req_id.clone(),
+            method: request.method,
+            path: request.path,
+            params: request.params,
+            query: request.query,
+            headers: request.headers,
             body: body_val,
             auth,
-            context: request.context.clone(),
+            context: request.context,
         };
 
         let cap_host: Arc<dyn BoxHost> = Arc::new(RequestCapHost {
             engine: Arc::clone(&self.engine),
             slot: Arc::clone(&self.slot),
-            request_id: self.request_id.clone(),
-            read_set: Arc::clone(&self.read_set),
-            logs: Arc::clone(&self.logs),
+            request_id: req_id,
+            read_set: self.ensure_read_set(),
+            logs: self.ensure_logs(),
             shadow_mode: self.shadow_mode,
         });
 
-        let slot = Arc::clone(&self.slot);
-        let native = Arc::clone(&self.engine.native);
-        let pku = Arc::clone(&self.engine.pku);
-        let handler_owned = handler.clone();
-        let hresp = tokio::task::spawn_blocking(move || {
-            slot.dispatch_handler_sync(&handler_owned, &hreq, cap_host, &native, &pku)
-        })
-        .await
-        .map_err(|e| CallError::WorkerFailed(format!("handler task panicked: {e}")))??;
+        // On multi-threaded Tokio runtimes (`bebox serve`, `boxc`, `bebox-bench`),
+        // execute Tier 1/2 handlers directly inline (~50 ns native dispatch, zero
+        // `spawn_blocking` thread-hop overhead; blocking I/O enters `block_in_place`).
+        // On single-threaded `#[tokio::test]` runtimes, fall back to `spawn_blocking`.
+        let on_multi_thread = tokio::runtime::Handle::try_current()
+            .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .unwrap_or(false);
+
+        let hresp = if on_multi_thread && !self.slot.workers.handles_file(&handler.file) {
+            self.slot.dispatch_handler_sync(
+                handler,
+                &hreq,
+                cap_host,
+                &self.engine.native,
+                &self.engine.pku,
+            )?
+        } else {
+            let slot = Arc::clone(&self.slot);
+            let native = Arc::clone(&self.engine.native);
+            let pku = Arc::clone(&self.engine.pku);
+            let handler_owned = handler.clone();
+            tokio::task::spawn_blocking(move || {
+                slot.dispatch_handler_sync(&handler_owned, &hreq, cap_host, &native, &pku)
+            })
+            .await
+            .map_err(|e| CallError::WorkerFailed(format!("handler task panicked: {e}")))??
+        };
 
         let mut proto_resp = unsworn_proto::Response::new(request.id, hresp.status);
         for (k, v) in hresp.headers {
@@ -1501,8 +1714,11 @@ impl PipelineHost for RequestHost {
         Some(future.await)
     }
 
+    #[inline]
     fn step(&self, step: Step<'_>) {
-        self.steps.lock().unwrap().push(format!("{step:?}"));
+        if self.engine.dev {
+            self.steps.lock().unwrap().push(format!("{step:?}"));
+        }
     }
 
     async fn background(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {

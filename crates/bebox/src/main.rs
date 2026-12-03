@@ -438,6 +438,8 @@ async fn run_server(
     let rng = Arc::new(SystemRng::new());
     let initial_compiled = bebox_core::compile_project(source, config_file)?;
 
+    let is_dev = dev_watch.is_some();
+
     // Start real multi-host TCP Raft cluster (both SystemDb/Cartridge Raft AND
     // App `[db]` DynamicClusterNode) when `[cluster]` is declared; otherwise single-node.
     let (engine, cluster) = match &initial_compiled.cluster {
@@ -456,7 +458,7 @@ async fn run_server(
                 clock,
                 rng,
                 outbound,
-                true,
+                is_dev,
             )?;
             tracing::info!(
                 node_id = cluster_cfg.node_id,
@@ -474,7 +476,7 @@ async fn run_server(
                 clock,
                 rng,
                 outbound,
-                true,
+                is_dev,
             )?;
             (eng, None)
         }
@@ -547,6 +549,7 @@ async fn run_server(
         tracing::info!(listen = %admin_addr, "bebox dedicated admin listener started");
         tokio::spawn(async move {
             while let Ok((stream, peer)) = admin_listener.accept().await {
+                let _ = stream.set_nodelay(true);
                 let io = TokioIo::new(stream);
                 let st = Arc::clone(&admin_state);
                 let peer_ip = peer.ip();
@@ -583,6 +586,7 @@ async fn run_server(
             .accept()
             .await
             .map_err(|e| format!("accept failed: {e}"))?;
+        let _ = stream.set_nodelay(true);
         let st = Arc::clone(&state);
         let peer_ip = peer.ip();
         let acceptor = tls_acceptor.clone();
@@ -651,14 +655,19 @@ async fn serve_one(
         return serve_sse(Arc::clone(&state.engine), stream_cfg);
     }
 
+    use hyper::body::Body as _;
     let (parts, incoming) = req.into_parts();
-    let collected = match incoming.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return http::Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(full_body(Bytes::from_static(b"failed to read request body")))
-                .unwrap();
+    let collected = if incoming.is_end_stream() {
+        Bytes::new()
+    } else {
+        match incoming.collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => {
+                return http::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(full_body(Bytes::from_static(b"failed to read request body")))
+                    .unwrap();
+            }
         }
     };
 

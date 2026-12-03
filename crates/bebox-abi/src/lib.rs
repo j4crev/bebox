@@ -18,6 +18,8 @@ pub const WASM_HOST_CALL: &str = "host_call";
 pub const WASM_GUEST_ALLOC: &str = "bebox_alloc";
 /// Wasm guest export: `bebox_handle(handler_ptr: u32, handler_len: u32, req_ptr: u32, req_len: u32) -> u64`.
 pub const WASM_GUEST_HANDLE: &str = "bebox_handle";
+/// Optional Wasm guest export: `bebox_reset()` — reclaims per-request arena/buffers so pooled instances run indefinitely with zero memory growth.
+pub const WASM_GUEST_RESET: &str = "bebox_reset";
 
 /// Packs `(ptr, len)` into a single `u64` return value for the Wasm ABI.
 #[inline]

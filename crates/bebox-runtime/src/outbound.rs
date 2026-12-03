@@ -69,7 +69,8 @@ impl OutboundExecutor for HyperOutbound {
             .map_err(|e| format!("failed to build outbound request: {e}"))?;
 
         let client = self.client.clone();
-        self.handle.block_on(async move {
+        let handle = self.handle.clone();
+        let fut = async move {
             let resp = client
                 .request(http_req)
                 .await
@@ -98,6 +99,16 @@ impl OutboundExecutor for HyperOutbound {
                 headers,
                 body,
             })
-        })
+        };
+
+        if let Ok(cur) = tokio::runtime::Handle::try_current() {
+            if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else {
+                std::thread::scope(|s| s.spawn(|| handle.block_on(fut)).join().unwrap())
+            }
+        } else {
+            handle.block_on(fut)
+        }
     }
 }

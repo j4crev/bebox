@@ -3,25 +3,29 @@
 //! Supports both standard `.wasm` bytecode (when feature `wasm-jit` is enabled)
 //! and AOT-precompiled `.cwasm` modules (`BEBOXCW1` header, requiring ONLY
 //! `wasmtime/runtime` with zero Cranelift JIT in production `boxc` binaries!).
+//!
+//! Pre-links WASI Preview 1 + `bebox` host imports once via [`InstancePre`] and
+//! pools warm [`PooledInstance`]s per module so steady-state requests avoid
+//! `Linker` setup, `mmap`/`munmap` syscalls, and WASI reactor `_initialize` boots.
 
 #[cfg(feature = "wasm")]
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "wasm")]
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 #[cfg(feature = "wasm")]
 use bebox_abi::{
-    WASM_GUEST_ALLOC, WASM_GUEST_HANDLE, WASM_HOST_CALL, WASM_HOST_MODULE, dispatch_host_op,
-    pack_ptr_len, unpack_ptr_len,
+    WASM_GUEST_ALLOC, WASM_GUEST_HANDLE, WASM_GUEST_RESET, WASM_HOST_CALL, WASM_HOST_MODULE,
+    dispatch_host_op, pack_ptr_len, unpack_ptr_len,
 };
 #[cfg(feature = "wasm")]
 use serde_json::{Value, json};
 #[cfg(feature = "wasm")]
 use wasmtime::{
-    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
-    TypedFunc,
+    Caller, Config, Engine, InstancePre, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, TypedFunc,
 };
 
 /// Header magic for AOT-precompiled `wasmtime` handler artifacts produced by `boxc`.
@@ -32,6 +36,8 @@ pub struct WasmHandlerConfig {
     pub consume_fuel: bool,
     pub fuel_per_request: u64,
     pub max_memory_bytes: usize,
+    pub max_pooled_instances: usize,
+    pub max_pooled_memory_bytes: usize,
 }
 
 impl Default for WasmHandlerConfig {
@@ -40,6 +46,8 @@ impl Default for WasmHandlerConfig {
             consume_fuel: true,
             fuel_per_request: 50_000_000,
             max_memory_bytes: 64 * 1024 * 1024,
+            max_pooled_instances: 64,
+            max_pooled_memory_bytes: 32 * 1024 * 1024,
         }
     }
 }
@@ -62,18 +70,39 @@ pub fn precompile_wasm(wasm_bytes: &[u8], config: WasmHandlerConfig) -> Result<V
 
 #[cfg(feature = "wasm")]
 struct GuestState {
-    host: Arc<dyn BoxHost>,
+    /// Bound only for the duration of a single `invoke()` call; cleared to `None`
+    /// before returning the instance to the pool so no `Arc<BeboxEngine>` cycle forms.
+    host: Option<Arc<dyn BoxHost>>,
     limits: StoreLimits,
 }
 
-/// Manages compiled Wasm handler modules for fast in-process invocation.
+#[cfg(feature = "wasm")]
+struct PooledInstance {
+    store: Store<GuestState>,
+    memory: Memory,
+    alloc_fn: TypedFunc<u32, u32>,
+    handle_fn: TypedFunc<(u32, u32, u32, u32), u64>,
+    reset_fn: Option<TypedFunc<(), ()>>,
+    has_reactor_init: bool,
+    uses: u64,
+}
+
+#[cfg(feature = "wasm")]
+struct LoadedModule {
+    instance_pre: InstancePre<GuestState>,
+    pool: Mutex<Vec<PooledInstance>>,
+}
+
+/// Manages compiled Wasm handler modules and warm instance pools for fast in-process invocation.
 pub struct WasmHandlerRuntime {
     #[cfg(feature = "wasm")]
     engine: Engine,
     #[cfg(feature = "wasm")]
+    linker: Arc<Linker<GuestState>>,
+    #[cfg(feature = "wasm")]
     config: WasmHandlerConfig,
     #[cfg(feature = "wasm")]
-    modules: RwLock<HashMap<String, Module>>,
+    modules: RwLock<HashMap<String, Arc<LoadedModule>>>,
 }
 
 impl WasmHandlerRuntime {
@@ -84,8 +113,10 @@ impl WasmHandlerRuntime {
             wt.consume_fuel(config.consume_fuel);
             let engine =
                 Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+            let linker = Arc::new(build_shared_linker(&engine)?);
             Ok(Self {
                 engine,
+                linker,
                 config,
                 modules: RwLock::new(HashMap::new()),
             })
@@ -97,7 +128,8 @@ impl WasmHandlerRuntime {
         }
     }
 
-    /// Registers a `.wasm` bytecode module or AOT-precompiled `BEBOXCW1` blob.
+    /// Registers a `.wasm` bytecode module or AOT-precompiled `BEBOXCW1` blob,
+    /// pre-linking all WASI and `bebox` host imports once via [`InstancePre`].
     pub fn register_module(&self, path: &str, wasm_bytes: &[u8]) -> Result<(), String> {
         #[cfg(feature = "wasm")]
         {
@@ -119,10 +151,17 @@ impl WasmHandlerRuntime {
                     ));
                 }
             };
-            self.modules
-                .write()
-                .unwrap()
-                .insert(path.to_string(), module);
+            let instance_pre = self
+                .linker
+                .instantiate_pre(&module)
+                .map_err(|e| format!("failed to pre-link Wasm handler `{path}`: {e}"))?;
+            self.modules.write().unwrap().insert(
+                path.to_string(),
+                Arc::new(LoadedModule {
+                    instance_pre,
+                    pool: Mutex::new(Vec::new()),
+                }),
+            );
             Ok(())
         }
         #[cfg(not(feature = "wasm"))]
@@ -146,7 +185,74 @@ impl WasmHandlerRuntime {
         }
     }
 
-    /// Executes `handler_name` inside the Wasm module at `module_path`.
+    #[cfg(feature = "wasm")]
+    fn instantiate_fresh(
+        &self,
+        module_path: &str,
+        loaded: &LoadedModule,
+        host: Arc<dyn BoxHost>,
+    ) -> Result<PooledInstance, String> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(self.config.max_memory_bytes)
+            .build();
+        let mut store = Store::new(
+            &self.engine,
+            GuestState {
+                host: Some(host),
+                limits,
+            },
+        );
+        store.limiter(|s| &mut s.limits);
+        if self.config.consume_fuel {
+            store
+                .set_fuel(self.config.fuel_per_request)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let instance = loaded
+            .instance_pre
+            .instantiate(&mut store)
+            .map_err(|e| format!("failed to instantiate `{module_path}`: {e}"))?;
+
+        // WASI Preview 1 Reactor modules (e.g. Go `GOOS=wasip1 -buildmode=c-shared`,
+        // TinyGo, WASI libc) export `_initialize` to bootstrap their runtime once per instance.
+        let mut has_reactor_init = false;
+        if let Ok(init_fn) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
+            has_reactor_init = true;
+            init_fn
+                .call(&mut store, ())
+                .map_err(|e| format!("WASI reactor `_initialize` failed in `{module_path}`: {e}"))?;
+        }
+
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| format!("Wasm handler `{module_path}` missing `memory` export"))?;
+        let alloc_fn: TypedFunc<u32, u32> = instance
+            .get_typed_func(&mut store, WASM_GUEST_ALLOC)
+            .map_err(|e| {
+                format!("Wasm handler `{module_path}` missing `{WASM_GUEST_ALLOC}`: {e}")
+            })?;
+        let handle_fn: TypedFunc<(u32, u32, u32, u32), u64> = instance
+            .get_typed_func(&mut store, WASM_GUEST_HANDLE)
+            .map_err(|e| {
+                format!("Wasm handler `{module_path}` missing `{WASM_GUEST_HANDLE}`: {e}")
+            })?;
+        let reset_fn: Option<TypedFunc<(), ()>> = instance
+            .get_typed_func(&mut store, WASM_GUEST_RESET)
+            .ok();
+
+        Ok(PooledInstance {
+            store,
+            memory,
+            alloc_fn,
+            handle_fn,
+            reset_fn,
+            has_reactor_init,
+            uses: 0,
+        })
+    }
+
+    /// Executes `handler_name` inside a warm pooled Wasm instance for `module_path`.
     pub fn invoke(
         &self,
         module_path: &str,
@@ -156,7 +262,7 @@ impl WasmHandlerRuntime {
     ) -> Result<HandlerResponse, String> {
         #[cfg(feature = "wasm")]
         {
-            let module = self
+            let loaded = self
                 .modules
                 .read()
                 .unwrap()
@@ -164,116 +270,98 @@ impl WasmHandlerRuntime {
                 .cloned()
                 .ok_or_else(|| format!("Wasm module `{module_path}` not loaded"))?;
 
-            let limits = StoreLimitsBuilder::new()
-                .memory_size(self.config.max_memory_bytes)
-                .build();
-            let mut store = Store::new(&self.engine, GuestState { host, limits });
-            store.limiter(|s| &mut s.limits);
-            if self.config.consume_fuel {
-                store
-                    .set_fuel(self.config.fuel_per_request)
-                    .map_err(|e| e.to_string())?;
+            let popped = loaded.pool.lock().unwrap().pop();
+            let mut inst = match popped {
+                Some(mut existing) => {
+                    existing.store.data_mut().host = Some(host);
+                    existing
+                }
+                None => self.instantiate_fresh(module_path, &loaded, host)?,
+            };
+
+            if self.config.consume_fuel
+                && let Err(e) = inst.store.set_fuel(self.config.fuel_per_request)
+            {
+                inst.store.data_mut().host = None;
+                return Err(e.to_string());
             }
-
-            let mut linker = Linker::new(&self.engine);
-            register_wasi_preview1_shims(&mut linker)?;
-            linker
-                .func_wrap(
-                    WASM_HOST_MODULE,
-                    WASM_HOST_CALL,
-                    |mut caller: Caller<'_, GuestState>,
-                     op_ptr: u32,
-                     op_len: u32,
-                     arg_ptr: u32,
-                     arg_len: u32|
-                     -> u64 {
-                        let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
-                        else {
-                            return 0;
-                        };
-                        let op_bytes = read_guest_bytes(&mem, &caller, op_ptr, op_len);
-                        let arg_bytes = read_guest_bytes(&mem, &caller, arg_ptr, arg_len);
-
-                        let response_json = match (op_bytes, arg_bytes) {
-                            (Ok(op_b), Ok(arg_b)) => {
-                                let op = String::from_utf8_lossy(&op_b).to_string();
-                                let arg_val: Value =
-                                    serde_json::from_slice(&arg_b).unwrap_or(Value::Null);
-                                let host_ref = Arc::clone(&caller.data().host);
-                                match dispatch_host_op(host_ref.as_ref(), &op, &arg_val) {
-                                    Ok(v) => json!({ "ok": v }),
-                                    Err(e) => json!({ "err": e }),
-                                }
-                            }
-                            _ => json!({ "err": "invalid guest memory slice in host_call" }),
-                        };
-
-                        let bytes = serde_json::to_vec(&response_json).unwrap_or_default();
-                        write_guest_allocated(&mut caller, &bytes).unwrap_or(0)
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-
-            let instance = linker
-                .instantiate(&mut store, &module)
-                .map_err(|e| format!("failed to instantiate `{module_path}`: {e}"))?;
-
-            // WASI Preview 1 Reactor modules (e.g. Go `GOOS=wasip1 -buildmode=c-shared`,
-            // TinyGo, WASI libc) export `_initialize` to bootstrap their runtime once.
-            if let Ok(init_fn) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
-                init_fn
-                    .call(&mut store, ())
-                    .map_err(|e| format!("WASI reactor `_initialize` failed in `{module_path}`: {e}"))?;
-            }
-
-            let memory = instance
-                .get_memory(&mut store, "memory")
-                .ok_or_else(|| format!("Wasm handler `{module_path}` missing `memory` export"))?;
-            let alloc: TypedFunc<u32, u32> = instance
-                .get_typed_func(&mut store, WASM_GUEST_ALLOC)
-                .map_err(|e| {
-                    format!("Wasm handler `{module_path}` missing `{WASM_GUEST_ALLOC}`: {e}")
-                })?;
-            let handle: TypedFunc<(u32, u32, u32, u32), u64> = instance
-                .get_typed_func(&mut store, WASM_GUEST_HANDLE)
-                .map_err(|e| {
-                    format!("Wasm handler `{module_path}` missing `{WASM_GUEST_HANDLE}`: {e}")
-                })?;
 
             let h_bytes = handler_name.as_bytes();
-            let req_bytes = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+            let req_bytes = match serde_json::to_vec(req) {
+                Ok(b) => b,
+                Err(e) => {
+                    inst.store.data_mut().host = None;
+                    return Err(e.to_string());
+                }
+            };
 
-            let h_ptr = alloc
-                .call(&mut store, h_bytes.len() as u32)
-                .map_err(|e| format!("guest alloc failed: {e}"))?;
-            memory
-                .write(&mut store, h_ptr as usize, h_bytes)
-                .map_err(|e| format!("guest memory write failed: {e}"))?;
+            let call_res = (|| -> Result<HandlerResponse, String> {
+                let h_ptr = inst
+                    .alloc_fn
+                    .call(&mut inst.store, h_bytes.len() as u32)
+                    .map_err(|e| format!("guest alloc failed: {e}"))?;
+                inst.memory
+                    .write(&mut inst.store, h_ptr as usize, h_bytes)
+                    .map_err(|e| format!("guest memory write failed: {e}"))?;
 
-            let req_ptr = alloc
-                .call(&mut store, req_bytes.len() as u32)
-                .map_err(|e| format!("guest alloc failed: {e}"))?;
-            memory
-                .write(&mut store, req_ptr as usize, &req_bytes)
-                .map_err(|e| format!("guest memory write failed: {e}"))?;
+                let req_ptr = inst
+                    .alloc_fn
+                    .call(&mut inst.store, req_bytes.len() as u32)
+                    .map_err(|e| format!("guest alloc failed: {e}"))?;
+                inst.memory
+                    .write(&mut inst.store, req_ptr as usize, &req_bytes)
+                    .map_err(|e| format!("guest memory write failed: {e}"))?;
 
-            let packed = handle
-                .call(
-                    &mut store,
-                    (h_ptr, h_bytes.len() as u32, req_ptr, req_bytes.len() as u32),
-                )
-                .map_err(|e| {
-                    format!("Wasm handler `{module_path}#{handler_name}` trapped: {e}")
-                })?;
+                let packed = inst
+                    .handle_fn
+                    .call(
+                        &mut inst.store,
+                        (h_ptr, h_bytes.len() as u32, req_ptr, req_bytes.len() as u32),
+                    )
+                    .map_err(|e| {
+                        format!("Wasm handler `{module_path}#{handler_name}` trapped: {e}")
+                    })?;
 
-            let (out_ptr, out_len) = unpack_ptr_len(packed);
-            let mut out_bytes = vec![0u8; out_len as usize];
-            memory
-                .read(&store, out_ptr as usize, &mut out_bytes)
-                .map_err(|e| format!("failed to read Wasm handler response: {e}"))?;
+                let (out_ptr, out_len) = unpack_ptr_len(packed);
+                let out_start = out_ptr as usize;
+                let out_end = out_start
+                    .checked_add(out_len as usize)
+                    .ok_or_else(|| "Wasm handler response slice overflow".to_string())?;
+                let parsed = {
+                    let mem_data = inst.memory.data(&inst.store);
+                    let out_slice = mem_data.get(out_start..out_end).ok_or_else(|| {
+                        "Wasm handler response slice out of bounds".to_string()
+                    })?;
+                    serde_json::from_slice::<HandlerResponse>(out_slice)
+                        .map_err(|e| format!("invalid JSON response from Wasm handler: {e}"))?
+                };
 
-            serde_json::from_slice(&out_bytes)
-                .map_err(|e| format!("invalid JSON response from Wasm handler: {e}"))
+                if let Some(ref reset_fn) = inst.reset_fn {
+                    reset_fn
+                        .call(&mut inst.store, ())
+                        .map_err(|e| format!("guest reset failed: {e}"))?;
+                }
+                Ok(parsed)
+            })();
+
+            // Always detach the per-request host before returning or dropping.
+            inst.store.data_mut().host = None;
+
+            if call_res.is_ok() {
+                inst.uses += 1;
+                let mem_ok =
+                    inst.memory.data_size(&inst.store) <= self.config.max_pooled_memory_bytes;
+                let arena_ok =
+                    inst.reset_fn.is_some() || inst.has_reactor_init || inst.uses < 256;
+                if mem_ok && arena_ok {
+                    let mut pool = loaded.pool.lock().unwrap();
+                    if pool.len() < self.config.max_pooled_instances {
+                        pool.push(inst);
+                    }
+                }
+            }
+
+            call_res
         }
         #[cfg(not(feature = "wasm"))]
         {
@@ -286,16 +374,54 @@ impl WasmHandlerRuntime {
 }
 
 #[cfg(feature = "wasm")]
-fn read_guest_bytes(
-    mem: &Memory,
-    caller: &Caller<'_, GuestState>,
-    ptr: u32,
-    len: u32,
-) -> Result<Vec<u8>, String> {
-    let mut buf = vec![0u8; len as usize];
-    mem.read(caller, ptr as usize, &mut buf)
+fn build_shared_linker(engine: &Engine) -> Result<Linker<GuestState>, String> {
+    let mut linker = Linker::new(engine);
+    register_wasi_preview1_shims(&mut linker)?;
+    linker
+        .func_wrap(
+            WASM_HOST_MODULE,
+            WASM_HOST_CALL,
+            |mut caller: Caller<'_, GuestState>,
+             op_ptr: u32,
+             op_len: u32,
+             arg_ptr: u32,
+             arg_len: u32|
+             -> u64 {
+                let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return 0;
+                };
+                let host_opt = caller.data().host.clone();
+                let Some(host_ref) = host_opt else {
+                    return 0;
+                };
+
+                let response_json = {
+                    let data = mem.data(&caller);
+                    let op_end = (op_ptr as usize).checked_add(op_len as usize);
+                    let arg_end = (arg_ptr as usize).checked_add(arg_len as usize);
+                    match (
+                        op_end.and_then(|e| data.get(op_ptr as usize..e)),
+                        arg_end.and_then(|e| data.get(arg_ptr as usize..e)),
+                    ) {
+                        (Some(op_b), Some(arg_b)) => {
+                            let op = std::str::from_utf8(op_b).unwrap_or("");
+                            let arg_val: Value =
+                                serde_json::from_slice(arg_b).unwrap_or(Value::Null);
+                            match dispatch_host_op(host_ref.as_ref(), op, &arg_val) {
+                                Ok(v) => json!({ "ok": v }),
+                                Err(e) => json!({ "err": e }),
+                            }
+                        }
+                        _ => json!({ "err": "invalid guest memory slice in host_call" }),
+                    }
+                };
+
+                let bytes = serde_json::to_vec(&response_json).unwrap_or_default();
+                write_guest_allocated(&mut caller, &bytes).unwrap_or(0)
+            },
+        )
         .map_err(|e| e.to_string())?;
-    Ok(buf)
+    Ok(linker)
 }
 
 #[cfg(feature = "wasm")]
@@ -365,7 +491,12 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
             WASI,
             "clock_time_get",
             |mut c: Caller<'_, GuestState>, _id: u32, _prec: u64, out_ptr: u32| -> i32 {
-                let ns = c.data().host.now_ms().saturating_mul(1_000_000);
+                let ns = c
+                    .data()
+                    .host
+                    .as_ref()
+                    .map(|h| h.now_ms().saturating_mul(1_000_000))
+                    .unwrap_or(0);
                 if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
                     let _ = m.write(&mut c, out_ptr as usize, &ns.to_le_bytes());
                 }
@@ -391,12 +522,14 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
             "random_get",
             |mut c: Caller<'_, GuestState>, buf_ptr: u32, buf_len: u32| -> i32 {
                 let mut out = vec![0u8; buf_len as usize];
-                let mut i = 0;
-                while i < out.len() {
-                    let r = c.data().host.rand_u64().to_le_bytes();
-                    let n = (out.len() - i).min(8);
-                    out[i..i + n].copy_from_slice(&r[..n]);
-                    i += n;
+                if let Some(host) = c.data().host.as_ref() {
+                    let mut i = 0;
+                    while i < out.len() {
+                        let r = host.rand_u64().to_le_bytes();
+                        let n = (out.len() - i).min(8);
+                        out[i..i + n].copy_from_slice(&r[..n]);
+                        i += n;
+                    }
                 }
                 if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
                     let _ = m.write(&mut c, buf_ptr as usize, &out);
@@ -433,11 +566,12 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
                         text.extend_from_slice(&chunk);
                     }
                 }
-                if !text.is_empty() && (fd == 1 || fd == 2) {
+                if !text.is_empty()
+                    && (fd == 1 || fd == 2)
+                    && let Some(host) = c.data().host.as_ref()
+                {
                     let level = if fd == 2 { "warn" } else { "info" };
-                    c.data()
-                        .host
-                        .log(level, String::from_utf8_lossy(&text).trim_end());
+                    host.log(level, String::from_utf8_lossy(&text).trim_end());
                 }
                 let _ = m.write(&mut c, nwritten_ptr as usize, &total.to_le_bytes());
                 0

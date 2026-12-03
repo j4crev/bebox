@@ -4,22 +4,28 @@
 //! native Go, Ruby, or legacy HTTP apps) configured under `[workers.<name>]` in
 //! `bebox.toml`.
 //!
-//! - **Stdio NDJSON RPC mode** (default when `url` is omitted): communicates over
-//!   piped stdin/stdout with bidirectional `host_call` / `host_result` callbacks so
-//!   external workers retain full access to `BoxHost` (`db.*`, `fetch`, `journal.*`,
-//!   `call`, `now_ms`, `rand_u64`) including exact ReadSet tracking and PKU secrets.
+//! - **Stdio NDJSON RPC mode** (default when `url` is omitted): maintains a bounded,
+//!   lazily-spawned LIFO pool of warm subprocesses communicating over piped stdin/stdout
+//!   with bidirectional `host_call` / `host_result` callbacks so external workers retain
+//!   full access to `BoxHost` (`db.*`, `fetch`, `journal.*`, `call`, `now_ms`, `rand_u64`)
+//!   while scaling across CPU cores under concurrency.
 //! - **HTTP proxy mode** (when `url` is configured): spawns the optional subprocess
-//!   and forwards matching requests over HTTP to `url`.
+//!   and forwards matching requests over a shared keep-alive HTTP client to `url`.
 //! - Automatically restarts crashed worker processes and cleanly terminates children
 //!   on `Drop`.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse, dispatch_host_op};
 use bebox_core::config::WorkerConfig;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -69,17 +75,31 @@ impl Drop for LiveChild {
     }
 }
 
+struct StdioPoolState {
+    /// LIFO stack of idle warm subprocesses (most-recently-used popped first).
+    idle: Vec<LiveChild>,
+    /// Number of checked-out subprocesses currently serving an in-flight request.
+    in_flight: usize,
+}
+
 struct SupervisedWorker {
     name: String,
     cfg: WorkerConfig,
-    /// Active stdio child (restarted lazily on crash).
-    child: Mutex<Option<LiveChild>>,
+    max_pool_size: usize,
+    /// Bounded pool of warm stdio child processes.
+    pool: Mutex<StdioPoolState>,
+    pool_cv: Condvar,
     /// Optional background HTTP server child when `cfg.url` is set alongside `cfg.command`.
     http_child: Mutex<Option<Child>>,
+    /// Shared keep-alive HTTP client for HTTP-mode workers.
+    http_client: Client<HttpConnector, Full<Bytes>>,
 }
 
 impl Drop for SupervisedWorker {
     fn drop(&mut self) {
+        if let Ok(mut st) = self.pool.lock() {
+            st.idle.clear();
+        }
         if let Ok(mut g) = self.http_child.lock()
             && let Some(mut c) = g.take()
         {
@@ -91,11 +111,27 @@ impl Drop for SupervisedWorker {
 
 impl SupervisedWorker {
     fn new(name: String, cfg: WorkerConfig) -> Self {
+        let default_parallelism = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .max(1);
+        let max_pool_size = cfg.pool_size.unwrap_or(default_parallelism).max(1);
+
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        let http_client = Client::builder(TokioExecutor::new()).build(connector);
+
         Self {
             name,
             cfg,
-            child: Mutex::new(None),
+            max_pool_size,
+            pool: Mutex::new(StdioPoolState {
+                idle: Vec::with_capacity(max_pool_size),
+                in_flight: 0,
+            }),
+            pool_cv: Condvar::new(),
             http_child: Mutex::new(None),
+            http_client,
         }
     }
 
@@ -134,6 +170,55 @@ impl SupervisedWorker {
             stdin,
             stdout: BufReader::new(stdout),
         })
+    }
+
+    /// Acquires one warm `LiveChild` slot from the bounded pool (or reserves an
+    /// `in_flight` permit to spawn a fresh one outside the pool mutex).
+    fn checkout_stdio(&self) -> Result<LiveChild, String> {
+        let popped = {
+            let mut st = self.pool.lock().unwrap();
+            loop {
+                while let Some(mut lc) = st.idle.pop() {
+                    if matches!(lc.child.try_wait(), Ok(None)) {
+                        st.in_flight += 1;
+                        return Ok(lc);
+                    }
+                    // Dead idle process: drop & try next.
+                }
+                if st.in_flight < self.max_pool_size {
+                    st.in_flight += 1;
+                    break None;
+                }
+                st = self.pool_cv.wait(st).unwrap();
+            }
+        };
+
+        if let Some(lc) = popped {
+            return Ok(lc);
+        }
+
+        match self.spawn_stdio() {
+            Ok(lc) => Ok(lc),
+            Err(e) => {
+                self.release_permit_only();
+                Err(e)
+            }
+        }
+    }
+
+    fn checkin_stdio(&self, lc: LiveChild) {
+        let mut st = self.pool.lock().unwrap();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.idle.len() < self.max_pool_size {
+            st.idle.push(lc);
+        }
+        self.pool_cv.notify_one();
+    }
+
+    fn release_permit_only(&self) {
+        let mut st = self.pool.lock().unwrap();
+        st.in_flight = st.in_flight.saturating_sub(1);
+        self.pool_cv.notify_one();
     }
 
     fn ensure_http_child(&self) -> Result<(), String> {
@@ -182,22 +267,18 @@ impl SupervisedWorker {
             return self.invoke_http(url, req);
         }
 
-        // Attempt once with cached child, automatically restarting once on broken pipe / crash.
+        // Attempt once with a pooled child, automatically restarting once on broken pipe / crash.
         for attempt in 0..2 {
-            let mut guard = self.child.lock().unwrap();
-            let dead = match guard.as_mut() {
-                Some(lc) => !matches!(lc.child.try_wait(), Ok(None)),
-                None => true,
-            };
-            if dead {
-                *guard = Some(self.spawn_stdio()?);
-            }
-            let lc = guard.as_mut().unwrap();
-            match self.exchange_stdio(lc, file, export, req, host) {
-                Ok(resp) => return Ok(resp),
+            let mut lc = self.checkout_stdio()?;
+            match self.exchange_stdio(&mut lc, file, export, req, host) {
+                Ok(resp) => {
+                    self.checkin_stdio(lc);
+                    return Ok(resp);
+                }
                 Err(e) => {
-                    // Kill & clear broken child so the next attempt spawns a fresh one.
-                    *guard = None;
+                    // Drop broken child & release its pool permit so next attempt spawns fresh.
+                    drop(lc);
+                    self.release_permit_only();
                     if attempt == 1 {
                         return Err(format!("Tier 3 worker `{}` failed: {e}", self.name));
                     }
@@ -280,15 +361,9 @@ impl SupervisedWorker {
         };
         let method = req.method.clone();
         let headers = req.headers.clone();
+        let client = self.http_client.clone();
 
         let fut = async move {
-            use bytes::Bytes;
-            use http_body_util::{BodyExt, Full};
-            use hyper_util::client::legacy::Client;
-            use hyper_util::client::legacy::connect::HttpConnector;
-            use hyper_util::rt::TokioExecutor;
-
-            let client = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
             let mut b = http::Request::builder()
                 .method(method.as_str())
                 .uri(&url);
@@ -336,7 +411,12 @@ impl SupervisedWorker {
         };
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.block_on(fut)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else {
+                let h = handle.clone();
+                std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+            }
         } else {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -362,7 +442,10 @@ impl WorkerRuntime {
             for ext in &cfg.extensions {
                 ext_map.insert(ext.clone(), name.clone());
             }
-            workers.insert(name.clone(), Arc::new(SupervisedWorker::new(name.clone(), cfg.clone())));
+            workers.insert(
+                name.clone(),
+                Arc::new(SupervisedWorker::new(name.clone(), cfg.clone())),
+            );
         }
         Self { workers, ext_map }
     }

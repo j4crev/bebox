@@ -12,7 +12,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dimedb::disk::{Dir, FileDir};
@@ -272,6 +272,8 @@ pub struct SystemDb {
     backend: SystemBackend,
     node_id: u64,
     next_op_id: AtomicU64,
+    /// Authoritative fast-path flag for `SystemBackend::Local` when zero keys are revoked.
+    local_has_revocations: AtomicBool,
 }
 
 impl SystemDb {
@@ -293,11 +295,17 @@ impl SystemDb {
         opts.log_size = 4 << 20; // compact 4 MiB WAL segments for system metadata
         opts.abort_on_writer_panic = true;
         let engine = Engine::<SystemProgram>::start(dir, opts).map_err(|e| e.to_string())?;
-        let recovered_seq = engine.read(|s| s.meta.get(&()).copied().unwrap_or(0));
+        let (recovered_seq, has_revoked) = engine.read(|s| {
+            (
+                s.meta.get(&()).copied().unwrap_or(0),
+                !s.revoked.is_empty(),
+            )
+        });
         Ok(Arc::new(Self {
             backend: SystemBackend::Local(engine),
             node_id: 0,
             next_op_id: AtomicU64::new(recovered_seq.saturating_add(1)),
+            local_has_revocations: AtomicBool::new(has_revoked),
         }))
     }
 
@@ -312,6 +320,7 @@ impl SystemDb {
             backend: SystemBackend::Cluster(node),
             node_id,
             next_op_id: AtomicU64::new(recovered_seq.saturating_add(1)),
+            local_has_revocations: AtomicBool::new(true),
         })
     }
 
@@ -400,17 +409,31 @@ impl SystemDb {
     }
 
     /// Wait-free check whether an API key or token identifier has been revoked.
+    #[inline]
     pub fn is_revoked(&self, key: &str) -> Option<RevocationRow> {
-        self.read_state(|s| s.revoked.get(&key.to_string()).cloned())
+        if matches!(self.backend, SystemBackend::Local(_))
+            && !self.local_has_revocations.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        self.read_state(|s| {
+            if s.revoked.is_empty() {
+                None
+            } else {
+                s.revoked.get(&key.to_string()).cloned()
+            }
+        })
     }
 
     /// Durably revokes an API key or token identifier (takes effect immediately across the box).
     pub fn revoke_key(&self, key: &str, at_ms: u64, reason: impl Into<String>) -> Result<(), String> {
+        self.local_has_revocations.store(true, Ordering::Release);
         self.call_cmd(SystemCommand::RevokeKey {
             key: key.to_string(),
             at_ms,
             reason: reason.into(),
         })?;
+        self.local_has_revocations.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -419,6 +442,14 @@ impl SystemDb {
         self.call_cmd(SystemCommand::UnrevokeKey {
             key: key.to_string(),
         })?;
+        match &self.backend {
+            SystemBackend::Local(engine) => {
+                let any_left = engine.read(|s| !s.revoked.is_empty());
+                self.local_has_revocations.store(any_left, Ordering::Release);
+            }
+            #[cfg(feature = "cluster")]
+            SystemBackend::Cluster(_) => {}
+        }
         Ok(())
     }
 

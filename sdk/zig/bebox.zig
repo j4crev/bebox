@@ -57,3 +57,8 @@ pub export fn bebox_alloc(len: u32) u32 {
     const slice = allocator().alloc(u8, n) catch return 0;
     return @intCast(@intFromPtr(slice.ptr));
 }
+
+/// Resets the per-request bump arena after the host finishes reading the response.
+pub export fn bebox_reset() void {
+    resetArena();
+}

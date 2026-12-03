@@ -2,8 +2,9 @@
 //!
 //! Compiles a declarative `DynamicSchema` (e.g. `preset = "ledger"`, `preset = "holds"`,
 //! or custom `[[db.tables]]` + `[[db.commands]]`) straight into strongly typed native
-//! Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>` code with zero JSON
-//! parsing and zero Wasm boundary overhead.
+//! Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>` code with zero Wasm
+//! boundary or `DynamicProgram` `OrderedKey` overhead, plus a [`bebox_runtime::FusedDbBackend`]
+//! adapter so `BeboxEngine` executes directly against native `Tier0State` B-trees.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -28,11 +29,10 @@ pub fn can_fuse_tier0(schema: &DynamicSchema) -> bool {
         if c.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
             return false;
         }
-        if let Some(rule) = &c.rule {
-            // Skip `count` loads in Tier 0 fast-path if any exist.
-            if rule.load.values().any(|l| l.count.is_some()) {
-                return false;
-            }
+        if let Some(rule) = &c.rule
+            && rule.load.values().any(|l| l.count.is_some())
+        {
+            return false;
         }
     }
     for r in &schema.replies {
@@ -44,25 +44,32 @@ pub fn can_fuse_tier0(schema: &DynamicSchema) -> bool {
 }
 
 /// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_db.rs`)
-/// implementing `Tier0State`, `Tier0Command`, `Tier0Reply`, `Tier0Program`, and
-/// `Tier0Engine` directly over `dimedb::Engine<Tier0Program>`.
+/// implementing `Tier0State`, `Tier0Command`, `Tier0Reply`, `Tier0Program`,
+/// `Tier0Engine`, and `Tier0FusedDb` (`impl bebox_runtime::FusedDbBackend`) directly
+/// over `dimedb::Engine<Tier0Program>`.
 pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String> {
     if !can_fuse_tier0(schema) {
         return Err("schema contains non-declarative or unsupported types for Tier 0 fusion".into());
     }
 
-    let mut out = String::with_capacity(8192);
+    let mut out = String::with_capacity(16384);
     writeln!(
         out,
         "//! Auto-generated Tier 0 zero-allocation `dimedb` engine synthesized by `boxc`.\n\
          #![forbid(unsafe_code)]\n\
-         #![allow(dead_code, unused_variables, clippy::all)]\n\n\
+         #![allow(dead_code, unused_variables, unused_parens, clippy::all)]\n\n\
          use std::path::Path;\n\
+         use std::sync::Arc;\n\
+         use bebox_core::ReadSetCache;\n\
+         use bebox_runtime::FusedDbBackend;\n\
          use dimedb::disk::Dir;\n\
          use dimedb::program::{{Program, Verdict}};\n\
          use dimedb::table::{{Row, Table}};\n\
-         use dimedb::{{Decode, Encode, Engine, Options, Outcome, Tables}};\n\
-         use serde::{{Deserialize, Serialize}};\n"
+         use dimedb::{{Decode, Encode, Engine, Lookup, Options, Outcome, Tables}};\n\
+         use dimedb_wasm::dynamic::{{DynamicChangeEvent, DynamicRowChange, DynamicSchema}};\n\
+         use serde::{{Deserialize, Serialize}};\n\
+         use serde_json::{{Value, json}};\n\
+         use tokio::sync::broadcast;\n"
     )
     .unwrap();
 
@@ -80,6 +87,15 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
             writeln!(out, "    pub {}: {rty},", sanitize_ident(&f.name)).unwrap();
         }
         writeln!(out, "}}\n").unwrap();
+
+        writeln!(out, "impl {row_name} {{\n    pub fn to_json(&self) -> Value {{\n        json!({{")
+            .unwrap();
+        for f in &t.fields {
+            let fid = sanitize_ident(&f.name);
+            let expr = to_json_expr(&format!("self.{fid}"), &f.ty);
+            writeln!(out, "            {:?}: {expr},", f.name).unwrap();
+        }
+        writeln!(out, "        }})\n    }}\n}}\n").unwrap();
     }
 
     // 2. `#[derive(Tables)] pub struct Tier0State`
@@ -125,7 +141,7 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
     }
     writeln!(out, "}}\n").unwrap();
 
-    // 4. `Tier0Reply` enum
+    // 4. `Tier0Reply` enum + `to_json`
     writeln!(
         out,
         "#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]\n\
@@ -146,6 +162,43 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
         }
     }
     writeln!(out, "}}\n").unwrap();
+
+    writeln!(
+        out,
+        "impl Tier0Reply {{\n    pub fn to_json(&self) -> Value {{\n        match self {{"
+    )
+    .unwrap();
+    if schema.replies.is_empty() {
+        writeln!(out, "            _ => json!({{}}),").unwrap();
+    } else {
+        for r in &schema.replies {
+            let vname = pascal_case(&r.name);
+            if r.fields.is_empty() {
+                writeln!(
+                    out,
+                    "            Tier0Reply::{vname} => json!({{ \"kind\": {:?} }}),",
+                    r.name
+                )
+                .unwrap();
+            } else {
+                let binds: Vec<String> = r.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
+                writeln!(
+                    out,
+                    "            Tier0Reply::{vname} {{ {} }} => json!({{\n                \"kind\": {:?},",
+                    binds.join(", "),
+                    r.name
+                )
+                .unwrap();
+                for f in &r.fields {
+                    let fid = sanitize_ident(&f.name);
+                    let expr = to_json_expr(&format!("(*{fid})"), &f.ty);
+                    writeln!(out, "                {:?}: {expr},", f.name).unwrap();
+                }
+                writeln!(out, "            }}),").unwrap();
+            }
+        }
+    }
+    writeln!(out, "        }}\n    }}\n}}\n").unwrap();
 
     // 5. `impl Program for Tier0Program`
     writeln!(
@@ -177,14 +230,11 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
             .unwrap();
         }
 
-        // Bind `cmd_<field>` helpers so expression translation is uniform.
         let mut cmd_ref_fields = BTreeSet::new();
         for f in &c.fields {
-            let id = sanitize_ident(&f.name);
-            cmd_ref_fields.insert(id);
+            cmd_ref_fields.insert(sanitize_ident(&f.name));
         }
 
-        // Emit loads.
         let mut optional_vars = BTreeSet::new();
         for (var_name, load) in &rule.load {
             let var_id = sanitize_ident(var_name);
@@ -192,7 +242,13 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
                 let tbl_id = sanitize_ident(tbl);
                 let key_rust = translate_expr(key_expr, &optional_vars, &cmd_ref_fields);
                 if let Some(rej) = &load.or_reject {
-                    let rej_expr = format_reply_ctor(schema, rej, &std::collections::BTreeMap::new(), &optional_vars, &cmd_ref_fields);
+                    let rej_expr = format_reply_ctor(
+                        schema,
+                        rej,
+                        &std::collections::BTreeMap::new(),
+                        &optional_vars,
+                        &cmd_ref_fields,
+                    );
                     writeln!(
                         out,
                         "                let Some({var_id}) = state.{tbl_id}.get(&({key_rust})) else {{\n\
@@ -211,10 +267,10 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
             }
         }
 
-        // Emit require guards.
         for req in &rule.require {
             let cond = translate_expr(&req.check, &optional_vars, &cmd_ref_fields);
-            let rej_expr = format_reply_ctor(schema, &req.reject, &req.with, &optional_vars, &cmd_ref_fields);
+            let rej_expr =
+                format_reply_ctor(schema, &req.reject, &req.with, &optional_vars, &cmd_ref_fields);
             writeln!(
                 out,
                 "                if !({cond}) {{\n\
@@ -224,7 +280,6 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
             .unwrap();
         }
 
-        // Emit writes.
         writeln!(out, "                let mut writes = Vec::new();").unwrap();
         for put in &rule.put {
             let tbl = schema
@@ -299,6 +354,9 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
              pub fn call(&self, request_id: u128, cmd: Tier0Command) -> Result<Outcome<Tier0Reply>, String> {{\n\
                  self.engine.call(request_id, cmd).map_err(|e| e.to_string())\n\
              }}\n\n\
+             pub fn lookup(&self, request_id: u128) -> Result<Lookup<Tier0Reply>, String> {{\n\
+                 self.engine.lookup(request_id).map_err(|e| e.to_string())\n\
+             }}\n\n\
              pub fn read<R>(&self, f: impl FnOnce(&Tier0State) -> R) -> R {{\n\
                  self.engine.read(f)\n\
              }}"
@@ -318,9 +376,270 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
         )
         .unwrap();
     }
+    writeln!(out, "}}\n").unwrap();
 
-    writeln!(out, "}}").unwrap();
+    // 6. JSON parsing helpers + `Tier0FusedDb` (`impl FusedDbBackend`) so `BeboxEngine`
+    //    executes directly against native `Tier0Engine` in `boxc` builds!
+    writeln!(
+        out,
+        "fn parse_u64_json(v: &Value) -> Result<u64, String> {{\n\
+             v.as_u64()\n\
+                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))\n\
+                 .ok_or_else(|| format!(\"expected unsigned integer, got {{v}}\"))\n\
+         }}\n\
+         fn parse_i64_json(v: &Value) -> Result<i64, String> {{\n\
+             v.as_i64()\n\
+                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))\n\
+                 .ok_or_else(|| format!(\"expected signed integer, got {{v}}\"))\n\
+         }}\n\
+         fn parse_u128_json(v: &Value) -> Result<u128, String> {{\n\
+             v.as_u64()\n\
+                 .map(u128::from)\n\
+                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))\n\
+                 .ok_or_else(|| format!(\"expected u128, got {{v}}\"))\n\
+         }}\n\
+         fn parse_i128_json(v: &Value) -> Result<i128, String> {{\n\
+             v.as_i64()\n\
+                 .map(i128::from)\n\
+                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))\n\
+                 .ok_or_else(|| format!(\"expected i128, got {{v}}\"))\n\
+         }}\n\n\
+         pub struct Tier0FusedDb {{\n\
+             pub tier0: Tier0Engine,\n\
+             pub schema: Arc<DynamicSchema>,\n\
+         }}\n\n\
+         impl FusedDbBackend for Tier0FusedDb {{\n\
+             fn schema(&self) -> &DynamicSchema {{\n\
+                 &self.schema\n\
+             }}\n\n\
+             fn published_seq(&self) -> u64 {{\n\
+                 self.tier0.engine.published_seq()\n\
+             }}\n\n\
+             fn get_json(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {{"
+    )
+    .unwrap();
+
+    for t in &schema.tables {
+        let tid = sanitize_ident(&t.name);
+        let parse_k = from_json_expr("key", &t.key);
+        writeln!(
+            out,
+            "        if table.eq_ignore_ascii_case({:?}) {{\n\
+                 let k = {parse_k}?;\n\
+                 return Ok(self.tier0.engine.read(|s| s.{tid}.get(&k).map(|r| r.to_json())));\n\
+             }}",
+            t.name
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
+         fn list_json(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {{\n\
+             let cap = if limit == 0 {{ 50 }} else {{ limit.min(1000) }};"
+    )
+    .unwrap();
+
+    for t in &schema.tables {
+        let tid = sanitize_ident(&t.name);
+        let parse_after = from_json_expr("ak", &t.key);
+        let key_json = to_json_expr("(*k)", &t.key);
+        writeln!(
+            out,
+            "        if table.eq_ignore_ascii_case({:?}) {{\n\
+                 let after_k = match after {{\n\
+                     Some(ak) if !ak.is_null() => Some({parse_after}?),\n\
+                     _ => None,\n\
+                 }};\n\
+                 return Ok(self.tier0.engine.read(|s| {{\n\
+                     let mut rows = Vec::new();\n\
+                     let mut last_key: Option<Value> = None;\n\
+                     for (k, r) in s.{tid}.iter() {{\n\
+                         if let Some(ref ak) = after_k {{\n\
+                             if k <= ak {{ continue; }}\n\
+                         }}\n\
+                         if rows.len() >= cap {{\n\
+                             return json!({{ \"rows\": rows, \"next_cursor\": last_key }});\n\
+                         }}\n\
+                         let kj = {key_json};\n\
+                         last_key = Some(kj.clone());\n\
+                         rows.push(json!({{ \"key\": kj, \"row\": r.to_json() }}));\n\
+                     }}\n\
+                     json!({{ \"rows\": rows, \"next_cursor\": Value::Null }})\n\
+                 }}));\n\
+             }}",
+            t.name
+        )
+        .unwrap();
+    }
+    writeln!(
+        out,
+        "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
+         fn find_json(&self, table: &str, index: &str, value: &Value, limit: usize) -> Result<Value, String> {{\n\
+             let cap = if limit == 0 {{ 50 }} else {{ limit.min(1000) }};\n\
+             let field_name = index.strip_prefix(\"by_\").unwrap_or(index);\n\
+             let listed = self.list_json(table, None, 1000)?;\n\
+             let mut matched = Vec::new();\n\
+             if let Some(arr) = listed.get(\"rows\").and_then(Value::as_array) {{\n\
+                 for entry in arr {{\n\
+                     if entry.get(\"row\").and_then(|r| r.get(field_name)) == Some(value) {{\n\
+                         matched.push(entry.clone());\n\
+                         if matched.len() >= cap {{ break; }}\n\
+                     }}\n\
+                 }}\n\
+             }}\n\
+             Ok(json!({{ \"rows\": matched }}))\n    }}\n\n\
+         fn call_json(&self, command: &str, request_id: u128, args: &Value) -> Result<Value, String> {{\n\
+             let cmd = match () {{"
+    )
+    .unwrap();
+
+    for c in &schema.commands {
+        let vname = pascal_case(&c.name);
+        if c.fields.is_empty() {
+            writeln!(
+                out,
+                "            _ if command.eq_ignore_ascii_case({:?}) => Tier0Command::{vname},",
+                c.name
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "            _ if command.eq_ignore_ascii_case({:?}) => Tier0Command::{vname} {{",
+                c.name
+            )
+            .unwrap();
+            for f in &c.fields {
+                let fid = sanitize_ident(&f.name);
+                let get_arg = format!(
+                    "args.get({:?}).ok_or_else(|| format!(\"missing required field `{}` for command `{}`\"))?",
+                    f.name, f.name, c.name
+                );
+                let parsed = from_json_expr(&get_arg, &f.ty);
+                writeln!(out, "                {fid}: {parsed}?,",).unwrap();
+            }
+            writeln!(out, "            }},").unwrap();
+        }
+    }
+
+    writeln!(
+        out,
+        "            _ => return Err(format!(\"unknown command `{{command}}`\")),\n\
+             }};\n\
+             let outcome = self.tier0.call(request_id, cmd)?;\n\
+             Ok(match outcome {{\n\
+                 Outcome::Done(r) => json!({{ \"outcome\": \"done\", \"reply\": r.to_json() }}),\n\
+                 Outcome::Rejected(r) => json!({{ \"outcome\": \"rejected\", \"reply\": r.to_json() }}),\n\
+                 Outcome::IdConflict => json!({{ \"outcome\": \"id_conflict\" }}),\n\
+                 Outcome::KeyExpired => json!({{ \"outcome\": \"key_expired\" }}),\n\
+                 Outcome::KeyTooNew => json!({{ \"outcome\": \"key_too_new\" }}),\n\
+                 Outcome::TooLarge => json!({{ \"outcome\": \"too_large\" }}),\n\
+                 Outcome::TooManyRows => json!({{ \"outcome\": \"too_many_rows\" }}),\n\
+                 Outcome::TooManyIds => json!({{ \"outcome\": \"too_many_ids\" }}),\n\
+                 Outcome::DiskFull => json!({{ \"outcome\": \"disk_full\" }}),\n\
+                 Outcome::Unknown => json!({{ \"outcome\": \"unknown\" }}),\n\
+             }})\n    }}\n\n\
+         fn lookup_json(&self, request_id: u128) -> Result<Value, String> {{\n\
+             let found = self.tier0.lookup(request_id)?;\n\
+             Ok(match found {{\n\
+                 Lookup::Done(r) => json!({{ \"state\": \"applied\", \"reply\": r.to_json() }}),\n\
+                 Lookup::NotYet => json!({{ \"state\": \"not_applied\", \"retryable\": true }}),\n\
+                 Lookup::Never => json!({{ \"state\": \"not_applied\", \"retryable\": false }}),\n\
+                 Lookup::Forgotten => json!({{ \"state\": \"unknown\" }}),\n\
+             }})\n    }}\n\n\
+         fn spawn_change_forwarder(\n\
+             &self,\n\
+             cache: Arc<ReadSetCache>,\n\
+             tx: broadcast::Sender<DynamicChangeEvent>,\n\
+         ) -> Result<(), String> {{\n\
+             let mut sub = self.tier0.engine.subscribe();\n\
+             std::thread::Builder::new()\n\
+                 .name(\"bebox-tier0-change-feed\".into())\n\
+                 .spawn(move || {{\n\
+                     while let Ok(ev) = sub.recv() {{\n\
+                         let mut changes = Vec::with_capacity(ev.changes.len());\n\
+                         for w in ev.changes {{\n\
+                             match w {{"
+    )
+    .unwrap();
+
+    for t in &schema.tables {
+        let tbl_variant = pascal_case(&t.name);
+        let key_json = to_json_expr("k", &t.key);
+        writeln!(
+            out,
+            "                                Tier0Write::{tbl_variant}(Row::Put(k, r)) => {{\n\
+                                     changes.push(DynamicRowChange {{\n\
+                                         table: {:?}.to_string(),\n\
+                                         key: {key_json},\n\
+                                         row: Some(r.to_json()),\n\
+                                     }});\n\
+                                 }}\n\
+                                 Tier0Write::{tbl_variant}(Row::Delete(k)) => {{\n\
+                                     changes.push(DynamicRowChange {{\n\
+                                         table: {:?}.to_string(),\n\
+                                         key: {key_json},\n\
+                                         row: None,\n\
+                                     }});\n\
+                                 }}",
+            t.name, t.name
+        )
+        .unwrap();
+    }
+
+    writeln!(
+        out,
+        "                            }}\n\
+                         }}\n\
+                         let dyn_ev = DynamicChangeEvent {{\n\
+                             seq: ev.seq,\n\
+                             now_ms: ev.now_ms,\n\
+                             request_id: ev.request_id,\n\
+                             changes,\n\
+                         }};\n\
+                         cache.invalidate_change(&dyn_ev);\n\
+                         let _ = tx.send(dyn_ev);\n\
+                     }}\n\
+                 }})\n\
+                 .map(|_| ())\n\
+                 .map_err(|e| format!(\"failed to spawn Tier 0 change-feed thread: {{e}}\"))\n\
+         }}\n\
+     }}"
+    )
+    .unwrap();
+
     Ok(out)
+}
+
+fn to_json_expr(val_expr: &str, ty: &str) -> String {
+    match ty.trim() {
+        "u128" | "i128" => format!("Value::String(({val_expr}).to_string())"),
+        "()" => "Value::Null".to_string(),
+        _ => format!("json!({val_expr})"),
+    }
+}
+
+fn from_json_expr(val_expr: &str, ty: &str) -> String {
+    match ty.trim() {
+        "u8" => format!("parse_u64_json({val_expr}).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()))"),
+        "u16" => format!("parse_u64_json({val_expr}).and_then(|v| u16::try_from(v).map_err(|e| e.to_string()))"),
+        "u32" => format!("parse_u64_json({val_expr}).and_then(|v| u32::try_from(v).map_err(|e| e.to_string()))"),
+        "u64" => format!("parse_u64_json({val_expr})"),
+        "u128" => format!("parse_u128_json({val_expr})"),
+        "i32" => format!("parse_i64_json({val_expr}).and_then(|v| i32::try_from(v).map_err(|e| e.to_string()))"),
+        "i64" => format!("parse_i64_json({val_expr})"),
+        "i128" => format!("parse_i128_json({val_expr})"),
+        "bool" => format!("{val_expr}.as_bool().ok_or_else(|| \"expected bool\".to_string())"),
+        "String" | "string" | "str" => format!(
+            "{val_expr}.as_str().map(String::from).ok_or_else(|| \"expected string\".to_string())"
+        ),
+        "bytes" | "Vec<u8>" => format!(
+            "serde_json::from_value::<Vec<u8>>(({val_expr}).clone()).map_err(|e| e.to_string())"
+        ),
+        "()" => "Ok::<(), String>(())".to_string(),
+        _ => "Err::<(), String>(\"unsupported type\".to_string())".to_string(),
+    }
 }
 
 fn format_reply_ctor(
@@ -443,7 +762,6 @@ fn split_top_level<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             } else if c == b')' {
                 depth = depth.saturating_sub(1);
             } else if depth == 0 && &bytes[i..i + op_bytes.len()] == op_bytes {
-                // Avoid matching `=` inside `==`/`!=`/`>=`/`<=`.
                 if op.len() == 1
                     && (op == ">" || op == "<")
                     && i + 1 < bytes.len()
@@ -452,7 +770,6 @@ fn split_top_level<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
                     i += 2;
                     continue;
                 }
-                // Avoid matching unary minus at start of string.
                 if op == "-" && s[..i].trim().is_empty() {
                     i += 1;
                     continue;
@@ -522,7 +839,13 @@ fn pascal_case(s: &str) -> String {
 fn sanitize_ident(s: &str) -> String {
     let cleaned: String = s
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     match cleaned.as_str() {
         "type" | "match" | "fn" | "mod" | "ref" | "move" | "gen" | "in" | "as" => {

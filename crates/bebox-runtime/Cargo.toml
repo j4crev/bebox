@@ -23,6 +23,7 @@ tls = [
 ]
 
 [dependencies]
+arc-swap = { workspace = true }
 bebox-abi = { workspace = true }
 bebox-core = { path = "../bebox-core", default-features = false }
 bytes = { workspace = true }

@@ -225,6 +225,63 @@ pub fn generate_native_crate(
     } else {
         ""
     };
+    let tier0_open_snippet = if tier0_fused && compiled.cluster.is_none() {
+        r#"    let compiled_cfg = bebox_core::compile_project(&source, "bebox.toml")?;
+    let engine = match (&compiled_cfg.db_config, &compiled_cfg.db_schema) {
+        (Some(db_cfg), Some(schema)) if compiled_cfg.db_rules_wasm.is_none() => {
+            let _ = std::fs::create_dir_all(&db_cfg.dir);
+            let mut opts = dimedb::Options::default();
+            opts.limits.retry_window_ms = db_cfg.retry_window_ms;
+            opts.limits.lookup_window_ms = db_cfg.lookup_window_ms;
+            opts.abort_on_writer_panic = true;
+            match tier0_db::Tier0Engine::open(std::path::Path::new(&db_cfg.dir), opts) {
+                Ok(t0) => {
+                    let sys_path = std::path::Path::new(&db_cfg.dir).join("__bebox_system");
+                    let sys_db = bebox_core::SystemDb::open(&sys_path)?;
+                    let fused = Arc::new(tier0_db::Tier0FusedDb {
+                        tier0: t0,
+                        schema: Arc::new(schema.clone()),
+                    });
+                    BeboxEngine::from_parts(
+                        &source,
+                        "bebox.toml",
+                        Some(bebox_runtime::AppDb::Fused(fused)),
+                        sys_db,
+                        Arc::new(SystemClock::new()),
+                        Arc::new(SystemRng::new()),
+                        outbound,
+                        false,
+                    )?
+                }
+                Err(_) => BeboxEngine::open_from_source(
+                    &source,
+                    "bebox.toml",
+                    Arc::new(SystemClock::new()),
+                    Arc::new(SystemRng::new()),
+                    outbound,
+                    false,
+                )?,
+            }
+        }
+        _ => BeboxEngine::open_from_source(
+            &source,
+            "bebox.toml",
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemRng::new()),
+            outbound,
+            false,
+        )?,
+    };"#
+    } else {
+        r#"    let engine = BeboxEngine::open_from_source(
+        &source,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        outbound,
+        false,
+    )?;"#
+    };
 
     let cargo_toml = format!(
         r#"[package]
@@ -244,11 +301,12 @@ bebox-core = {{ path = "{ws_str}/crates/bebox-core", default-features = false, f
 bebox-runtime = {{ path = "{ws_str}/crates/bebox-runtime", default-features = false, features = [{feature_list}] }}
 bytes = "1.12.1"
 dimedb = {{ path = "{ws_str}/../dimedb" }}
+dimedb-wasm = {{ path = "{ws_str}/../dimedb/wasm" }}
 http = "1.5.0"
 http-body-util = "0.1.5"
-hyper = {{ version = "1.13.0", features = ["server", "http1", "http2"] }}
+hyper = {{ version = "1.12.0", features = ["server", "http1", "http2"] }}
 hyper-util = {{ version = "0.1.21", features = ["server-auto", "server-graceful", "tokio", "http1", "http2", "service"] }}
-serde = {{ version = "1.0.228", features = ["derive"] }}
+serde = {{ version = "1.0.229", features = ["derive"] }}
 serde_json = "1.0.154"
 tokio = {{ version = "1.54.1", features = ["full"] }}
 
@@ -301,14 +359,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
     let source = CartridgeSource::new(&cartridge);
 
     let outbound = Arc::new(HyperOutbound::new(tokio::runtime::Handle::current()));
-    let engine = BeboxEngine::open_from_source(
-        &source,
-        "bebox.toml",
-        Arc::new(SystemClock::new()),
-        Arc::new(SystemRng::new()),
-        outbound,
-        false,
-    )?;
+{tier0_open_snippet}
     register_native(&engine);
 
     if args.iter().any(|a| a == "--check") {{
@@ -378,6 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
 
     loop {{
         let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
         let eng = Arc::clone(&engine);
         let peer_ip = peer.ip();
@@ -385,12 +437,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
             let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {{
                 let eng = Arc::clone(&eng);
                 async move {{
+                    use hyper::body::Body as _;
                     let (parts, incoming) = req.into_parts();
-                    let body = incoming
-                        .collect()
-                        .await
-                        .map(|c| c.to_bytes())
-                        .unwrap_or_default();
+                    let body = if incoming.is_end_stream() {{
+                        Bytes::new()
+                    }} else {{
+                        incoming
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default()
+                    }};
                     let handled = eng
                         .handle_request(http::Request::from_parts(parts, body), peer_ip)
                         .await;

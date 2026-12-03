@@ -6,12 +6,16 @@
 //! - `ts-compiler`: embeds pure-Rust `oxc` to transpile `.ts`/`.mts` on load.
 //!   Slim `boxc` binaries disable `ts-compiler` and embed pre-transpiled JS
 //!   prefixed with [`PRECOMPILED_JS_HEADER`].
+//!
+//! Pools warm pre-evaluated `(Runtime, Context)` isolates per module so steady-state
+//! requests invoke compiled JS handler functions directly in microseconds without
+//! re-initializing ES intrinsics or re-parsing JS source code.
 
 #[cfg(feature = "js")]
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "js")]
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 #[cfg(feature = "js")]
@@ -33,6 +37,7 @@ pub const PRECOMPILED_JS_HEADER: &str = "// bebox:precompiled-js\n";
 pub struct JsHandlerConfig {
     pub memory_limit_bytes: usize,
     pub max_stack_bytes: usize,
+    pub max_pooled_isolates: usize,
 }
 
 impl Default for JsHandlerConfig {
@@ -40,16 +45,50 @@ impl Default for JsHandlerConfig {
         Self {
             memory_limit_bytes: 16 * 1024 * 1024,
             max_stack_bytes: 1024 * 1024,
+            max_pooled_isolates: 64,
         }
     }
 }
 
-/// Manages in-process QuickJS handler source modules.
+#[cfg(feature = "js")]
+type HostSlot = Arc<Mutex<Option<Arc<dyn BoxHost>>>>;
+
+#[cfg(feature = "js")]
+struct PooledIsolate {
+    ctx: Context,
+    rt: Runtime,
+    host_slot: HostSlot,
+    uses: u64,
+}
+
+#[cfg(feature = "js")]
+struct LoadedJsModule {
+    init_script: String,
+    pool: Mutex<Vec<PooledIsolate>>,
+}
+
+/// Guard that unconditionally detaches the per-request [`BoxHost`] from a pooled
+/// QuickJS isolate before it returns to the pool (preventing `Arc` cycles).
+#[cfg(feature = "js")]
+struct HostSlotGuard<'a> {
+    slot: &'a HostSlot,
+}
+
+#[cfg(feature = "js")]
+impl Drop for HostSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = None;
+        }
+    }
+}
+
+/// Manages in-process QuickJS handler modules and warm isolate pools.
 pub struct JsHandlerRuntime {
     #[cfg(feature = "js")]
     config: JsHandlerConfig,
     #[cfg(feature = "js")]
-    sources: RwLock<HashMap<String, String>>,
+    modules: RwLock<HashMap<String, Arc<LoadedJsModule>>>,
 }
 
 impl JsHandlerRuntime {
@@ -58,7 +97,7 @@ impl JsHandlerRuntime {
         {
             Self {
                 config,
-                sources: RwLock::new(HashMap::new()),
+                modules: RwLock::new(HashMap::new()),
             }
         }
         #[cfg(not(feature = "js"))]
@@ -90,10 +129,14 @@ impl JsHandlerRuntime {
                 source
             };
             let normalized = normalize_esm_exports(&js_source);
-            self.sources
-                .write()
-                .unwrap()
-                .insert(path.to_string(), normalized);
+            let init_script = build_module_init_script(&normalized);
+            self.modules.write().unwrap().insert(
+                path.to_string(),
+                Arc::new(LoadedJsModule {
+                    init_script,
+                    pool: Mutex::new(Vec::new()),
+                }),
+            );
             Ok(())
         }
         #[cfg(not(feature = "js"))]
@@ -108,7 +151,7 @@ impl JsHandlerRuntime {
     pub fn has_source(&self, path: &str) -> bool {
         #[cfg(feature = "js")]
         {
-            self.sources.read().unwrap().contains_key(path)
+            self.modules.read().unwrap().contains_key(path)
         }
         #[cfg(not(feature = "js"))]
         {
@@ -117,8 +160,63 @@ impl JsHandlerRuntime {
         }
     }
 
-    /// Executes `handler_name` exported by `module_path` inside a fresh,
-    /// deterministic QuickJS isolate wired directly to `host`.
+    #[cfg(feature = "js")]
+    fn create_isolate(
+        &self,
+        module_path: &str,
+        init_script: &str,
+        initial_host: Option<Arc<dyn BoxHost>>,
+    ) -> Result<PooledIsolate, String> {
+        let rt = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
+        rt.set_memory_limit(self.config.memory_limit_bytes);
+        rt.set_max_stack_size(self.config.max_stack_bytes);
+        let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context init failed: {e}"))?;
+
+        let host_slot: HostSlot = Arc::new(Mutex::new(initial_host));
+        let slot_for_bridge = Arc::clone(&host_slot);
+
+        ctx.with(|js| -> Result<(), String> {
+            let globals = js.globals();
+            let bridge = Function::new(js.clone(), move |op: String, arg_json: String| -> String {
+                let host_opt = slot_for_bridge.lock().unwrap().clone();
+                let Some(host_ref) = host_opt else {
+                    return r#"{"err":"no active request host bound to QuickJS isolate"}"#.into();
+                };
+                let arg_val: Value = serde_json::from_str(&arg_json).unwrap_or(Value::Null);
+                let out = match dispatch_host_op(host_ref.as_ref(), &op, &arg_val) {
+                    Ok(v) => json!({ "ok": v }),
+                    Err(e) => json!({ "err": e }),
+                };
+                serde_json::to_string(&out)
+                    .unwrap_or_else(|_| r#"{"err":"serialize failed"}"#.into())
+            })
+            .map_err(|e| format!("failed to bind __bebox_host_call: {e}"))?;
+
+            globals
+                .set("__bebox_host_call", bridge)
+                .map_err(|e| format!("failed to register host bridge: {e}"))?;
+
+            if let Err(e) = js.eval::<(), _>(init_script) {
+                let detail = js
+                    .catch()
+                    .as_exception()
+                    .map(|ex| format!("{ex}"))
+                    .unwrap_or_else(|| e.to_string());
+                return Err(format!("JS module `{module_path}` init failed: {detail}"));
+            }
+            Ok(())
+        })?;
+
+        Ok(PooledIsolate {
+            ctx,
+            rt,
+            host_slot,
+            uses: 0,
+        })
+    }
+
+    /// Executes `handler_name` exported by `module_path` inside a warm pooled
+    /// QuickJS isolate wired to `host`.
     pub fn invoke(
         &self,
         module_path: &str,
@@ -128,45 +226,85 @@ impl JsHandlerRuntime {
     ) -> Result<HandlerResponse, String> {
         #[cfg(feature = "js")]
         {
-            let transformed = self
-                .sources
+            let loaded = self
+                .modules
                 .read()
                 .unwrap()
                 .get(module_path)
                 .cloned()
                 .ok_or_else(|| format!("JS/TS handler `{module_path}` not loaded"))?;
 
-            let rt = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
-            rt.set_memory_limit(self.config.memory_limit_bytes);
-            rt.set_max_stack_size(self.config.max_stack_bytes);
-            let ctx =
-                Context::full(&rt).map_err(|e| format!("QuickJS context init failed: {e}"))?;
-
             let req_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
-            let handler_json = serde_json::to_string(handler_name).map_err(|e| e.to_string())?;
-            let host_for_js = Arc::clone(&host);
 
-            let result_str: String = ctx.with(|js| -> Result<String, String> {
-                let globals = js.globals();
-                let bridge =
-                    Function::new(js.clone(), move |op: String, arg_json: String| -> String {
-                        let arg_val: Value =
-                            serde_json::from_str(&arg_json).unwrap_or(Value::Null);
-                        let out = match dispatch_host_op(host_for_js.as_ref(), &op, &arg_val) {
-                            Ok(v) => json!({ "ok": v }),
-                            Err(e) => json!({ "err": e }),
-                        };
-                        serde_json::to_string(&out)
-                            .unwrap_or_else(|_| r#"{"err":"serialize failed"}"#.into())
-                    })
-                    .map_err(|e| format!("failed to bind __bebox_host_call: {e}"))?;
+            let popped = loaded.pool.lock().unwrap().pop();
+            let mut isolate = match popped {
+                Some(iso) => {
+                    *iso.host_slot.lock().unwrap() = Some(host);
+                    iso
+                }
+                None => self.create_isolate(module_path, &loaded.init_script, Some(host))?,
+            };
 
-                globals
-                    .set("__bebox_host_call", bridge)
-                    .map_err(|e| format!("failed to register host bridge: {e}"))?;
+            let call_res: Result<String, String> = {
+                let _guard = HostSlotGuard {
+                    slot: &isolate.host_slot,
+                };
+                isolate.ctx.with(|js| -> Result<String, String> {
+                    let dispatch: Function = js.globals().get("__bebox_dispatch").map_err(|e| {
+                        format!("missing `__bebox_dispatch` in `{module_path}`: {e}")
+                    })?;
+                    match dispatch.call::<(&str, &str), String>((handler_name, &req_json)) {
+                        Ok(s) => Ok(s),
+                        Err(e) => {
+                            let detail = js
+                                .catch()
+                                .as_exception()
+                                .map(|ex| format!("{ex}"))
+                                .unwrap_or_else(|| e.to_string());
+                            Err(format!(
+                                "JS handler `{module_path}#{handler_name}` failed: {detail}"
+                            ))
+                        }
+                    }
+                })
+            };
 
-                let script = format!(
-                    r#"
+            match call_res {
+                Ok(result_str) => {
+                    let parsed = serde_json::from_str::<HandlerResponse>(&result_str)
+                        .map_err(|e| format!("invalid JSON response from JS handler: {e}"))?;
+                    isolate.uses += 1;
+                    if isolate.uses.is_multiple_of(256)
+                        && isolate.rt.memory_usage().memory_used_size > (2 << 20)
+                    {
+                        isolate.rt.run_gc();
+                    }
+                    let mut pool = loaded.pool.lock().unwrap();
+                    if pool.len() < self.config.max_pooled_isolates {
+                        pool.push(isolate);
+                    }
+                    Ok(parsed)
+                }
+                Err(e) => {
+                    // Drop faulted isolate so subsequent calls start from pristine module state.
+                    Err(e)
+                }
+            }
+        }
+        #[cfg(not(feature = "js"))]
+        {
+            let _ = (req, host);
+            Err(format!(
+                "cannot invoke `{module_path}#{handler_name}`: binary was built without `js` feature"
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "js")]
+fn build_module_init_script(transformed: &str) -> String {
+    format!(
+        r#"
 (function() {{
   function hostCall(op, arg) {{
     const raw = __bebox_host_call(op, JSON.stringify(arg === undefined ? null : arg));
@@ -177,53 +315,36 @@ impl JsHandlerRuntime {
     return parsed ? parsed.ok : null;
   }}
 
-  const __req = {req_json};
-  const __handlerName = {handler_json};
-
   Date.now = function() {{ return hostCall("now_ms", {{}}); }};
   Math.random = function() {{
     const n = hostCall("rand_u64", {{}});
     return (n % 9007199254740991) / 9007199254740991;
   }};
 
-  const __ctx = {{
-    requestId: __req.request_id,
-    auth: __req.auth,
-    nowMs: () => hostCall("now_ms", {{}}),
-    rand: () => hostCall("rand_u64", {{}}),
-    log: (level, message) => hostCall("log", {{ level: String(level), message: String(message) }}),
-    db: {{
-      get: (table, key) => hostCall("db.get", {{ table, key }}),
-      list: (table, opts) => {{
-        const o = opts || {{}};
-        return hostCall("db.list", {{ table, after: o.after !== undefined ? o.after : null, limit: o.limit || 100 }});
-      }},
-      find: (table, index, value, limit) => hostCall("db.find", {{ table, index, value, limit: limit || 100 }}),
-      call: (command, requestId, args) => hostCall("db.call", {{ command, request_id: requestId, args: args || {{}} }}),
-      lookup: (requestId) => hostCall("db.lookup", {{ request_id: requestId }}),
-    }},
-    fetch: (service, method, path, opts) => {{
+  const nowMsFn = () => hostCall("now_ms", {{}});
+  const randFn = () => hostCall("rand_u64", {{}});
+  const logFn = (level, message) => hostCall("log", {{ level: String(level), message: String(message) }});
+  const dbApi = {{
+    get: (table, key) => hostCall("db.get", {{ table, key }}),
+    list: (table, opts) => {{
       const o = opts || {{}};
-      return hostCall("fetch", {{
-        service,
-        method,
-        path,
-        headers: o.headers || {{}},
-        body: o.body !== undefined ? o.body : null,
-      }});
+      return hostCall("db.list", {{ table, after: o.after !== undefined ? o.after : null, limit: o.limit || 100 }});
     }},
-    call: (name, args) => hostCall("call", {{ name, args: args || {{}} }}),
-    journal: (step, fn) => {{
-      const stepKey = String(step);
-      const cached = hostCall("journal.get", {{ request_id: __req.request_id, step: stepKey }});
-      if (cached && cached.hit) {{
-        return cached.value;
-      }}
-      const val = fn();
-      hostCall("journal.put", {{ request_id: __req.request_id, step: stepKey, value: val }});
-      return val;
-    }},
+    find: (table, index, value, limit) => hostCall("db.find", {{ table, index, value, limit: limit || 100 }}),
+    call: (command, requestId, args) => hostCall("db.call", {{ command, request_id: requestId, args: args || {{}} }}),
+    lookup: (requestId) => hostCall("db.lookup", {{ request_id: requestId }}),
   }};
+  const fetchFn = (service, method, path, opts) => {{
+    const o = opts || {{}};
+    return hostCall("fetch", {{
+      service,
+      method,
+      path,
+      headers: o.headers || {{}},
+      body: o.body !== undefined ? o.body : null,
+    }});
+  }};
+  const callFn = (name, args) => hostCall("call", {{ name, args: args || {{}} }});
 
   const exports = {{}};
   const module = {{ exports }};
@@ -232,60 +353,68 @@ impl JsHandlerRuntime {
   {transformed}
 
   const exported = module.exports || exports;
-  let fn = exported[__handlerName];
-  if (typeof fn !== "function" && __handlerName === "default") {{
-    fn = typeof exported === "function" ? exported : exported.handler;
-  }}
-  if (typeof fn !== "function" && typeof exported === "function") {{
-    fn = exported;
-  }}
-  if (typeof fn !== "function") {{
-    throw new Error("handler export `" + __handlerName + "` not found in module");
+  const resolvedHandlers = Object.create(null);
+
+  function resolveExport(name) {{
+    let fn = resolvedHandlers[name];
+    if (typeof fn === "function") return fn;
+    fn = exported[name];
+    if (typeof fn !== "function" && name === "default") {{
+      fn = typeof exported === "function" ? exported : exported.handler;
+    }}
+    if (typeof fn !== "function" && typeof exported === "function") {{
+      fn = exported;
+    }}
+    if (typeof fn === "function") {{
+      resolvedHandlers[name] = fn;
+    }}
+    return fn;
   }}
 
-  const out = fn(__req, __ctx);
-  if (out === undefined || out === null) {{
-    return JSON.stringify({{ status: 204 }});
-  }}
-  if (typeof out === "object" && ("status" in out || "json" in out || "text" in out)) {{
-    return JSON.stringify({{
-      status: out.status || 200,
-      headers: out.headers || {{}},
-      json: out.json !== undefined ? out.json : null,
-      text: out.text !== undefined ? String(out.text) : null,
-    }});
-  }}
-  return JSON.stringify({{ status: 200, headers: {{}}, json: out }});
-}})()
+  globalThis.__bebox_dispatch = function(__handlerName, __reqJson) {{
+    const fn = resolveExport(__handlerName);
+    if (typeof fn !== "function") {{
+      throw new Error("handler export `" + __handlerName + "` not found in module");
+    }}
+    const __req = JSON.parse(__reqJson);
+    const __ctx = {{
+      requestId: __req.request_id,
+      auth: __req.auth,
+      nowMs: nowMsFn,
+      rand: randFn,
+      log: logFn,
+      db: dbApi,
+      fetch: fetchFn,
+      call: callFn,
+      journal: (step, stepFn) => {{
+        const stepKey = String(step);
+        const cached = hostCall("journal.get", {{ request_id: __req.request_id, step: stepKey }});
+        if (cached && cached.hit) {{
+          return cached.value;
+        }}
+        const val = stepFn();
+        hostCall("journal.put", {{ request_id: __req.request_id, step: stepKey, value: val }});
+        return val;
+      }},
+    }};
+
+    const out = fn(__req, __ctx);
+    if (out === undefined || out === null) {{
+      return '{{"status":204}}';
+    }}
+    if (typeof out === "object" && ("status" in out || "json" in out || "text" in out)) {{
+      return JSON.stringify({{
+        status: out.status || 200,
+        headers: out.headers || {{}},
+        json: out.json !== undefined ? out.json : null,
+        text: out.text !== undefined ? String(out.text) : null,
+      }});
+    }}
+    return JSON.stringify({{ status: 200, headers: {{}}, json: out }});
+  }};
+}})();
 "#
-                );
-
-                match js.eval::<String, _>(script) {
-                    Ok(s) => Ok(s),
-                    Err(e) => {
-                        let detail = js
-                            .catch()
-                            .as_exception()
-                            .map(|ex| format!("{ex}"))
-                            .unwrap_or_else(|| e.to_string());
-                        Err(format!(
-                            "JS handler `{module_path}#{handler_name}` failed: {detail}"
-                        ))
-                    }
-                }
-            })?;
-
-            serde_json::from_str(&result_str)
-                .map_err(|e| format!("invalid JSON response from JS handler: {e}"))
-        }
-        #[cfg(not(feature = "js"))]
-        {
-            let _ = (req, host);
-            Err(format!(
-                "cannot invoke `{module_path}#{handler_name}`: binary was built without `js` feature"
-            ))
-        }
-    }
+    )
 }
 
 #[cfg(feature = "js")]

@@ -56,6 +56,11 @@ uint32_t bebox_alloc(uint32_t len) {
     bebox_arena_off = aligned + len;
     return (uint32_t)(uintptr_t)&bebox_arena[aligned];
 }
+
+__attribute__((export_name("bebox_reset")))
+void bebox_reset(void) {
+    bebox_arena_off = 0;
+}
 #else
 #include <stdlib.h>
 __attribute__((export_name("bebox_alloc")))

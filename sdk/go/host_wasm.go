@@ -25,10 +25,13 @@ func beboxAlloc(length uint32) uint32 {
 	return uint32(uintptr(unsafe.Pointer(&buf[0])))
 }
 
+//go:wasmexport bebox_reset
+func beboxReset() {
+	pinnedBuffers = pinnedBuffers[:0]
+}
+
 //go:wasmexport bebox_handle
 func beboxHandle(hPtr, hLen, reqPtr, reqLen uint32) uint64 {
-	defer func() { pinnedBuffers = pinnedBuffers[:0] }()
-
 	name := string(readLinear(hPtr, hLen))
 	reqBytes := readLinear(reqPtr, reqLen)
 	var req Request

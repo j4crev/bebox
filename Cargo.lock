@@ -216,6 +216,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bebox-bench"
+version = "0.1.0"
+dependencies = [
+ "bebox-abi",
+ "bebox-core",
+ "bebox-runtime",
+ "bebox-sim",
+ "bytes",
+ "dimedb",
+ "dimedb-consensus",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "bebox-core"
 version = "0.1.0"
 dependencies = [
@@ -233,6 +253,7 @@ dependencies = [
 name = "bebox-runtime"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "bebox-abi",
  "bebox-core",
  "bytes",

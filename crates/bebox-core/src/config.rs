@@ -178,6 +178,9 @@ pub struct WorkerConfig {
     /// Optional HTTP base URL if the worker serves HTTP directly instead of stdio RPC.
     #[serde(default)]
     pub url: Option<String>,
+    /// Maximum number of warm stdio worker subprocesses in the pool (defaults to CPU core count).
+    #[serde(default)]
+    pub pool_size: Option<usize>,
 }
 
 /// `[tls]` section in `bebox.toml` for native TLS, ACME (Let's Encrypt), and HTTP/3.

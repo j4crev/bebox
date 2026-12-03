@@ -271,13 +271,69 @@ pub fn host_call(op: &str, arg: &Value) -> Result<Value, String> {
 /// Internal runtime helper used by [`export_handlers!`].
 #[doc(hidden)]
 pub mod __rt {
+    use std::cell::RefCell;
+
     use super::{BeboxContext, HandlerRequest, HandlerResponse, json};
 
+    struct ScratchPool {
+        active: Vec<Vec<u8>>,
+        free: Vec<Vec<u8>>,
+    }
+
+    impl ScratchPool {
+        const fn new() -> Self {
+            Self {
+                active: Vec::new(),
+                free: Vec::new(),
+            }
+        }
+
+        fn alloc(&mut self, len: usize) -> u32 {
+            let cap = len.max(1);
+            let mut buf = self
+                .free
+                .pop()
+                .map(|mut b| {
+                    b.clear();
+                    if b.capacity() < cap {
+                        b.reserve(cap - b.capacity());
+                    }
+                    b
+                })
+                .unwrap_or_else(|| Vec::with_capacity(cap));
+            buf.resize(cap, 0);
+            let ptr = buf.as_mut_ptr() as u32;
+            self.active.push(buf);
+            ptr
+        }
+
+        fn pin(&mut self, bytes: Vec<u8>) -> (u32, u32) {
+            let ptr = bytes.as_ptr() as u32;
+            let len = bytes.len() as u32;
+            self.active.push(bytes);
+            (ptr, len)
+        }
+
+        fn reset(&mut self) {
+            while let Some(mut buf) = self.active.pop() {
+                if self.free.len() < 8 && buf.capacity() <= 64 * 1024 {
+                    buf.clear();
+                    self.free.push(buf);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static SCRATCH: RefCell<ScratchPool> = const { RefCell::new(ScratchPool::new()) };
+    }
+
     pub fn alloc(len: u32) -> u32 {
-        let mut buf = Vec::<u8>::with_capacity(len as usize);
-        let ptr = buf.as_mut_ptr();
-        std::mem::forget(buf);
-        ptr as u32
+        SCRATCH.with(|s| s.borrow_mut().alloc(len as usize))
+    }
+
+    pub fn reset() {
+        SCRATCH.with(|s| s.borrow_mut().reset());
     }
 
     pub fn dispatch(
@@ -310,20 +366,23 @@ pub mod __rt {
         };
 
         let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-        let ptr = bytes.as_ptr() as u32;
-        let len = bytes.len() as u32;
-        std::mem::forget(bytes);
+        let (ptr, len) = SCRATCH.with(|s| s.borrow_mut().pin(bytes));
         ((ptr as u64) << 32) | (len as u64)
     }
 }
 
-/// Generates the `bebox_alloc` and `bebox_handle` Wasm ABI exports for a table of handlers.
+/// Generates the `bebox_alloc`, `bebox_reset`, and `bebox_handle` Wasm ABI exports for a table of handlers.
 #[macro_export]
 macro_rules! export_handlers {
     ($($name:literal => $func:path),* $(,)?) => {
         #[unsafe(no_mangle)]
         pub extern "C" fn bebox_alloc(len: u32) -> u32 {
             $crate::__rt::alloc(len)
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn bebox_reset() {
+            $crate::__rt::reset()
         }
 
         #[unsafe(no_mangle)]

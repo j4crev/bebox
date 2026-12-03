@@ -7,46 +7,84 @@
 //! evicts only the cached HTTP responses whose read-set intersects that commit.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bebox_abi::{ReadKey, ReadSet};
 use dimedb_wasm::dynamic::DynamicChangeEvent;
 use serde_json::Value;
-use unsworn_core::store::{Bucket, CachedResponse, RateLimiter, ResponseCache, StoreError, take_token};
+use unsworn_core::store::{
+    Bucket, CachedResponse, RateLimiter, ResponseCache, StoreError, take_token,
+};
+
+use crate::system_db::SystemDb;
+
+const CACHE_SHARDS: usize = 64;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct CacheShard {
+    entries: RwLock<HashMap<String, Arc<CachedResponse>>>,
+}
 
 #[derive(Default)]
-struct CacheState {
-    entries: HashMap<String, CachedResponse>,
+struct DepState {
     /// `(table, canonical_key)` -> cache keys that depended on this row.
     row_deps: HashMap<ReadKey, HashSet<String>>,
     /// `table` -> cache keys that performed a `list`/`find` scan on this table.
     scan_deps: HashMap<String, HashSet<String>>,
-    /// Reverse index: `cache_key` -> its tracked `ReadSet`.
-    entry_deps: HashMap<String, ReadSet>,
-    /// Token bucket state for rate limiting.
-    buckets: HashMap<String, Bucket>,
-    /// Metrics: total invalidations triggered by `dimedb` commits.
-    invalidations: u64,
+    /// Reverse index: `cache_key` -> `(read_seq, ReadSet)`.
+    entry_deps: HashMap<String, (u64, ReadSet)>,
+    /// Highest committed `dimedb` `seq` observed per `(table, key)` on the change feed.
+    row_last_seq: HashMap<ReadKey, u64>,
+    /// Highest committed `dimedb` `seq` observed per `table` on the change feed.
+    table_last_seq: HashMap<String, u64>,
 }
 
-use crate::system_db::SystemDb;
+#[inline]
+fn shard_index(key: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (CACHE_SHARDS - 1)
+}
 
 /// Shared in-process response cache + rate limiter with exact `dimedb` read-set tracking.
+///
+/// Uses 64 cache-line-aligned `RwLock` shards storing `Arc<CachedResponse>` so
+/// concurrent HTTP cache hits scale lock-free across cores without cloning strings
+/// under a global mutex.
 ///
 /// When `system_db` is attached, `rate_limit` token buckets are persisted durably
 /// inside `SystemDb` (zero Redis required, survives process restarts).
 pub struct ReadSetCache {
-    state: Mutex<CacheState>,
+    shards: Box<[CacheShard; CACHE_SHARDS]>,
+    deps: Mutex<DepState>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+    entry_count: AtomicUsize,
+    dep_count: AtomicUsize,
+    invalidations: AtomicU64,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     system_db: Option<Arc<SystemDb>>,
 }
 
 impl ReadSetCache {
+    fn make_shards() -> Box<[CacheShard; CACHE_SHARDS]> {
+        std::array::from_fn(|_| CacheShard::default()).into()
+    }
+
     /// Creates a cache using the system wall clock.
     pub fn new_system() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(CacheState::default()),
+            shards: Self::make_shards(),
+            deps: Mutex::new(DepState::default()),
+            buckets: Mutex::new(HashMap::new()),
+            entry_count: AtomicUsize::new(0),
+            dep_count: AtomicUsize::new(0),
+            invalidations: AtomicU64::new(0),
             clock_ms: Arc::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -60,7 +98,12 @@ impl ReadSetCache {
     /// Creates a cache driven by a deterministic virtual clock (for `bebox-sim`).
     pub fn new_with_clock(clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(CacheState::default()),
+            shards: Self::make_shards(),
+            deps: Mutex::new(DepState::default()),
+            buckets: Mutex::new(HashMap::new()),
+            entry_count: AtomicUsize::new(0),
+            dep_count: AtomicUsize::new(0),
+            invalidations: AtomicU64::new(0),
             clock_ms,
             system_db: None,
         })
@@ -73,7 +116,12 @@ impl ReadSetCache {
         system_db: Arc<SystemDb>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(CacheState::default()),
+            shards: Self::make_shards(),
+            deps: Mutex::new(DepState::default()),
+            buckets: Mutex::new(HashMap::new()),
+            entry_count: AtomicUsize::new(0),
+            dep_count: AtomicUsize::new(0),
+            invalidations: AtomicU64::new(0),
             clock_ms,
             system_db: Some(system_db),
         })
@@ -84,81 +132,227 @@ impl ReadSetCache {
     pub fn for_request(self: &Arc<Self>, read_set: Arc<Mutex<ReadSet>>) -> RequestStore {
         RequestStore {
             cache: Arc::clone(self),
-            read_set,
+            read_set: Some(read_set),
+            read_seq: 0,
         }
     }
 
+    /// Creates a lightweight per-request store handle with an optional [`ReadSet`]
+    /// and the `dimedb` `published_seq` observed before handler execution.
+    pub fn for_request_opt(
+        self: &Arc<Self>,
+        read_set: Option<Arc<Mutex<ReadSet>>>,
+        read_seq: u64,
+    ) -> RequestStore {
+        RequestStore {
+            cache: Arc::clone(self),
+            read_set,
+            read_seq,
+        }
+    }
+
+    #[inline]
     pub fn get_entry(&self, key: &str) -> Option<CachedResponse> {
-        self.state.lock().unwrap().entries.get(key).cloned()
+        if self.entry_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let arc_val = {
+            let guard = self.shards[shard_index(key)].entries.read().unwrap();
+            guard.get(key).cloned()?
+        };
+        Some((*arc_val).clone())
     }
 
     pub fn put_entry(&self, key: String, value: CachedResponse, deps: ReadSet) {
-        let mut st = self.state.lock().unwrap();
-        Self::remove_deps_locked(&mut st, &key);
-        if !deps.is_empty() {
-            for row in &deps.rows {
-                st.row_deps.entry(row.clone()).or_default().insert(key.clone());
+        self.put_entry_at_seq(key, value, deps, 0);
+    }
+
+    pub fn put_entry_at_seq(
+        &self,
+        key: String,
+        value: CachedResponse,
+        deps: ReadSet,
+        read_seq: u64,
+    ) {
+        let arc_val = Arc::new(value);
+        let idx = shard_index(&key);
+
+        // Update dependency reverse index first so concurrent invalidations never miss.
+        // If the change feed already observed a commit `seq > read_seq` on any read
+        // dependency while this request was in flight, skip caching the stale value!
+        {
+            let mut st = self.deps.lock().unwrap();
+            if read_seq > 0 && !deps.is_empty() {
+                let stale_row = deps
+                    .rows
+                    .iter()
+                    .any(|rk| st.row_last_seq.get(rk).copied().unwrap_or(0) > read_seq);
+                let stale_tbl = deps
+                    .table_scans
+                    .iter()
+                    .any(|t| st.table_last_seq.get(t).copied().unwrap_or(0) > read_seq);
+                if stale_row || stale_tbl {
+                    return;
+                }
             }
-            for tbl in &deps.table_scans {
-                st.scan_deps
-                    .entry(tbl.clone())
-                    .or_default()
-                    .insert(key.clone());
+            Self::remove_deps_locked(&mut st, &key);
+            if !deps.is_empty() {
+                for row in &deps.rows {
+                    st.row_deps
+                        .entry(row.clone())
+                        .or_default()
+                        .insert(key.clone());
+                }
+                for tbl in &deps.table_scans {
+                    st.scan_deps
+                        .entry(tbl.clone())
+                        .or_default()
+                        .insert(key.clone());
+                }
+                st.entry_deps.insert(key.clone(), (read_seq, deps));
             }
-            st.entry_deps.insert(key.clone(), deps);
+            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
         }
-        st.entries.insert(key, value);
+
+        let prev = self.shards[idx]
+            .entries
+            .write()
+            .unwrap()
+            .insert(key, arc_val);
+        if prev.is_none() {
+            self.entry_count.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Surgically evicts every cached HTTP response that depended on any row or
-    /// table mutated in `event`. Returns the number of invalidated cache entries.
+    /// table mutated in `event` whose `read_seq < event.seq`.
     pub fn invalidate_change(&self, event: &DynamicChangeEvent) -> usize {
-        let mut st = self.state.lock().unwrap();
-        let mut doomed: HashSet<String> = HashSet::new();
-        for ch in &event.changes {
-            let rk = ReadKey::new(&ch.table, &ch.key);
-            if let Some(keys) = st.row_deps.get(&rk) {
-                doomed.extend(keys.iter().cloned());
+        let doomed: Vec<String> = {
+            let mut st = self.deps.lock().unwrap();
+            let mut candidates: HashSet<String> = HashSet::new();
+            for ch in &event.changes {
+                let rk = ReadKey::new(&ch.table, &ch.key);
+                st.row_last_seq
+                    .entry(rk.clone())
+                    .and_modify(|s| *s = (*s).max(event.seq))
+                    .or_insert(event.seq);
+                st.table_last_seq
+                    .entry(ch.table.clone())
+                    .and_modify(|s| *s = (*s).max(event.seq))
+                    .or_insert(event.seq);
+
+                if !st.entry_deps.is_empty() {
+                    if let Some(keys) = st.row_deps.get(&rk) {
+                        candidates.extend(keys.iter().cloned());
+                    }
+                    if let Some(keys) = st.scan_deps.get(&ch.table) {
+                        candidates.extend(keys.iter().cloned());
+                    }
+                }
             }
-            if let Some(keys) = st.scan_deps.get(&ch.table) {
-                doomed.extend(keys.iter().cloned());
+            if candidates.is_empty() {
+                return 0;
             }
+            let mut evicted = Vec::new();
+            for k in candidates {
+                let is_older = st
+                    .entry_deps
+                    .get(&k)
+                    .map(|(rseq, _)| *rseq == 0 || *rseq < event.seq)
+                    .unwrap_or(true);
+                if is_older {
+                    Self::remove_deps_locked(&mut st, &k);
+                    evicted.push(k);
+                }
+            }
+            if evicted.is_empty() {
+                return 0;
+            }
+            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
+            evicted
+        };
+
+        let mut removed = 0usize;
+        for key in &doomed {
+            if self.shards[shard_index(key)]
+                .entries
+                .write()
+                .unwrap()
+                .remove(key)
+                .is_some()
+            {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.entry_count.fetch_sub(removed, Ordering::Release);
         }
         let count = doomed.len();
-        for key in doomed {
-            st.entries.remove(&key);
-            Self::remove_deps_locked(&mut st, &key);
-        }
-        st.invalidations += count as u64;
+        self.invalidations.fetch_add(count as u64, Ordering::Relaxed);
         count
     }
 
     /// Invalidates all cached entries depending on a specific `(table, key)`.
+    #[inline]
     pub fn invalidate_row(&self, table: &str, key: &Value) -> usize {
-        let mut st = self.state.lock().unwrap();
-        let mut doomed: HashSet<String> = HashSet::new();
-        let rk = ReadKey::new(table, key);
-        if let Some(keys) = st.row_deps.get(&rk) {
-            doomed.extend(keys.iter().cloned());
+        if self.dep_count.load(Ordering::Acquire) == 0 {
+            return 0;
         }
-        if let Some(keys) = st.scan_deps.get(table) {
-            doomed.extend(keys.iter().cloned());
+        let doomed: Vec<String> = {
+            let mut st = self.deps.lock().unwrap();
+            if st.entry_deps.is_empty() {
+                return 0;
+            }
+            let rk = ReadKey::new(table, key);
+            let mut set: HashSet<String> = HashSet::new();
+            if let Some(keys) = st.row_deps.get(&rk) {
+                set.extend(keys.iter().cloned());
+            }
+            if let Some(keys) = st.scan_deps.get(table) {
+                set.extend(keys.iter().cloned());
+            }
+            if set.is_empty() {
+                return 0;
+            }
+            for k in &set {
+                Self::remove_deps_locked(&mut st, k);
+            }
+            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
+            set.into_iter().collect()
+        };
+
+        let mut removed = 0usize;
+        for k in &doomed {
+            if self.shards[shard_index(k)]
+                .entries
+                .write()
+                .unwrap()
+                .remove(k)
+                .is_some()
+            {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.entry_count.fetch_sub(removed, Ordering::Release);
         }
         let count = doomed.len();
-        for k in doomed {
-            st.entries.remove(&k);
-            Self::remove_deps_locked(&mut st, &k);
-        }
-        st.invalidations += count as u64;
+        self.invalidations.fetch_add(count as u64, Ordering::Relaxed);
         count
     }
 
+    #[inline]
     pub fn entry_count(&self) -> usize {
-        self.state.lock().unwrap().entries.len()
+        self.entry_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_tracked_deps(&self) -> bool {
+        self.dep_count.load(Ordering::Acquire) > 0
     }
 
     pub fn invalidation_count(&self) -> u64 {
-        self.state.lock().unwrap().invalidations
+        self.invalidations.load(Ordering::Relaxed)
     }
 
     fn take_rate_limit(
@@ -179,15 +373,15 @@ impl ReadSetCache {
             }
         }
         let now = Duration::from_millis(now_ms);
-        let mut st = self.state.lock().unwrap();
-        let prev = st.buckets.get(key).copied();
+        let mut buckets = self.buckets.lock().unwrap();
+        let prev = buckets.get(key).copied();
         let (next, wait) = take_token(prev, now, requests, per);
-        st.buckets.insert(key.to_string(), next);
+        buckets.insert(key.to_string(), next);
         Ok(wait)
     }
 
-    fn remove_deps_locked(st: &mut CacheState, cache_key: &str) {
-        if let Some(old) = st.entry_deps.remove(cache_key) {
+    fn remove_deps_locked(st: &mut DepState, cache_key: &str) {
+        if let Some((_, old)) = st.entry_deps.remove(cache_key) {
             for row in old.rows {
                 if let Some(set) = st.row_deps.get_mut(&row) {
                     set.remove(cache_key);
@@ -213,7 +407,8 @@ impl ReadSetCache {
 #[derive(Clone)]
 pub struct RequestStore {
     cache: Arc<ReadSetCache>,
-    read_set: Arc<Mutex<ReadSet>>,
+    read_set: Option<Arc<Mutex<ReadSet>>>,
+    read_seq: u64,
 }
 
 impl RateLimiter for RequestStore {
@@ -233,8 +428,13 @@ impl ResponseCache for RequestStore {
     }
 
     async fn put(&self, key: &str, value: CachedResponse) -> Result<(), StoreError> {
-        let deps = self.read_set.lock().unwrap().clone();
-        self.cache.put_entry(key.to_string(), value, deps);
+        let deps = self
+            .read_set
+            .as_ref()
+            .map(|rs| rs.lock().unwrap().clone())
+            .unwrap_or_default();
+        self.cache
+            .put_entry_at_seq(key.to_string(), value, deps, self.read_seq);
         Ok(())
     }
 }

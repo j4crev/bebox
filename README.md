@@ -52,6 +52,7 @@ cargo run -p bebox -- -C examples/polyglot-wallet build --target native --dist
 ## Documentation
 
 - **[Getting Started Guide](docs/getting-started.md)** — Step-by-step developer guide covering all 4 languages, `dimedb`, clustering, TLS/HTTP3, and deployment.
+- **[Benchmarks](docs/benchmarks.md)** — Release-mode throughput & latency percentiles across all tiers, live HTTP/1.1 TCP, and 3-node encrypted Raft.
 - **[Architecture](docs/architecture.md)** — Deep dive into `BeboxEngine`, `SystemDb`, Hardware PKU, Raft Cartridges, and deterministic simulation.
 - **[Roadmap](docs/roadmap.md)** — Completed milestones and capabilities.
 

@@ -22,8 +22,8 @@ pub mod worker;
 pub use cluster::BeboxClusterNode;
 pub use dev::{DevReloader, ReloadOutcome};
 pub use engine::{
-    AppDb, BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, HandledResponse,
-    OutboundExecutor, SystemClock, SystemRng,
+    AppDb, BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, FusedDbBackend,
+    HandledResponse, OutboundExecutor, SystemClock, SystemRng,
 };
 pub use js::JsHandlerRuntime;
 pub use native::{NativeHandlerFn, NativeHandlerRuntime};
