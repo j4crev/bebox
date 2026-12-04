@@ -5,7 +5,7 @@ Idiomatic Zig Tier 1A WebAssembly (`wasm32-freestanding`) SDK for `bebox` handle
 ## Install via Zig package manager
 
 ```sh
-zig fetch --save https://github.com/j4crev/bebox/archive/refs/tags/v0.1.0.tar.gz
+zig fetch --save https://github.com/j4crev/bebox/archive/refs/tags/v0.2.0.tar.gz
 ```
 
 Then wire the `bebox` module into your `wasm32-freestanding` executable in `build.zig`:
