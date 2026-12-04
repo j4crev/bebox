@@ -1,0 +1,12 @@
+.{
+    .name = .bebox,
+    .version = "0.1.0",
+    .fingerprint = 0xdec045297b3e91a5,
+    .minimum_zig_version = "0.14.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "sdk/zig",
+        "LICENSE",
+    },
+}

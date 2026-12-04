@@ -2,7 +2,8 @@ name: Release
 
 # A `v*` tag builds the `bebox` CLI binaries, container image (`ghcr.io`),
 # and Python package, publishes them to a GitHub Release, and publishes the
-# SDKs (Go submodule tag `sdk/go/v*`, npm `@bebox/sdk`, PyPI `bebox`).
+# SDKs (Rust `bebox-sdk` on crates.io, Go submodule tag `sdk/go/v*`,
+# npm `@bebox/sdk`, PyPI `bebox`).
 # Running it by hand (`workflow_dispatch`) builds, tests, and uploads all
 # artifacts without publishing.
 on:
@@ -328,3 +329,48 @@ jobs:
           packages-dir: dist
           password: ${{ secrets.PYPI_API_TOKEN }}
           skip-existing: true
+
+  publish-rust:
+    name: Publish Rust SDK (crates.io)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write # crates.io OIDC trusted publishing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify crate version matches tag
+        run: |
+          CRATE_VERSION="$(cargo metadata --no-deps --format-version 1 | python3 -c "import sys,json; pkgs={p['name']:p['version'] for p in json.load(sys.stdin)['packages']}; print(pkgs['bebox-sdk'])")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$CRATE_VERSION" != "$TAG_VERSION" ]; then
+            echo "sdk/rust/Cargo.toml version ($CRATE_VERSION) does not match tag ($TAG_VERSION)" >&2
+            exit 1
+          fi
+
+      - name: Check registry auth mode
+        id: auth-mode
+        env:
+          HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ]; then
+            echo "use_oidc=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_oidc=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: crates-auth
+        if: steps.auth-mode.outputs.use_oidc == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish bebox-sdk to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-auth.outputs.token }}
+        run: cargo publish --locked -p bebox-sdk

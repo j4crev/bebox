@@ -104,6 +104,9 @@ jobs:
       - name: Build example Rust Wasm handler
         run: cargo build --manifest-path examples/polyglot-wallet/handlers/audit/Cargo.toml --target wasm32-unknown-unknown --release
 
+      - name: Verify bebox-sdk packaging
+        run: cargo publish --dry-run --locked -p bebox-sdk
+
   sdk-go:
     name: Go SDK
     runs-on: ubuntu-latest
@@ -196,10 +199,52 @@ jobs:
             -I sdk/c -o /tmp/bebox_c_smoke.wasm /tmp/bebox_c_smoke.c
           test -s /tmp/bebox_c_smoke.wasm
 
-      - name: Compile Zig SDK smoke handler (wasm32-freestanding)
+      - name: Compile Zig SDK package and smoke handler (wasm32-freestanding)
         run: |
-          cat <<'EOF' > sdk/zig/_smoke_ci.zig
-          const bebox = @import("bebox.zig");
+          zig build
+          TMP_ZIG="$(mktemp -d)"
+          trap 'rm -rf "$TMP_ZIG"' EXIT
+          cat <<EOF > "$TMP_ZIG/build.zig.zon"
+          .{
+              .name = .bebox_smoke,
+              .version = "0.1.0",
+              .fingerprint = 0x8294701da1b2c3d4,
+              .dependencies = .{
+                  .bebox = .{ .path = "${GITHUB_WORKSPACE}" },
+              },
+              .paths = .{ "build.zig", "build.zig.zon", "handler.zig" },
+          }
+          EOF
+          cat <<'EOF' > "$TMP_ZIG/build.zig"
+          const std = @import("std");
+
+          pub fn build(b: *std.Build) void {
+              const target = b.resolveTargetQuery(.{
+                  .cpu_arch = .wasm32,
+                  .os_tag = .freestanding,
+              });
+              const bebox_dep = b.dependency("bebox", .{});
+              const exe = b.addExecutable(.{
+                  .name = "smoke",
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("handler.zig"),
+                      .target = target,
+                      .optimize = .ReleaseSmall,
+                  }),
+              });
+              exe.entry = .disabled;
+              exe.rdynamic = true;
+              exe.root_module.addImport("bebox", bebox_dep.module("bebox"));
+              b.installArtifact(exe);
+          }
+          EOF
+          cat <<'EOF' > "$TMP_ZIG/handler.zig"
+          const bebox = @import("bebox");
+
+          comptime {
+              _ = bebox.bebox_alloc;
+              _ = bebox.bebox_reset;
+          }
 
           pub export fn bebox_handle(h_ptr: u32, h_len: u32, r_ptr: u32, r_len: u32) u64 {
               _ = h_ptr;
@@ -210,8 +255,5 @@ jobs:
               return bebox.packSlice(res);
           }
           EOF
-          trap 'rm -f sdk/zig/_smoke_ci.zig /tmp/bebox_zig_smoke.wasm' EXIT
-          zig build-exe -target wasm32-freestanding -O ReleaseSmall -fno-entry \
-            --export=bebox_alloc --export=bebox_reset --export=bebox_handle \
-            -femit-bin=/tmp/bebox_zig_smoke.wasm sdk/zig/_smoke_ci.zig
-          test -s /tmp/bebox_zig_smoke.wasm
+          (cd "$TMP_ZIG" && zig build)
+          test -s "$TMP_ZIG/zig-out/bin/smoke.wasm"
