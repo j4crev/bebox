@@ -84,7 +84,7 @@ export function getAccount(req, ctx) {
 ### Run in Live-Reload Dev Mode
 
 ```bash
-cargo run -p bebox -- -C my-app dev
+bebox -C my-app dev
 ```
 
 Save edits to `bebox.toml` or `handlers/wallet.ts`—`bebox dev` automatically packs a new Cartridge and hot-swaps it in milliseconds **without restarting `dimedb` or losing in-memory state**.
@@ -292,7 +292,7 @@ Include `sdk/c/bebox.h` (for C/C++) or import `sdk/zig/bebox.zig` (for Zig), exp
 Run your entire backend—router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP—inside a deterministic single-process simulation:
 
 ```bash
-cargo run -p bebox -- -C examples/polyglot-wallet sim --seed 42 --req "GET /health"
+bebox -C examples/polyglot-wallet sim --seed 42 --req "GET /health"
 ```
 
 In Rust tests, use `bebox_sim::SimBox` (including persistent `rodedb::SimDir::crash_snapshot` torn-write testing via `SimBox::start_with_state`) and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.

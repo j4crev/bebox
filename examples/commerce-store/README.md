@@ -13,14 +13,14 @@ Demonstrates `bebox`'s dual-engine architecture in a single `bebox.toml`:
 
 ```bash
 # Validate config, SQL schema, projections, streams, and static query plans
-cargo run -p bebox -- -C examples/commerce-store check
+bebox -C examples/commerce-store check
 
 # Inspect unified security, dimedb, and rodedb schema + physical query plans
-cargo run -p bebox -- -C examples/commerce-store plan
+bebox -C examples/commerce-store plan
 
 # Run a deterministic simulation check
-cargo run -p bebox -- -C examples/commerce-store sim --seed 42 --req "GET /health"
+bebox -C examples/commerce-store sim --seed 42 --req "GET /health"
 
 # Run in live-reload dev mode
-cargo run -p bebox -- -C examples/commerce-store dev
+bebox -C examples/commerce-store dev
 ```
