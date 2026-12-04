@@ -142,11 +142,14 @@ async fn main() -> ExitCode {
                     _ => "none".to_string(),
                 };
                 println!(
-                    "OK: `{}` v{} — {} routes, {} streams, cluster={}, state={}, sql={}",
+                    "OK: `{}` v{} — {} routes, {} streams, {} jobs, {} crons, {} workflows, cluster={}, state={}, sql={}",
                     compiled.app.name,
                     compiled.app.version,
                     compiled.unsworn_project.routes.len(),
                     compiled.streams.len(),
+                    compiled.jobs.len(),
+                    compiled.crons.len(),
+                    compiled.workflows.len(),
                     compiled
                         .cluster
                         .as_ref()
@@ -207,6 +210,45 @@ async fn main() -> ExitCode {
                         } else if let Some(ref tbl) = s.state_table {
                             println!("  SSE {} -> state_table `{tbl}` (dimedb)", s.path);
                         }
+                    }
+                }
+                if !compiled.jobs.is_empty() {
+                    println!("=== durable [[job]] queues ===");
+                    for j in &compiled.jobs {
+                        println!(
+                            "  job `{}` -> {} (concurrency={}, max_retries={}, backoff={}..={}ms)",
+                            j.name,
+                            j.handler,
+                            j.concurrency,
+                            j.max_retries,
+                            j.backoff_ms,
+                            j.max_backoff_ms
+                        );
+                    }
+                }
+                if !compiled.crons.is_empty() {
+                    println!("=== durable [[cron]] schedules ===");
+                    for c in &compiled.crons {
+                        let target = c
+                            .handler
+                            .as_deref()
+                            .map(|h| format!("handler `{h}`"))
+                            .or_else(|| c.job.as_deref().map(|j| format!("job `{j}`")))
+                            .or_else(|| c.workflow.as_deref().map(|w| format!("workflow `{w}`")))
+                            .unwrap_or_default();
+                        println!(
+                            "  cron `{}` [{}] -> {} (misfire={:?}, enabled={})",
+                            c.name, c.schedule, target, c.misfire, c.enabled
+                        );
+                    }
+                }
+                if !compiled.workflows.is_empty() {
+                    println!("=== durable [[workflow]] definitions ===");
+                    for w in &compiled.workflows {
+                        println!(
+                            "  workflow `{}` -> {} (max_retries={}, backoff={}..={}ms)",
+                            w.name, w.handler, w.max_retries, w.backoff_ms, w.max_backoff_ms
+                        );
                     }
                 }
                 ExitCode::SUCCESS

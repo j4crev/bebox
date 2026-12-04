@@ -18,7 +18,10 @@ use std::time::Duration;
 
 use bebox_abi::{OutboundRequest, OutboundResponse};
 use bebox_core::config::ProjectSource;
-use bebox_runtime::{AppSql, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor};
+use bebox_runtime::{
+    AppSql, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor, SchedulerTickReport,
+    drain_scheduler_at_now, tick_scheduler_once,
+};
 use bytes::Bytes;
 pub use cluster::{SimCluster, SimNode};
 pub use rodedb::SimDir as SqlSimDir;
@@ -349,6 +352,24 @@ impl SimBox {
 
     pub fn advance_ms(&self, delta: u64) -> u64 {
         self.clock.advance_ms(delta)
+    }
+
+    /// Executes a single deterministic scheduler tick (drains SQL outbox, evaluates due
+    /// `[[cron]]` schedules, runs due `[[job]]` entries, and advances due `[[workflow]]` runs).
+    pub fn tick(&self) -> Result<SchedulerTickReport, String> {
+        tick_scheduler_once(&self.engine)
+    }
+
+    /// Repeatedly ticks the scheduler at the current virtual timestamp until all
+    /// immediately-due jobs, crons, and workflow turns settle.
+    pub fn drain_scheduler(&self) -> Result<SchedulerTickReport, String> {
+        drain_scheduler_at_now(&self.engine, 64)
+    }
+
+    /// Advances virtual time by `delta_ms` and drains all newly-due jobs, crons, and workflows.
+    pub fn advance_and_drain(&self, delta_ms: u64) -> Result<SchedulerTickReport, String> {
+        self.advance_ms(delta_ms);
+        self.drain_scheduler()
     }
 
     pub async fn send(

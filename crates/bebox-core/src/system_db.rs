@@ -19,7 +19,8 @@ use dimedb::disk::{Dir, FileDir};
 use dimedb::program::{Program, Verdict};
 use dimedb::table::{Row, Table};
 use dimedb::{Decode, Encode, Engine, Options, Outcome, Tables};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 /// Fixed-point rate-limit token bucket (tokens scaled by 1,000 for exact
 /// deterministic integer arithmetic).
@@ -58,6 +59,153 @@ pub struct RevocationRow {
     pub reason: String,
 }
 
+/// Lifecycle state of a durable `[[job]]` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    #[dimedb(tag = 1)]
+    Pending,
+    #[dimedb(tag = 2)]
+    Running,
+    #[dimedb(tag = 3)]
+    Done,
+    #[dimedb(tag = 4)]
+    Dead,
+    #[dimedb(tag = 5)]
+    Cancelled,
+}
+
+/// Durable background job record stored in `SystemDb`.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct JobRow {
+    pub id: String,
+    pub queue: String,
+    pub payload: Vec<u8>,
+    pub status: JobStatus,
+    pub run_at_ms: u64,
+    pub attempts: u32,
+    pub max_retries: u32,
+    pub backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub lease_until_ms: u64,
+    pub dedupe_key: Option<String>,
+    pub cartridge_version: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub last_error: Option<String>,
+    pub result: Option<Vec<u8>>,
+}
+
+impl JobRow {
+    pub fn to_json(&self) -> Value {
+        let payload_val = serde_json::from_slice::<Value>(&self.payload).unwrap_or(Value::Null);
+        let result_val = self
+            .result
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        json!({
+            "id": self.id,
+            "queue": self.queue,
+            "status": self.status,
+            "payload": payload_val,
+            "run_at_ms": self.run_at_ms,
+            "attempts": self.attempts,
+            "max_retries": self.max_retries,
+            "backoff_ms": self.backoff_ms,
+            "max_backoff_ms": self.max_backoff_ms,
+            "lease_until_ms": self.lease_until_ms,
+            "dedupe_key": self.dedupe_key,
+            "cartridge_version": self.cartridge_version,
+            "created_at_ms": self.created_at_ms,
+            "updated_at_ms": self.updated_at_ms,
+            "last_error": self.last_error,
+            "result": result_val,
+        })
+    }
+}
+
+/// Durable schedule state for a `[[cron]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+pub struct CronStateRow {
+    pub name: String,
+    pub last_fired_ms: u64,
+    pub next_run_ms: u64,
+    pub runs: u64,
+    pub last_error: Option<String>,
+}
+
+/// Lifecycle state of a durable `[[workflow]]` run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowStatus {
+    #[dimedb(tag = 1)]
+    Running,
+    #[dimedb(tag = 2)]
+    Sleeping,
+    #[dimedb(tag = 3)]
+    WaitingEvent,
+    #[dimedb(tag = 4)]
+    Completed,
+    #[dimedb(tag = 5)]
+    Failed,
+    #[dimedb(tag = 6)]
+    Cancelled,
+}
+
+/// Durable multi-step workflow run stored in `SystemDb`.
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct WorkflowRow {
+    pub id: String,
+    pub name: String,
+    pub input: Vec<u8>,
+    pub status: WorkflowStatus,
+    pub wake_at_ms: u64,
+    pub waiting_event: Option<String>,
+    pub attempts: u32,
+    pub max_retries: u32,
+    pub backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub lease_until_ms: u64,
+    pub cartridge_version: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub output: Option<Vec<u8>>,
+    pub last_error: Option<String>,
+}
+
+impl WorkflowRow {
+    pub fn to_json(&self) -> Value {
+        let input_val = serde_json::from_slice::<Value>(&self.input).unwrap_or(Value::Null);
+        let output_val = self
+            .output
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "status": self.status,
+            "input": input_val,
+            "wake_at_ms": self.wake_at_ms,
+            "waiting_event": self.waiting_event,
+            "attempts": self.attempts,
+            "max_retries": self.max_retries,
+            "lease_until_ms": self.lease_until_ms,
+            "cartridge_version": self.cartridge_version,
+            "created_at_ms": self.created_at_ms,
+            "updated_at_ms": self.updated_at_ms,
+            "output": output_val,
+            "last_error": self.last_error,
+        })
+    }
+}
+
+fn compute_backoff_ms(backoff_ms: u64, max_backoff_ms: u64, attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(20);
+    let scaled = backoff_ms.saturating_mul(1u64 << shift);
+    let cap = max_backoff_ms.max(backoff_ms);
+    scaled.min(cap)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]
 #[dimedb(writes = SystemWrite)]
 pub struct SystemState {
@@ -80,6 +228,21 @@ pub struct SystemState {
     /// Currently active persisted Cartridge version.
     #[dimedb(table = 8)]
     pub active_cartridge: Table<(), u64>,
+    /// Durable background jobs (`[[job]]`).
+    #[dimedb(table = 9)]
+    pub jobs: Table<String, JobRow>,
+    /// Deduplication index `(queue, dedupe_key) -> job_id`.
+    #[dimedb(table = 10)]
+    pub job_dedupe: Table<String, String>,
+    /// Durable cron watermarks (`[[cron]]`).
+    #[dimedb(table = 11)]
+    pub crons: Table<String, CronStateRow>,
+    /// Durable multi-step workflows (`[[workflow]]`).
+    #[dimedb(table = 12)]
+    pub workflows: Table<String, WorkflowRow>,
+    /// Buffered external workflow signals `(workflow_id, event_name) -> payload JSON bytes`.
+    #[dimedb(table = 13)]
+    pub workflow_events: Table<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -113,6 +276,84 @@ pub enum SystemCommand {
     },
     #[dimedb(tag = 8)]
     ActivateCartridge { version: u64 },
+    #[dimedb(tag = 9)]
+    EnqueueJob { row: JobRow },
+    #[dimedb(tag = 10)]
+    ClaimDueJobs {
+        queue: String,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+        max_in_flight: u32,
+    },
+    #[dimedb(tag = 11)]
+    CompleteJob {
+        id: String,
+        now_ms: u64,
+        result: Vec<u8>,
+    },
+    #[dimedb(tag = 12)]
+    FailJob {
+        id: String,
+        now_ms: u64,
+        error: String,
+    },
+    #[dimedb(tag = 13)]
+    CancelJob { id: String, now_ms: u64 },
+    #[dimedb(tag = 14)]
+    RetryDeadJob { id: String, now_ms: u64 },
+    #[dimedb(tag = 15)]
+    AdvanceCron {
+        name: String,
+        now_ms: u64,
+        next_run_ms: u64,
+        fire: bool,
+        error: Option<String>,
+    },
+    #[dimedb(tag = 16)]
+    StartWorkflow { row: WorkflowRow },
+    #[dimedb(tag = 17)]
+    ClaimDueWorkflows {
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+    },
+    #[dimedb(tag = 18)]
+    SuspendWorkflowSleep {
+        id: String,
+        now_ms: u64,
+        wake_at_ms: u64,
+    },
+    #[dimedb(tag = 19)]
+    SuspendWorkflowWaitEvent {
+        id: String,
+        now_ms: u64,
+        event: String,
+        deadline_ms: u64,
+    },
+    #[dimedb(tag = 20)]
+    CompleteWorkflow {
+        id: String,
+        now_ms: u64,
+        output: Vec<u8>,
+    },
+    #[dimedb(tag = 21)]
+    FailWorkflow {
+        id: String,
+        now_ms: u64,
+        error: String,
+    },
+    #[dimedb(tag = 22)]
+    SignalWorkflow {
+        id: String,
+        event: String,
+        payload: Vec<u8>,
+        now_ms: u64,
+    },
+    #[dimedb(tag = 23)]
+    TakeWorkflowEvent { id: String, event: String },
+    #[dimedb(tag = 24)]
+    CancelWorkflow { id: String, now_ms: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -125,6 +366,16 @@ pub enum SystemReply {
     AlreadyStored,
     #[dimedb(tag = 4)]
     PinnedVersion(u64),
+    #[dimedb(tag = 5)]
+    JobEnqueued { id: String, deduplicated: bool },
+    #[dimedb(tag = 6)]
+    ClaimedIds(Vec<String>),
+    #[dimedb(tag = 7)]
+    Bool(bool),
+    #[dimedb(tag = 8)]
+    WorkflowStarted { id: String, created: bool },
+    #[dimedb(tag = 9)]
+    Bytes(Option<Vec<u8>>),
 }
 
 pub struct SystemProgram;
@@ -274,6 +525,474 @@ impl Program for SystemProgram {
                 ],
                 SystemReply::Ok,
             ),
+            SystemCommand::EnqueueJob { row } => {
+                if let Some(ref dk) = row.dedupe_key {
+                    let dkey = encode_composite_key(&[&row.queue, dk]);
+                    if let Some(existing_id) = state.job_dedupe.get(&dkey)
+                        && state.jobs.contains_key(existing_id)
+                    {
+                        return Verdict::Accept(
+                            vec![meta_write],
+                            SystemReply::JobEnqueued {
+                                id: existing_id.clone(),
+                                deduplicated: true,
+                            },
+                        );
+                    }
+                    let mut writes = vec![meta_write];
+                    writes.push(SystemWrite::JobDedupe(Row::Put(dkey, row.id.clone())));
+                    writes.push(SystemWrite::Jobs(Row::Put(row.id.clone(), row.clone())));
+                    return Verdict::Accept(
+                        writes,
+                        SystemReply::JobEnqueued {
+                            id: row.id.clone(),
+                            deduplicated: false,
+                        },
+                    );
+                }
+                if state.jobs.contains_key(&row.id) {
+                    return Verdict::Accept(
+                        vec![meta_write],
+                        SystemReply::JobEnqueued {
+                            id: row.id.clone(),
+                            deduplicated: true,
+                        },
+                    );
+                }
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Jobs(Row::Put(row.id.clone(), row.clone())),
+                    ],
+                    SystemReply::JobEnqueued {
+                        id: row.id.clone(),
+                        deduplicated: false,
+                    },
+                )
+            }
+            SystemCommand::ClaimDueJobs {
+                queue,
+                now_ms,
+                lease_ms,
+                limit,
+                max_in_flight,
+            } => {
+                let mut active = 0u32;
+                let mut candidates: Vec<&JobRow> = Vec::new();
+                for (_, job) in state.jobs.iter() {
+                    if job.queue != *queue {
+                        continue;
+                    }
+                    match job.status {
+                        JobStatus::Running if job.lease_until_ms > *now_ms => {
+                            active = active.saturating_add(1);
+                        }
+                        JobStatus::Running => {
+                            // Expired lease from a crashed/stalled worker: reclaim!
+                            candidates.push(job);
+                        }
+                        JobStatus::Pending if job.run_at_ms <= *now_ms => {
+                            candidates.push(job);
+                        }
+                        _ => {}
+                    }
+                }
+                let slots = max_in_flight.saturating_sub(active).min(*limit) as usize;
+                if slots == 0 || candidates.is_empty() {
+                    return Verdict::Accept(vec![meta_write], SystemReply::ClaimedIds(Vec::new()));
+                }
+                candidates.sort_by(|a, b| {
+                    a.run_at_ms
+                        .cmp(&b.run_at_ms)
+                        .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut writes = vec![meta_write];
+                let mut claimed = Vec::with_capacity(slots.min(candidates.len()));
+                for job in candidates.into_iter().take(slots) {
+                    let mut updated = job.clone();
+                    updated.status = JobStatus::Running;
+                    updated.attempts = updated.attempts.saturating_add(1);
+                    updated.lease_until_ms = now_ms.saturating_add((*lease_ms).max(1));
+                    updated.updated_at_ms = *now_ms;
+                    claimed.push(updated.id.clone());
+                    writes.push(SystemWrite::Jobs(Row::Put(updated.id.clone(), updated)));
+                }
+                Verdict::Accept(writes, SystemReply::ClaimedIds(claimed))
+            }
+            SystemCommand::CompleteJob { id, now_ms, result } => {
+                let Some(existing) = state.jobs.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if existing.status == JobStatus::Cancelled {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.status = JobStatus::Done;
+                updated.lease_until_ms = 0;
+                updated.last_error = None;
+                updated.result = Some(result.clone());
+                updated.updated_at_ms = *now_ms;
+                Verdict::Accept(
+                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::FailJob { id, now_ms, error } => {
+                let Some(existing) = state.jobs.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if existing.status == JobStatus::Cancelled {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.lease_until_ms = 0;
+                updated.last_error = Some(error.clone());
+                updated.updated_at_ms = *now_ms;
+                // `max_retries` is retries AFTER the initial attempt (total attempts = 1 + max_retries).
+                if updated.attempts <= updated.max_retries {
+                    let delay = compute_backoff_ms(
+                        updated.backoff_ms,
+                        updated.max_backoff_ms,
+                        updated.attempts,
+                    );
+                    updated.status = JobStatus::Pending;
+                    updated.run_at_ms = now_ms.saturating_add(delay);
+                } else {
+                    updated.status = JobStatus::Dead;
+                }
+                Verdict::Accept(
+                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::CancelJob { id, now_ms } => {
+                let Some(existing) = state.jobs.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if !matches!(existing.status, JobStatus::Pending | JobStatus::Running) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.status = JobStatus::Cancelled;
+                updated.lease_until_ms = 0;
+                updated.updated_at_ms = *now_ms;
+                Verdict::Accept(
+                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::RetryDeadJob { id, now_ms } => {
+                let Some(existing) = state.jobs.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if !matches!(existing.status, JobStatus::Dead | JobStatus::Cancelled) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.status = JobStatus::Pending;
+                updated.attempts = 0;
+                updated.run_at_ms = *now_ms;
+                updated.lease_until_ms = 0;
+                updated.last_error = None;
+                updated.updated_at_ms = *now_ms;
+                Verdict::Accept(
+                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::AdvanceCron {
+                name,
+                now_ms,
+                next_run_ms,
+                fire,
+                error,
+            } => {
+                let prev = state.crons.get(name);
+                if *fire {
+                    if let Some(p) = prev
+                        && p.next_run_ms > *now_ms
+                    {
+                        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                    }
+                    let row = CronStateRow {
+                        name: name.clone(),
+                        last_fired_ms: *now_ms,
+                        next_run_ms: *next_run_ms,
+                        runs: prev.map(|p| p.runs).unwrap_or(0).saturating_add(1),
+                        last_error: error.clone(),
+                    };
+                    Verdict::Accept(
+                        vec![meta_write, SystemWrite::Crons(Row::Put(name.clone(), row))],
+                        SystemReply::Bool(true),
+                    )
+                } else {
+                    let row = CronStateRow {
+                        name: name.clone(),
+                        last_fired_ms: prev.map(|p| p.last_fired_ms).unwrap_or(0),
+                        next_run_ms: *next_run_ms,
+                        runs: prev.map(|p| p.runs).unwrap_or(0),
+                        last_error: error
+                            .clone()
+                            .or_else(|| prev.and_then(|p| p.last_error.clone())),
+                    };
+                    Verdict::Accept(
+                        vec![meta_write, SystemWrite::Crons(Row::Put(name.clone(), row))],
+                        SystemReply::Bool(false),
+                    )
+                }
+            }
+            SystemCommand::StartWorkflow { row } => {
+                if state.workflows.contains_key(&row.id) {
+                    return Verdict::Accept(
+                        vec![meta_write],
+                        SystemReply::WorkflowStarted {
+                            id: row.id.clone(),
+                            created: false,
+                        },
+                    );
+                }
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Workflows(Row::Put(row.id.clone(), row.clone())),
+                    ],
+                    SystemReply::WorkflowStarted {
+                        id: row.id.clone(),
+                        created: true,
+                    },
+                )
+            }
+            SystemCommand::ClaimDueWorkflows {
+                now_ms,
+                lease_ms,
+                limit,
+            } => {
+                let mut candidates: Vec<&WorkflowRow> = Vec::new();
+                for (_, wf) in state.workflows.iter() {
+                    let is_due = match wf.status {
+                        WorkflowStatus::Running => {
+                            wf.lease_until_ms <= *now_ms && wf.wake_at_ms <= *now_ms
+                        }
+                        WorkflowStatus::Sleeping => wf.wake_at_ms <= *now_ms,
+                        WorkflowStatus::WaitingEvent => {
+                            wf.wake_at_ms > 0 && wf.wake_at_ms <= *now_ms
+                        }
+                        _ => false,
+                    };
+                    if is_due {
+                        candidates.push(wf);
+                    }
+                }
+                if candidates.is_empty() || *limit == 0 {
+                    return Verdict::Accept(vec![meta_write], SystemReply::ClaimedIds(Vec::new()));
+                }
+                candidates.sort_by(|a, b| {
+                    a.wake_at_ms
+                        .cmp(&b.wake_at_ms)
+                        .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                let mut writes = vec![meta_write];
+                let mut claimed = Vec::with_capacity((*limit as usize).min(candidates.len()));
+                for wf in candidates.into_iter().take(*limit as usize) {
+                    let mut updated = wf.clone();
+                    updated.status = WorkflowStatus::Running;
+                    updated.lease_until_ms = now_ms.saturating_add((*lease_ms).max(1));
+                    updated.updated_at_ms = *now_ms;
+                    claimed.push(updated.id.clone());
+                    writes.push(SystemWrite::Workflows(Row::Put(
+                        updated.id.clone(),
+                        updated,
+                    )));
+                }
+                Verdict::Accept(writes, SystemReply::ClaimedIds(claimed))
+            }
+            SystemCommand::SuspendWorkflowSleep {
+                id,
+                now_ms,
+                wake_at_ms,
+            } => {
+                let Some(existing) = state.workflows.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if matches!(
+                    existing.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+                ) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.status = WorkflowStatus::Sleeping;
+                updated.wake_at_ms = *wake_at_ms;
+                updated.waiting_event = None;
+                updated.lease_until_ms = 0;
+                updated.attempts = 0;
+                updated.updated_at_ms = *now_ms;
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                    ],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::SuspendWorkflowWaitEvent {
+                id,
+                now_ms,
+                event,
+                deadline_ms,
+            } => {
+                let Some(existing) = state.workflows.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if matches!(
+                    existing.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+                ) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let ev_key = encode_composite_key(&[id, event]);
+                let mut updated = existing.clone();
+                updated.lease_until_ms = 0;
+                updated.attempts = 0;
+                updated.updated_at_ms = *now_ms;
+                // Atomic race check: if the signal arrived while this turn was running,
+                // keep the workflow immediately runnable instead of parking it!
+                if state.workflow_events.contains_key(&ev_key) {
+                    updated.status = WorkflowStatus::Running;
+                    updated.waiting_event = None;
+                    updated.wake_at_ms = *now_ms;
+                } else {
+                    updated.status = WorkflowStatus::WaitingEvent;
+                    updated.waiting_event = Some(event.clone());
+                    updated.wake_at_ms = *deadline_ms;
+                }
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                    ],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::CompleteWorkflow { id, now_ms, output } => {
+                let Some(existing) = state.workflows.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if existing.status == WorkflowStatus::Cancelled {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.status = WorkflowStatus::Completed;
+                updated.output = Some(output.clone());
+                updated.waiting_event = None;
+                updated.lease_until_ms = 0;
+                updated.last_error = None;
+                updated.updated_at_ms = *now_ms;
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                    ],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::FailWorkflow { id, now_ms, error } => {
+                let Some(existing) = state.workflows.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if existing.status == WorkflowStatus::Cancelled {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.attempts = updated.attempts.saturating_add(1);
+                updated.lease_until_ms = 0;
+                updated.last_error = Some(error.clone());
+                updated.updated_at_ms = *now_ms;
+                if updated.attempts <= updated.max_retries {
+                    let delay = compute_backoff_ms(
+                        updated.backoff_ms,
+                        updated.max_backoff_ms,
+                        updated.attempts,
+                    );
+                    updated.status = WorkflowStatus::Running;
+                    updated.wake_at_ms = now_ms.saturating_add(delay);
+                } else {
+                    updated.status = WorkflowStatus::Failed;
+                }
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                    ],
+                    SystemReply::Bool(true),
+                )
+            }
+            SystemCommand::SignalWorkflow {
+                id,
+                event,
+                payload,
+                now_ms,
+            } => {
+                let ev_key = encode_composite_key(&[id, event]);
+                let mut writes = vec![
+                    meta_write,
+                    SystemWrite::WorkflowEvents(Row::Put(ev_key, payload.clone())),
+                ];
+                let mut woke = false;
+                if let Some(existing) = state.workflows.get(id)
+                    && existing.status == WorkflowStatus::WaitingEvent
+                    && existing.waiting_event.as_deref() == Some(event.as_str())
+                {
+                    let mut updated = existing.clone();
+                    updated.status = WorkflowStatus::Running;
+                    updated.waiting_event = None;
+                    updated.wake_at_ms = *now_ms;
+                    updated.lease_until_ms = 0;
+                    updated.updated_at_ms = *now_ms;
+                    writes.push(SystemWrite::Workflows(Row::Put(id.clone(), updated)));
+                    woke = true;
+                }
+                Verdict::Accept(
+                    writes,
+                    SystemReply::Bool(woke || state.workflows.contains_key(id)),
+                )
+            }
+            SystemCommand::TakeWorkflowEvent { id, event } => {
+                let ev_key = encode_composite_key(&[id, event]);
+                if let Some(bytes) = state.workflow_events.get(&ev_key).cloned() {
+                    Verdict::Accept(
+                        vec![meta_write, SystemWrite::WorkflowEvents(Row::Delete(ev_key))],
+                        SystemReply::Bytes(Some(bytes)),
+                    )
+                } else {
+                    Verdict::Accept(vec![meta_write], SystemReply::Bytes(None))
+                }
+            }
+            SystemCommand::CancelWorkflow { id, now_ms } => {
+                let Some(existing) = state.workflows.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if matches!(
+                    existing.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+                ) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                let mut updated = existing.clone();
+                updated.status = WorkflowStatus::Cancelled;
+                updated.waiting_event = None;
+                updated.lease_until_ms = 0;
+                updated.updated_at_ms = *now_ms;
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                    ],
+                    SystemReply::Bool(true),
+                )
+            }
         }
     }
 }
@@ -578,5 +1297,328 @@ impl SystemDb {
                 .collect();
             (active, list)
         })
+    }
+
+    // --- Transactional Queues (`[[job]]`) ---
+
+    /// Durably enqueues a job, honoring optional `(queue, dedupe_key)` idempotency.
+    /// Returns `(job_id, deduplicated)`.
+    pub fn enqueue_job(&self, row: JobRow) -> Result<(String, bool), String> {
+        match self.call_cmd(SystemCommand::EnqueueJob { row })? {
+            SystemReply::JobEnqueued { id, deduplicated } => Ok((id, deduplicated)),
+            other => Err(format!("unexpected enqueue_job reply: {other:?}")),
+        }
+    }
+
+    /// Atomically claims up to `limit` due (or lease-expired) jobs for `queue`,
+    /// respecting `max_in_flight`.
+    pub fn claim_due_jobs(
+        &self,
+        queue: &str,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+        max_in_flight: u32,
+    ) -> Result<Vec<JobRow>, String> {
+        let ids = match self.call_cmd(SystemCommand::ClaimDueJobs {
+            queue: queue.to_string(),
+            now_ms,
+            lease_ms,
+            limit,
+            max_in_flight,
+        })? {
+            SystemReply::ClaimedIds(ids) => ids,
+            other => return Err(format!("unexpected claim_due_jobs reply: {other:?}")),
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.read_state(|s| {
+            ids.iter()
+                .filter_map(|id| s.jobs.get(id).cloned())
+                .collect()
+        }))
+    }
+
+    pub fn complete_job(&self, id: &str, now_ms: u64, result: &Value) -> Result<bool, String> {
+        let bytes = serde_json::to_vec(result).map_err(|e| e.to_string())?;
+        match self.call_cmd(SystemCommand::CompleteJob {
+            id: id.to_string(),
+            now_ms,
+            result: bytes,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected complete_job reply: {other:?}")),
+        }
+    }
+
+    pub fn fail_job(
+        &self,
+        id: &str,
+        now_ms: u64,
+        error: impl Into<String>,
+    ) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::FailJob {
+            id: id.to_string(),
+            now_ms,
+            error: error.into(),
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected fail_job reply: {other:?}")),
+        }
+    }
+
+    pub fn cancel_job(&self, id: &str, now_ms: u64) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::CancelJob {
+            id: id.to_string(),
+            now_ms,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected cancel_job reply: {other:?}")),
+        }
+    }
+
+    pub fn retry_dead_job(&self, id: &str, now_ms: u64) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::RetryDeadJob {
+            id: id.to_string(),
+            now_ms,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected retry_dead_job reply: {other:?}")),
+        }
+    }
+
+    pub fn get_job(&self, id: &str) -> Option<JobRow> {
+        self.read_state(|s| s.jobs.get(&id.to_string()).cloned())
+    }
+
+    pub fn list_jobs(&self, queue: Option<&str>, status: Option<JobStatus>) -> Vec<JobRow> {
+        let mut out: Vec<JobRow> = self.read_state(|s| {
+            s.jobs
+                .iter()
+                .map(|(_, j)| j)
+                .filter(|j| queue.is_none_or(|q| j.queue == q))
+                .filter(|j| status.is_none_or(|st| j.status == st))
+                .cloned()
+                .collect()
+        });
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    // --- Durable Crons (`[[cron]]`) ---
+
+    pub fn get_cron_state(&self, name: &str) -> Option<CronStateRow> {
+        self.read_state(|s| s.crons.get(&name.to_string()).cloned())
+    }
+
+    pub fn list_cron_states(&self) -> Vec<CronStateRow> {
+        let mut out: Vec<CronStateRow> =
+            self.read_state(|s| s.crons.iter().map(|(_, c)| c.clone()).collect());
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn advance_cron(
+        &self,
+        name: &str,
+        now_ms: u64,
+        next_run_ms: u64,
+        fire: bool,
+        error: Option<String>,
+    ) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::AdvanceCron {
+            name: name.to_string(),
+            now_ms,
+            next_run_ms,
+            fire,
+            error,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected advance_cron reply: {other:?}")),
+        }
+    }
+
+    // --- Durable Workflows (`[[workflow]]`) ---
+
+    /// Durably starts a workflow run (idempotent on `row.id`). Returns `(id, created)`.
+    pub fn start_workflow(&self, row: WorkflowRow) -> Result<(String, bool), String> {
+        match self.call_cmd(SystemCommand::StartWorkflow { row })? {
+            SystemReply::WorkflowStarted { id, created } => Ok((id, created)),
+            other => Err(format!("unexpected start_workflow reply: {other:?}")),
+        }
+    }
+
+    /// Atomically claims up to `limit` due workflows (new, woken from sleep, timed out, or lease-expired).
+    pub fn claim_due_workflows(
+        &self,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRow>, String> {
+        let ids = match self.call_cmd(SystemCommand::ClaimDueWorkflows {
+            now_ms,
+            lease_ms,
+            limit,
+        })? {
+            SystemReply::ClaimedIds(ids) => ids,
+            other => return Err(format!("unexpected claim_due_workflows reply: {other:?}")),
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.read_state(|s| {
+            ids.iter()
+                .filter_map(|id| s.workflows.get(id).cloned())
+                .collect()
+        }))
+    }
+
+    pub fn suspend_workflow_sleep(
+        &self,
+        id: &str,
+        now_ms: u64,
+        wake_at_ms: u64,
+    ) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::SuspendWorkflowSleep {
+            id: id.to_string(),
+            now_ms,
+            wake_at_ms,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!(
+                "unexpected suspend_workflow_sleep reply: {other:?}"
+            )),
+        }
+    }
+
+    pub fn suspend_workflow_wait_event(
+        &self,
+        id: &str,
+        now_ms: u64,
+        event: &str,
+        deadline_ms: u64,
+    ) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::SuspendWorkflowWaitEvent {
+            id: id.to_string(),
+            now_ms,
+            event: event.to_string(),
+            deadline_ms,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!(
+                "unexpected suspend_workflow_wait_event reply: {other:?}"
+            )),
+        }
+    }
+
+    pub fn complete_workflow(&self, id: &str, now_ms: u64, output: &Value) -> Result<bool, String> {
+        let bytes = serde_json::to_vec(output).map_err(|e| e.to_string())?;
+        match self.call_cmd(SystemCommand::CompleteWorkflow {
+            id: id.to_string(),
+            now_ms,
+            output: bytes,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected complete_workflow reply: {other:?}")),
+        }
+    }
+
+    pub fn fail_workflow(
+        &self,
+        id: &str,
+        now_ms: u64,
+        error: impl Into<String>,
+    ) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::FailWorkflow {
+            id: id.to_string(),
+            now_ms,
+            error: error.into(),
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected fail_workflow reply: {other:?}")),
+        }
+    }
+
+    pub fn signal_workflow(
+        &self,
+        id: &str,
+        event: &str,
+        payload: &Value,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        match self.call_cmd(SystemCommand::SignalWorkflow {
+            id: id.to_string(),
+            event: event.to_string(),
+            payload: bytes,
+            now_ms,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected signal_workflow reply: {other:?}")),
+        }
+    }
+
+    pub fn take_workflow_event(&self, id: &str, event: &str) -> Result<Option<Value>, String> {
+        match self.call_cmd(SystemCommand::TakeWorkflowEvent {
+            id: id.to_string(),
+            event: event.to_string(),
+        })? {
+            SystemReply::Bytes(Some(bytes)) => {
+                let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                Ok(Some(val))
+            }
+            SystemReply::Bytes(None) => Ok(None),
+            other => Err(format!("unexpected take_workflow_event reply: {other:?}")),
+        }
+    }
+
+    pub fn cancel_workflow(&self, id: &str, now_ms: u64) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::CancelWorkflow {
+            id: id.to_string(),
+            now_ms,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected cancel_workflow reply: {other:?}")),
+        }
+    }
+
+    pub fn get_workflow(&self, id: &str) -> Option<WorkflowRow> {
+        self.read_state(|s| s.workflows.get(&id.to_string()).cloned())
+    }
+
+    pub fn list_workflows(
+        &self,
+        name: Option<&str>,
+        status: Option<WorkflowStatus>,
+    ) -> Vec<WorkflowRow> {
+        let mut out: Vec<WorkflowRow> = self.read_state(|s| {
+            s.workflows
+                .iter()
+                .map(|(_, w)| w)
+                .filter(|w| name.is_none_or(|n| w.name == n))
+                .filter(|w| status.is_none_or(|st| w.status == st))
+                .cloned()
+                .collect()
+        });
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Returns whether this node is currently the Raft leader for `SystemDb` (always `true` in single-node mode).
+    pub fn is_leader(&self) -> bool {
+        match &self.backend {
+            SystemBackend::Local(_) => true,
+            #[cfg(feature = "cluster")]
+            SystemBackend::Cluster(node) => node.role() == dimedb_consensus::Role::Leader,
+        }
     }
 }

@@ -304,6 +304,12 @@ pub async fn serve_engine(
         .await
         .map_err(|e| format!("failed to bind `{addr}`: {e}"))?;
 
+    // Start the leader-guarded background scheduler for `[[job]]`, `[[cron]]`, and `[[workflow]]`.
+    let _scheduler_handle = crate::scheduler::spawn_background_scheduler(
+        Arc::clone(&engine),
+        Duration::from_millis(50),
+    );
+
     #[cfg(feature = "tls")]
     let tls_acceptor = tls_runtime.as_ref().map(|(t, _)| t.acceptor.clone());
     #[cfg(feature = "tls")]
@@ -778,6 +784,128 @@ async fn serve_admin(
                 serde_json::json!({ "error": e }),
             ),
         };
+    }
+
+    if path == "/_bebox/jobs" && method == http::Method::GET {
+        let jobs: Vec<serde_json::Value> = state
+            .engine
+            .system_db
+            .list_jobs(None, None)
+            .into_iter()
+            .map(|j| j.to_json())
+            .collect();
+        return json_resp(StatusCode::OK, serde_json::json!({ "jobs": jobs }));
+    }
+
+    if let Some(rest) = path.strip_prefix("/_bebox/jobs/")
+        && method == http::Method::POST
+    {
+        if let Some(id) = rest.strip_suffix("/retry") {
+            let now = state.engine.clock.now_ms();
+            return match state.engine.system_db.retry_dead_job(id, now) {
+                Ok(retried) => json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "retried": retried }),
+                ),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e }),
+                ),
+            };
+        }
+        if let Some(id) = rest.strip_suffix("/cancel") {
+            let now = state.engine.clock.now_ms();
+            return match state.engine.system_db.cancel_job(id, now) {
+                Ok(cancelled) => json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "cancelled": cancelled }),
+                ),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e }),
+                ),
+            };
+        }
+    }
+
+    if path == "/_bebox/crons" && method == http::Method::GET {
+        let compiled = state.engine.compiled();
+        let states = state.engine.system_db.list_cron_states();
+        let crons: Vec<serde_json::Value> = compiled
+            .crons
+            .iter()
+            .map(|c| {
+                let st = states.iter().find(|s| s.name == c.name);
+                serde_json::json!({
+                    "name": c.name,
+                    "schedule": c.schedule,
+                    "enabled": c.enabled,
+                    "misfire": c.misfire,
+                    "handler": c.handler,
+                    "job": c.job,
+                    "workflow": c.workflow,
+                    "state": st,
+                })
+            })
+            .collect();
+        return json_resp(StatusCode::OK, serde_json::json!({ "crons": crons }));
+    }
+
+    if path == "/_bebox/workflows" && method == http::Method::GET {
+        let workflows: Vec<serde_json::Value> = state
+            .engine
+            .system_db
+            .list_workflows(None, None)
+            .into_iter()
+            .map(|w| w.to_json())
+            .collect();
+        return json_resp(
+            StatusCode::OK,
+            serde_json::json!({ "workflows": workflows }),
+        );
+    }
+
+    if let Some(rest) = path.strip_prefix("/_bebox/workflows/")
+        && method == http::Method::POST
+    {
+        if let Some(id) = rest.strip_suffix("/signal") {
+            let v: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                    );
+                }
+            };
+            let Some(event) = v.get("event").and_then(|x| x.as_str()) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "missing `event`" }),
+                );
+            };
+            let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+            return match state.engine.signal_workflow(id, event, &payload) {
+                Ok(res) => json_resp(StatusCode::OK, res),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e }),
+                ),
+            };
+        }
+        if let Some(id) = rest.strip_suffix("/cancel") {
+            let now = state.engine.clock.now_ms();
+            return match state.engine.system_db.cancel_workflow(id, now) {
+                Ok(cancelled) => json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "cancelled": cancelled }),
+                ),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e }),
+                ),
+            };
+        }
     }
 
     json_resp(

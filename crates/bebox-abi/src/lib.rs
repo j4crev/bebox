@@ -20,6 +20,9 @@ pub const WASM_GUEST_ALLOC: &str = "bebox_alloc";
 pub const WASM_GUEST_HANDLE: &str = "bebox_handle";
 /// Optional Wasm guest export: `bebox_reset()` — reclaims per-request arena/buffers so pooled instances run indefinitely with zero memory growth.
 pub const WASM_GUEST_RESET: &str = "bebox_reset";
+/// Sentinel error marker emitted by `workflow.sleep` / `workflow.wait_event` to unwind a
+/// workflow handler cleanly when durably suspending until a timer or external signal fires.
+pub const WORKFLOW_SUSPEND_MARKER: &str = "__BEBOX_WORKFLOW_SUSPEND__";
 
 /// Packs `(ptr, len)` into a single `u64` return value for the Wasm ABI.
 #[inline]
@@ -303,6 +306,65 @@ pub trait BoxHost: Send + Sync {
     fn journal_get(&self, request_id: &str, step_key: &str) -> Option<Value>;
     fn journal_put(&self, request_id: &str, step_key: &str, value: &Value);
 
+    // --- Transactional Queues (`[[job]]`) & Durable Workflows (`[[workflow]]`) ---
+    fn enqueue_job(
+        &self,
+        _queue: &str,
+        _payload: &Value,
+        _delay_ms: u64,
+        _dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        Err("jobs are not supported by this host".to_string())
+    }
+    fn get_job(&self, _job_id: &str) -> Result<Option<Value>, String> {
+        Err("jobs are not supported by this host".to_string())
+    }
+    fn cancel_job(&self, _job_id: &str) -> Result<bool, String> {
+        Err("jobs are not supported by this host".to_string())
+    }
+    /// Atomic transactional outbox: stages a job enqueue inside an open `[sql]` transaction
+    /// so it commits or rolls back atomically alongside the SQL writes.
+    fn sql_tx_enqueue(
+        &self,
+        _tx_id: u64,
+        _queue: &str,
+        _payload: &Value,
+        _delay_ms: u64,
+        _dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        Err("no [sql] configured in bebox.toml".to_string())
+    }
+    fn start_workflow(
+        &self,
+        _name: &str,
+        _input: &Value,
+        _run_id: Option<&str>,
+    ) -> Result<Value, String> {
+        Err("workflows are not supported by this host".to_string())
+    }
+    fn get_workflow(&self, _workflow_id: &str) -> Result<Option<Value>, String> {
+        Err("workflows are not supported by this host".to_string())
+    }
+    fn signal_workflow(
+        &self,
+        _workflow_id: &str,
+        _event: &str,
+        _payload: &Value,
+    ) -> Result<Value, String> {
+        Err("workflows are not supported by this host".to_string())
+    }
+    fn cancel_workflow(&self, _workflow_id: &str) -> Result<bool, String> {
+        Err("workflows are not supported by this host".to_string())
+    }
+    /// Suspends the current workflow durably for `duration_ms` (deterministic replay via `SystemDb`).
+    fn workflow_sleep(&self, _step_key: &str, _duration_ms: u64) -> Result<Value, String> {
+        Err("workflow.sleep may only be called inside a [[workflow]] handler".to_string())
+    }
+    /// Suspends the current workflow durably until `event` is delivered (or optional `timeout_ms` elapses).
+    fn workflow_wait_event(&self, _event: &str, _timeout_ms: Option<u64>) -> Result<Value, String> {
+        Err("workflow.waitEvent may only be called inside a [[workflow]] handler".to_string())
+    }
+
     fn log(&self, level: &str, message: &str);
     fn read_set(&self) -> ReadSet;
 }
@@ -506,6 +568,107 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
                 .ok_or_else(|| "sql.tx.rollback requires integer `tx_id`".to_string())?;
             host.sql_tx_rollback(tx_id)?;
             Ok(Value::Bool(true))
+        }
+        "sql.tx.enqueue" => {
+            let tx_id = arg
+                .get("tx_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "sql.tx.enqueue requires integer `tx_id`".to_string())?;
+            let queue = arg
+                .get("queue")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "sql.tx.enqueue requires string `queue`".to_string())?;
+            let payload = arg.get("payload").cloned().unwrap_or(Value::Null);
+            let delay_ms = arg.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+            let dedupe_key = arg
+                .get("dedupe_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            host.sql_tx_enqueue(tx_id, queue, &payload, delay_ms, dedupe_key)
+        }
+        "jobs.enqueue" => {
+            let queue = arg
+                .get("queue")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "jobs.enqueue requires string `queue`".to_string())?;
+            let payload = arg.get("payload").cloned().unwrap_or(Value::Null);
+            let delay_ms = arg.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+            let dedupe_key = arg
+                .get("dedupe_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            host.enqueue_job(queue, &payload, delay_ms, dedupe_key)
+        }
+        "jobs.get" => {
+            let id = arg
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "jobs.get requires string `id`".to_string())?;
+            Ok(host.get_job(id)?.unwrap_or(Value::Null))
+        }
+        "jobs.cancel" => {
+            let id = arg
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "jobs.cancel requires string `id`".to_string())?;
+            Ok(Value::Bool(host.cancel_job(id)?))
+        }
+        "workflows.start" => {
+            let name = arg
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflows.start requires string `name`".to_string())?;
+            let input = arg.get("input").cloned().unwrap_or(Value::Null);
+            let run_id = arg
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            host.start_workflow(name, &input, run_id)
+        }
+        "workflows.get" => {
+            let id = arg
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflows.get requires string `id`".to_string())?;
+            Ok(host.get_workflow(id)?.unwrap_or(Value::Null))
+        }
+        "workflows.signal" => {
+            let id = arg
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflows.signal requires string `id`".to_string())?;
+            let event = arg
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflows.signal requires string `event`".to_string())?;
+            let payload = arg.get("payload").cloned().unwrap_or(Value::Null);
+            host.signal_workflow(id, event, &payload)
+        }
+        "workflows.cancel" => {
+            let id = arg
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflows.cancel requires string `id`".to_string())?;
+            Ok(Value::Bool(host.cancel_workflow(id)?))
+        }
+        "workflow.sleep" => {
+            let step = arg
+                .get("step")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflow.sleep requires string `step`".to_string())?;
+            let duration_ms = arg
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "workflow.sleep requires integer `duration_ms`".to_string())?;
+            host.workflow_sleep(step, duration_ms)
+        }
+        "workflow.wait_event" => {
+            let event = arg
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "workflow.wait_event requires string `event`".to_string())?;
+            let timeout_ms = arg.get("timeout_ms").and_then(Value::as_u64);
+            host.workflow_wait_event(event, timeout_ms)
         }
         "multi_commit" => {
             let state_command = arg

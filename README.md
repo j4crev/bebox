@@ -9,7 +9,7 @@
 - **Built-in databases and caching (no external DB or Redis):**
   - **`[state]` (`dimedb`):** Fast in-memory transactional storage for balances, ledgers, holds, counters, and strict state rules.
   - **`[sql]` (`rodedb`):** On-disk SQL tables, JSON documents, keyword (`BM25`) search, and vector search for datasets larger than RAM.
-  - Rate limits, idempotency keys, durable workflow steps, and response caching (automatically invalidated the moment underlying database rows change) all work out of the box.
+  - Rate limits, idempotency keys, transactional background queues (`[[job]]` + `tx.enqueue` atomic outbox), recurring UTC crons (`[[cron]]`), multi-step durable workflows (`[[workflow]]` with `journal`, `sleep`, and `waitEvent`), and response caching (automatically invalidated the moment underlying database rows change) all work out of the box.
 - **Zero-downtime reloads and deploys:** `bebox dev` hot-swaps config and code changes in milliseconds without restarting your database or dropping connections. For production, deploy live `.cartridge` bundles or compile your entire backend into a single standalone executable with `bebox build`.
 - **Easy to test and scale:** Replay and test whole-backend behavior deterministically from a single seed (`bebox sim`), turn on built-in HTTPS/TLS, or run a multi-node cluster when you need high availability.
 

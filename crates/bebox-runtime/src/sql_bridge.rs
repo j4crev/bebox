@@ -5,6 +5,21 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonVal;
 
+/// Internal `rodedb` table used for atomic transactional outbox job staging (`tx.enqueue`).
+pub const OUTBOX_TABLE: &str = "__bebox_outbox";
+
+/// One job staged atomically inside a `[sql]` (`rodedb`) transaction awaiting flush to `SystemDb`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub id: String,
+    pub queue: String,
+    pub payload: JsonVal,
+    pub run_at_ms: u64,
+    pub dedupe_key: Option<String>,
+    pub cartridge_version: u64,
+    pub created_at_ms: u64,
+}
+
 /// Live committed `[sql]` (`rodedb`) change notification emitted to `[[stream]]` SSE.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SqlStreamEvent {
@@ -44,7 +59,7 @@ pub trait SqlReplicator: Send + Sync {
 
 #[cfg(feature = "sql")]
 mod imp {
-    use super::{SqlReplicator, SqlStreamEvent};
+    use super::{OUTBOX_TABLE, OutboxEntry, SqlReplicator, SqlStreamEvent};
     use std::collections::BTreeMap;
     use std::ops::Bound;
     use std::path::Path;
@@ -74,6 +89,16 @@ mod imp {
         Sim(Tx<SimDir>),
     }
 
+    const OUTBOX_DDL: &str = "CREATE TABLE IF NOT EXISTS __bebox_outbox (\
+        id TEXT PRIMARY KEY, \
+        queue TEXT NOT NULL, \
+        payload JSON NOT NULL, \
+        run_at_ms INT NOT NULL, \
+        dedupe_key TEXT NOT NULL, \
+        cartridge_version INT NOT NULL, \
+        created_at_ms INT NOT NULL\
+    )";
+
     impl AppSql {
         /// Opens a filesystem-backed `rodedb` store and applies any declarative `schema_sql`.
         pub fn open_file(
@@ -86,6 +111,7 @@ mod imp {
                 ..Default::default()
             };
             let store = Store::open(dir, opts).map_err(|e| format!("rodedb open failed: {e}"))?;
+            let _ = apply_idempotent_schema(&store, OUTBOX_DDL)?;
             if let Some(sql) = schema_sql {
                 let _ = apply_idempotent_schema(&store, sql)?;
             }
@@ -114,6 +140,7 @@ mod imp {
             };
             let store =
                 Store::open_dir(dir, opts).map_err(|e| format!("rodedb sim open failed: {e}"))?;
+            let _ = apply_idempotent_schema(&store, OUTBOX_DDL)?;
             if let Some(sql) = schema_sql {
                 let _ = apply_idempotent_schema(&store, sql)?;
             }
@@ -313,6 +340,9 @@ mod imp {
                         cache.invalidate_sql_change_at_seq(ev.seq, &ev.touched_raw_keys);
                         let cat_opt = sql_weak.upgrade().map(|s| s.catalog());
                         for ch in &ev.changes {
+                            if ch.table == OUTBOX_TABLE {
+                                continue;
+                            }
                             let kind = match ch.kind {
                                 RowChangeKind::Put => "put",
                                 RowChangeKind::Delete => "delete",
@@ -487,6 +517,93 @@ mod imp {
             }
             Ok(())
         }
+
+        /// Reads pending transactional outbox rows from `__bebox_outbox` for crash-recovery draining.
+        pub fn list_outbox(&self, limit: usize) -> Result<Vec<OutboxEntry>, String> {
+            if self.catalog().table(OUTBOX_TABLE).is_err() {
+                return Ok(Vec::new());
+            }
+            let sql = format!(
+                "SELECT id, queue, payload, run_at_ms, dedupe_key, cartridge_version, created_at_ms \
+                 FROM {OUTBOX_TABLE} ORDER BY created_at_ms, id LIMIT {}",
+                limit.max(1)
+            );
+            let (res, _, _) = self.run_sql_json(&sql, &[], false)?;
+            let mut entries = Vec::new();
+            if let Some(rows) = res.get("rows").and_then(JsonVal::as_array) {
+                for row in rows {
+                    let id = row
+                        .get("id")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let queue = row
+                        .get("queue")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if id.is_empty() || queue.is_empty() {
+                        continue;
+                    }
+                    let payload = row.get("payload").cloned().unwrap_or(JsonVal::Null);
+                    let run_at_ms = row
+                        .get("run_at_ms")
+                        .and_then(JsonVal::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    let dedupe_raw = row
+                        .get("dedupe_key")
+                        .and_then(JsonVal::as_str)
+                        .unwrap_or_default();
+                    let dedupe_key = if dedupe_raw.is_empty() {
+                        None
+                    } else {
+                        Some(dedupe_raw.to_string())
+                    };
+                    let cartridge_version = row
+                        .get("cartridge_version")
+                        .and_then(JsonVal::as_i64)
+                        .unwrap_or(1)
+                        .max(1) as u64;
+                    let created_at_ms = row
+                        .get("created_at_ms")
+                        .and_then(JsonVal::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                    entries.push(OutboxEntry {
+                        id,
+                        queue,
+                        payload,
+                        run_at_ms,
+                        dedupe_key,
+                        cartridge_version,
+                        created_at_ms,
+                    });
+                }
+            }
+            Ok(entries)
+        }
+
+        /// Removes flushed outbox entries from `__bebox_outbox` (replicated via Raft when clustered).
+        pub fn delete_outbox(
+            &self,
+            ids: &[String],
+            replicator: Option<&dyn SqlReplicator>,
+        ) -> Result<(), String> {
+            if ids.is_empty() || self.catalog().table(OUTBOX_TABLE).is_err() {
+                return Ok(());
+            }
+            let sql = format!("DELETE FROM {OUTBOX_TABLE} WHERE id = $1");
+            for id in ids {
+                let _ = self.run_sql_json_replicated(
+                    &sql,
+                    &[JsonVal::String(id.clone())],
+                    false,
+                    replicator,
+                )?;
+            }
+            Ok(())
+        }
     }
 
     #[inline]
@@ -548,6 +665,25 @@ mod imp {
             let rode_params: Vec<RodeValue> = params.iter().map(json_to_rode_value).collect();
             let res = self.query_sql(sql, &rode_params)?;
             Ok(query_result_to_json(&res))
+        }
+
+        /// Stages a job inside the open `rodedb` transaction via `__bebox_outbox`.
+        pub fn insert_outbox(&mut self, entry: &OutboxEntry) -> Result<(), String> {
+            let sql = format!(
+                "INSERT INTO {OUTBOX_TABLE} (id, queue, payload, run_at_ms, dedupe_key, cartridge_version, created_at_ms) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)"
+            );
+            let params = [
+                RodeValue::Text(entry.id.clone()),
+                RodeValue::Text(entry.queue.clone()),
+                RodeValue::Json(json_to_rode_json(&entry.payload)),
+                RodeValue::Int(entry.run_at_ms.min(i64::MAX as u64) as i64),
+                RodeValue::Text(entry.dedupe_key.clone().unwrap_or_default()),
+                RodeValue::Int(entry.cartridge_version.min(i64::MAX as u64) as i64),
+                RodeValue::Int(entry.created_at_ms.min(i64::MAX as u64) as i64),
+            ];
+            let _ = self.query_sql(&sql, &params)?;
+            Ok(())
         }
 
         pub fn get_watermark(&mut self, name: &str) -> Result<u64, String> {
@@ -923,6 +1059,18 @@ mod stub {
         ) -> Result<usize, String> {
             Err(SQL_DISABLED_ERR.to_string())
         }
+
+        pub fn list_outbox(&self, _limit: usize) -> Result<Vec<super::OutboxEntry>, String> {
+            Ok(Vec::new())
+        }
+
+        pub fn delete_outbox(
+            &self,
+            _ids: &[String],
+            _replicator: Option<&dyn SqlReplicator>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
     }
 
     impl AppTx {
@@ -931,6 +1079,10 @@ mod stub {
             _sql: &str,
             _params: &[JsonVal],
         ) -> Result<JsonVal, String> {
+            Err(SQL_DISABLED_ERR.to_string())
+        }
+
+        pub fn insert_outbox(&mut self, _entry: &super::OutboxEntry) -> Result<(), String> {
             Err(SQL_DISABLED_ERR.to_string())
         }
 
