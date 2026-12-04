@@ -204,13 +204,14 @@ jobs:
           zig build
           TMP_ZIG="$(mktemp -d)"
           trap 'rm -rf "$TMP_ZIG"' EXIT
+          REL_BEBOX="$(realpath --relative-to="$TMP_ZIG" "$GITHUB_WORKSPACE")"
           cat <<EOF > "$TMP_ZIG/build.zig.zon"
           .{
               .name = .bebox_smoke,
               .version = "0.1.0",
               .fingerprint = 0x8294701da1b2c3d4,
               .dependencies = .{
-                  .bebox = .{ .path = "${GITHUB_WORKSPACE}" },
+                  .bebox = .{ .path = "${REL_BEBOX}" },
               },
               .paths = .{ "build.zig", "build.zig.zon", "handler.zig" },
           }
