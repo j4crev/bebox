@@ -539,3 +539,49 @@ macro_rules! export_handlers {
         }
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_and_response_roundtrip() {
+        let raw = json!({
+            "request_id": "req-1",
+            "method": "POST",
+            "path": "/accounts/42",
+            "params": { "id": "42" },
+            "query": { "expand": "true" },
+            "headers": { "x-api-key": "dev" },
+            "body": { "balance": 500 },
+            "auth": { "sub": "user-1" },
+            "context": { "region": "iad" }
+        });
+        let req: HandlerRequest = serde_json::from_value(raw).expect("deserialize HandlerRequest");
+        assert_eq!(req.request_id, "req-1");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.params.get("id").and_then(Value::as_str), Some("42"));
+        assert_eq!(
+            req.headers.get("x-api-key").map(String::as_str),
+            Some("dev")
+        );
+
+        let resp = HandlerResponse::json(201, json!({ "ok": true })).header("x-trace", "abc");
+        let encoded = serde_json::to_value(&resp).expect("serialize HandlerResponse");
+        assert_eq!(encoded["status"], 201);
+        assert_eq!(encoded["headers"]["x-trace"], "abc");
+        assert_eq!(encoded["json"]["ok"], true);
+        assert!(encoded.get("text").is_none());
+
+        let text = HandlerResponse::text(200, "hello");
+        let text_val = serde_json::to_value(&text).expect("serialize text response");
+        assert_eq!(text_val["text"], "hello");
+        assert!(text_val.get("json").is_none());
+    }
+
+    #[test]
+    fn context_preserves_request_id() {
+        let ctx = BeboxContext::new("req-xyz");
+        assert_eq!(ctx.request_id(), "req-xyz");
+    }
+}

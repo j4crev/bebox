@@ -204,7 +204,7 @@ async fn go_wasip1_reactor_runs_in_process_with_db_and_deterministic_sim() {
     std::fs::write(
         tmp.join("go.mod"),
         format!(
-            "module gowasmtest\n\ngo 1.24\n\nrequire github.com/bebox-dev/bebox-go v0.0.0\nreplace github.com/bebox-dev/bebox-go => {}\n",
+            "module gowasmtest\n\ngo 1.24\n\nrequire github.com/j4crev/bebox/sdk/go v0.0.0\nreplace github.com/j4crev/bebox/sdk/go => {}\n",
             sdk_go.display()
         ),
     )
@@ -216,7 +216,7 @@ async fn go_wasip1_reactor_runs_in_process_with_db_and_deterministic_sim() {
 
 import (
 	"strconv"
-	bebox "github.com/bebox-dev/bebox-go"
+	bebox "github.com/j4crev/bebox/sdk/go"
 )
 
 type AccountRow struct {

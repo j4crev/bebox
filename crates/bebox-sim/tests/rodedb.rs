@@ -1171,7 +1171,7 @@ export function listNotes(_req: any, ctx: any) {
 
     let mut engines = Vec::new();
     let mut nodes = Vec::new();
-    for i in 0..3 {
+    for (i, port) in sys_ports.iter().enumerate() {
         let node_id = (i + 1) as u64;
         // Node 3 uses linearizable reads so we can test ReadIndex rejection on a follower
         // while nodes 1 & 2 use local reads to verify replicated follower state directly.
@@ -1182,7 +1182,7 @@ export function listNotes(_req: any, ctx: any) {
         };
         let cfg = ClusterConfig {
             node_id,
-            listen: format!("127.0.0.1:{}", sys_ports[i]),
+            listen: format!("127.0.0.1:{port}"),
             db_listen: None,
             auth_token: Some("store-only-psk".into()),
             read_consistency: rc.into(),
@@ -1249,7 +1249,7 @@ export function listNotes(_req: any, ctx: any) {
     let sync_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let mut ok = true;
-        for i in 0..3 {
+        for (i, engine) in engines.iter().enumerate() {
             // Skip linearizable follower (node 3 if it isn't leader); tested separately below.
             if i == 2 && leader_idx != 2 {
                 continue;
@@ -1259,7 +1259,7 @@ export function listNotes(_req: any, ctx: any) {
                 .uri("/notes")
                 .body(bytes::Bytes::new())
                 .unwrap();
-            let resp = engines[i].handle_request(req, ip).await;
+            let resp = engine.handle_request(req, ip).await;
             if resp.status.as_u16() != 200 || parse_json(&resp.body)["rows"] != expected {
                 ok = false;
                 break;

@@ -4,6 +4,11 @@
   "description": "TypeScript and JavaScript SDK for in-process bebox handlers.",
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/j4crev/bebox.git",
+    "directory": "sdk/js"
+  },
   "main": "./index.js",
   "types": "./index.d.ts",
   "exports": {
@@ -11,5 +16,17 @@
       "types": "./index.d.ts",
       "import": "./index.js"
     }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/sdk.test.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

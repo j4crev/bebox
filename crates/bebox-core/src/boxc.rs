@@ -18,13 +18,16 @@ use crate::tier0::{can_fuse_tier0, generate_tier0_db_module};
 #[cfg(feature = "store")]
 use crate::tier0::{can_fuse_tier0_store, generate_tier0_store_module};
 
+pub type TsTranspiler<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
+pub type WasmPrecompiler<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
 /// Optional build-time asset optimizers supplied by the `bebox` CLI so `boxc`
 /// strips TypeScript (`oxc`) and AOT-compiles Wasm (`cranelift`) at build time
 /// instead of shipping those compilers inside the production binary.
 #[derive(Default)]
 pub struct BuildOptimizers<'a> {
-    pub transpile_ts: Option<&'a dyn Fn(&str, &str) -> Result<String, String>>,
-    pub precompile_wasm: Option<&'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>>,
+    pub transpile_ts: Option<TsTranspiler<'a>>,
+    pub precompile_wasm: Option<WasmPrecompiler<'a>>,
 }
 
 /// Metadata about a synthesized standalone native build project.
@@ -350,12 +353,11 @@ pub fn generate_native_crate(
     };
 
     let tier0_deps = if tier0_fused {
-        format!(
-            "dimedb = {{ path = \"{ws_str}/../dimedb\" }}\n\
-             dimedb-wasm = {{ path = \"{ws_str}/../dimedb/wasm\" }}\n\
-             serde = {{ version = \"1.0.229\", features = [\"derive\"] }}\n\
-             serde_json = \"1.0.154\"\n"
-        )
+        "dimedb = { git = \"https://github.com/j4crev/dimedb\", branch = \"main\" }\n\
+         dimedb-wasm = { git = \"https://github.com/j4crev/dimedb\", branch = \"main\" }\n\
+         serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
+         serde_json = \"1.0.154\"\n"
+            .to_string()
     } else if tier0_store_queries > 0 {
         "serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
          serde_json = \"1.0.154\"\n"

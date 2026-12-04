@@ -4,6 +4,7 @@ description = "In-process Wasmtime (Tier 1A), QuickJS-NG (Tier 1B), and unified 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "store"]

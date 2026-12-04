@@ -576,10 +576,10 @@ pub fn pack_cartridge(
             files.insert(normalize_rel(r));
         }
     }
-    if let Some(store_cfg) = &compiled.store_config {
-        if let Some(s) = &store_cfg.schema {
-            files.insert(normalize_rel(s));
-        }
+    if let Some(store_cfg) = &compiled.store_config
+        && let Some(s) = &store_cfg.schema
+    {
+        files.insert(normalize_rel(s));
     }
 
     let mut modules = BTreeMap::new();

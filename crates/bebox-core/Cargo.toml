@@ -4,6 +4,7 @@ description = "Unified bebox.toml compiler (to unsworn-core + dimedb), ReadSetCa
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["cluster", "store"]

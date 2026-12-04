@@ -15,6 +15,7 @@ exclude = ["examples/polyglot-wallet/handlers/audit"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/j4crev/bebox"
 
 [workspace.dependencies]
 bebox-abi = { path = "crates/bebox-abi" }
@@ -22,12 +23,12 @@ bebox-core = { path = "crates/bebox-core" }
 bebox-runtime = { path = "crates/bebox-runtime" }
 bebox-sim = { path = "crates/bebox-sim" }
 
-dimedb = { path = "../dimedb" }
-dimedb-consensus = { path = "../dimedb/consensus" }
-dimedb-wasm = { path = "../dimedb/wasm" }
-rodedb = { path = "../rodedb" }
-unsworn-core = { path = "../unsworn/crates/unsworn-core" }
-unsworn-proto = { path = "../unsworn/crates/unsworn-proto" }
+dimedb = { git = "https://github.com/j4crev/dimedb", branch = "main" }
+dimedb-consensus = { git = "https://github.com/j4crev/dimedb", branch = "main" }
+dimedb-wasm = { git = "https://github.com/j4crev/dimedb", branch = "main" }
+rodedb = { git = "https://github.com/j4crev/rodedb", branch = "main" }
+unsworn-core = { git = "https://github.com/j4crev/unsworn", branch = "main" }
+unsworn-proto = { git = "https://github.com/j4crev/unsworn", branch = "main" }
 
 arc-swap = "1.9.5"
 bytes = "1.12.1"
@@ -51,3 +52,12 @@ debug = 0
 
 [profile.test]
 debug = 0
+
+# Prebuilt CLI binaries for GitHub Releases (`--profile dist`): stripped and
+# compact without requiring multi-GB fat-LTO link memory on CI runners.
+[profile.dist]
+inherits = "release"
+debug = 0
+lto = "thin"
+codegen-units = 1
+strip = true

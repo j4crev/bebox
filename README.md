@@ -15,10 +15,16 @@
 
 ## Quick start
 
-Requires Rust 1.85+ to build the `bebox` CLI:
+Install the `bebox` CLI (Linux x86_64/arm64, macOS Apple Silicon/Intel):
 
 ```sh
-cargo install --path crates/bebox
+curl -fsSL https://raw.githubusercontent.com/j4crev/bebox/main/install.sh | sh
+```
+
+Or build from source (requires Rust 1.85+):
+
+```sh
+cargo install --git https://github.com/j4crev/bebox bebox
 ```
 
 **(Or try an included sample app right away with `bebox -C examples/polyglot-wallet dev`.)**

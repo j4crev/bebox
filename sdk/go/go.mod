@@ -1,3 +1,3 @@
-module github.com/bebox-dev/bebox-go
+module github.com/j4crev/bebox/sdk/go
 
 go 1.24

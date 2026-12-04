@@ -267,18 +267,19 @@ impl ReadSetCache {
         }
 
         let mut shard = self.shards[idx].entries.write().unwrap();
-        if !shard.contains_key(&key) && shard.len() >= MAX_SHARD_ENTRIES {
-            if let Some(evict_key) = shard.keys().next().cloned() {
-                shard.remove(&evict_key);
-                drop(shard);
-                self.entry_count.fetch_sub(1, Ordering::Release);
-                {
-                    let mut st = self.deps.lock().unwrap();
-                    Self::remove_deps_locked(&mut st, &evict_key);
-                    self.dep_count.store(st.entry_deps.len(), Ordering::Release);
-                }
-                shard = self.shards[idx].entries.write().unwrap();
+        if !shard.contains_key(&key)
+            && shard.len() >= MAX_SHARD_ENTRIES
+            && let Some(evict_key) = shard.keys().next().cloned()
+        {
+            shard.remove(&evict_key);
+            drop(shard);
+            self.entry_count.fetch_sub(1, Ordering::Release);
+            {
+                let mut st = self.deps.lock().unwrap();
+                Self::remove_deps_locked(&mut st, &evict_key);
+                self.dep_count.store(st.entry_deps.len(), Ordering::Release);
             }
+            shard = self.shards[idx].entries.write().unwrap();
         }
         let prev = shard.insert(key, arc_val);
         if prev.is_none() {

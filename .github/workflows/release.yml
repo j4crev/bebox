@@ -1,0 +1,330 @@
+name: Release
+
+# A `v*` tag builds the `bebox` CLI binaries, container image (`ghcr.io`),
+# and Python package, publishes them to a GitHub Release, and publishes the
+# SDKs (Go submodule tag `sdk/go/v*`, npm `@bebox/sdk`, PyPI `bebox`).
+# Running it by hand (`workflow_dispatch`) builds, tests, and uploads all
+# artifacts without publishing.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+# Each job asks for what it needs. Actions are pinned to commits, so a tag
+# that's moved later can't change what runs with these permissions;
+# Dependabot updates the pins.
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build bebox CLI (${{ matrix.target }})
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl binaries built natively on x86_64 and arm64 Linux
+          # runners so they run on any Linux distro (including Alpine).
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            smoke_test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            smoke_test: true
+          # Both macOS architectures are built on Apple silicon runners.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            smoke_test: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            smoke_test: false
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: bebox-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build bebox CLI (Linux musl)
+        if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --profile dist --locked -p bebox --bin bebox --target "$TARGET"
+
+      - name: Build bebox CLI (macOS)
+        if: runner.os == 'macOS'
+        run: cargo build --profile dist --locked -p bebox --bin bebox --target "$TARGET"
+
+      - name: Smoke test binary
+        if: matrix.smoke_test
+        run: |
+          "target/$TARGET/dist/bebox" --version
+          "target/$TARGET/dist/bebox" -C examples/polyglot-wallet check
+
+      # Names carry no version, so install.sh can fetch
+      # releases/latest/download/bebox-<target>.tar.gz.
+      - name: Package archive
+        run: |
+          mkdir -p dist
+          cp LICENSE "target/$TARGET/dist/"
+          tar -czf "dist/$ARCHIVE" -C "target/$TARGET/dist" bebox LICENSE
+          cd dist
+          # macOS has `shasum` where Linux has `sha256sum`; they write the same line.
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
+
+      # Records, signed by GitHub, that this workflow built the archive
+      # from this commit. `gh attestation verify` checks it; install.sh
+      # does when `gh` is available (BEBOX_VERIFY).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.ARCHIVE }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bebox-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  build-python:
+    name: Build Python SDK package
+    permissions:
+      contents: read
+      id-token: write # sign the build attestation
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        working-directory: sdk/python
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip build
+          .venv/bin/python -m build --outdir ../../dist-python
+
+      - name: Test built wheel
+        run: |
+          python3 -m venv .venv-test
+          .venv-test/bin/pip install dist-python/*.whl
+          .venv-test/bin/python -W error -m unittest discover -s sdk/python/tests -v
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist-python/*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-sdk
+          path: dist-python/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, build-python]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # create the release and upload its assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
+
+  image:
+    name: Publish container image (ghcr.io)
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # sign the image attestation
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux CLI artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bebox-*-unknown-linux-musl
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare multi-arch image context
+        run: |
+          mkdir -p docker-ctx/amd64 docker-ctx/arm64
+          tar -xzf artifacts/bebox-x86_64-unknown-linux-musl.tar.gz -C docker-ctx/amd64 bebox
+          tar -xzf artifacts/bebox-aarch64-unknown-linux-musl.tar.gz -C docker-ctx/arm64 bebox
+          cat <<'EOF' > docker-ctx/Dockerfile
+          FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+          ARG TARGETARCH
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends ca-certificates \
+              && rm -rf /var/lib/apt/lists/* \
+              && useradd --system --uid 10001 --user-group --create-home bebox \
+              && install -d -o root -g root -m 755 /app \
+              && install -d -o bebox -g bebox -m 755 /data
+          COPY ${TARGETARCH}/bebox /usr/local/bin/bebox
+          WORKDIR /app
+          USER bebox
+          ENV BEBOX_CONTAINER=1
+          EXPOSE 8080
+          STOPSIGNAL SIGTERM
+          ENTRYPOINT ["bebox"]
+          CMD ["serve"]
+          EOF
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker-ctx
+          file: docker-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  publish-go-tag:
+    name: Publish Go SDK tag (sdk/go)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write # push submodule tag sdk/go/vX.Y.Z
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Create and push sdk/go tag
+        run: |
+          TAG="sdk/go/${GITHUB_REF_NAME}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin"
+          else
+            git tag "${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}"
+          fi
+          curl -fsS "https://proxy.golang.org/github.com/j4crev/bebox/sdk/go/@v/${GITHUB_REF_NAME}.info" || true
+
+  publish-js:
+    name: Publish JS SDK (npm)
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      id-token: write # npm OIDC trusted publishing & provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Verify package version and contents
+        working-directory: sdk/js
+        run: |
+          cp ../../LICENSE ./LICENSE
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+            echo "sdk/js/package.json version ($PKG_VERSION) does not match tag ($TAG_VERSION)" >&2
+            exit 1
+          fi
+          npm test
+          npm pack --dry-run
+
+      - name: Publish to npm
+        working-directory: sdk/js
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            npm config set //registry.npmjs.org/:_authToken "${NPM_TOKEN}"
+          fi
+          npm publish --provenance --access public
+
+  publish-python:
+    name: Publish Python SDK (PyPI)
+    needs: [build-python, release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      id-token: write # PyPI OIDC trusted publishing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Python package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-sdk
+          path: dist
+
+      - name: Verify wheel version matches tag
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          shopt -s nullglob
+          wheels=(dist/bebox-"${TAG_VERSION}"-*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "No wheels matching version ${TAG_VERSION} in dist/" >&2
+            ls -la dist/
+            exit 1
+          fi
+          ls -lh dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true

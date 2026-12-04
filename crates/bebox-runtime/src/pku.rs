@@ -64,7 +64,7 @@ impl PkuVault {
                     pkey,
                 };
             }
-            return Self {
+            Self {
                 inner: Mutex::new(VaultInner {
                     page_ptr: std::ptr::null_mut(),
                     used_len: 0,
@@ -72,7 +72,7 @@ impl PkuVault {
                 }),
                 hardware_enabled: false,
                 pkey: -1,
-            };
+            }
         }
 
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -207,7 +207,7 @@ impl Drop for PkuVault {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.hardware_enabled {
-            let _ = self.with_domain_unlocked(|| {
+            self.with_domain_unlocked(|| {
                 let mut guard = self.inner.lock().unwrap();
                 if !guard.page_ptr.is_null() {
                     unsafe {

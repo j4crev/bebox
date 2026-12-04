@@ -675,7 +675,7 @@ async fn outbound_blocks_authority_redirect_header_injection_and_scrubs_pku_secr
         .with_env("STRIPE_KEY", "sk_live_super_secret_pku_vault_only")
         .with_text(
             "bebox.toml",
-            &format!(
+            format!(
                 r#"
 [app]
 name = "pku-outbound-sec"

@@ -4,6 +4,7 @@ description = "Backend-in-a-Box: single-binary meta-backend unifying unsworn, di
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "bebox"

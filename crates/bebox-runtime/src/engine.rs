@@ -439,6 +439,7 @@ impl CartridgeSlot {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_handler_sync(
         &self,
         handler: &HandlerRef,
@@ -1554,6 +1555,7 @@ impl BeboxEngine {
 
     /// Runs full `unsworn` gateway authentication, IP/CORS/rate-limit checks, credential
     /// revocation, URL-decoded `key_query`, and `key_claim` enforcement for `[[stream]]` SSE (`BBX-01`).
+    #[allow(clippy::result_large_err)]
     pub async fn authorize_stream_request(
         self: &Arc<Self>,
         stream_cfg: &StreamRoute,
@@ -1717,7 +1719,7 @@ impl BeboxEngine {
         let idempotency_hdr = match req.headers().get("idempotency-key") {
             None => None,
             Some(raw_val) => match raw_val.to_str() {
-                Ok(s) if s.is_empty() => None,
+                Ok("") => None,
                 Ok(s)
                     if s.len() <= MAX_IDEMPOTENCY_KEY_LEN
                         && !s.bytes().any(|b| b < 0x20 || b == 0x7f) =>
@@ -2140,7 +2142,7 @@ fn presented_principal_scope(
         let mut hasher = Sha256::new();
         hasher.update(b"bebox-principal-cred-v1:");
         for val in creds {
-            hasher.update(&(val.len() as u32).to_le_bytes());
+            hasher.update((val.len() as u32).to_le_bytes());
             hasher.update(val.as_bytes());
         }
         return bytes_to_hex(&hasher.finalize());
@@ -2629,13 +2631,14 @@ impl BoxHost for RequestCapHost {
                 rep.propose_multi_commit(db_command, request_id, db_args, frame)
             })?;
             let committed = db_res.get("outcome").and_then(Value::as_str) == Some("done");
-            if committed && self.engine.cache.has_tracked_deps() {
-                if let Some(obj) = db_args.as_object() {
-                    for table in &db.schema().tables {
-                        for val in obj.values() {
-                            if val.is_number() || val.is_string() {
-                                self.engine.cache.invalidate_row(&table.name, val);
-                            }
+            if committed
+                && self.engine.cache.has_tracked_deps()
+                && let Some(obj) = db_args.as_object()
+            {
+                for table in &db.schema().tables {
+                    for val in obj.values() {
+                        if val.is_number() || val.is_string() {
+                            self.engine.cache.invalidate_row(&table.name, val);
                         }
                     }
                 }
@@ -2845,6 +2848,7 @@ struct RequestHost {
     read_seq: AtomicU64,
     store_read_seq: AtomicU64,
     steps: Mutex<Vec<String>>,
+    #[allow(clippy::type_complexity)]
     logs: OnceLock<Arc<Mutex<Vec<(String, String)>>>>,
     shadow_mode: bool,
     shadow_blocked_by_db: Arc<AtomicBool>,

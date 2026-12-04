@@ -95,14 +95,13 @@ pub fn resolve_listen_addr(
         return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
 
-    if in_container {
-        if let Some(port_str) = cfg_listen
+    if in_container
+        && let Some(port_str) = cfg_listen
             .strip_prefix("127.0.0.1:")
             .or_else(|| cfg_listen.strip_prefix("localhost:"))
-            && let Ok(port) = port_str.parse::<u16>()
-        {
-            return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
-        }
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
 
     cfg_listen
@@ -937,7 +936,9 @@ fn serve_sse(
                 }
                 if let Some(ref fk) = filter_key {
                     let key_ok = match &ev.key {
-                        Some(k) => k.as_str() == Some(fk.as_str()) || k.to_string() == *fk,
+                        Some(k) => {
+                            k.as_str() == Some(fk.as_str()) || k.to_string().as_str() == fk.as_str()
+                        }
                         None => false,
                     };
                     if !key_ok {
@@ -974,7 +975,8 @@ fn serve_sse(
                         let key_ok = match &filter_key {
                             None => true,
                             Some(fk) => {
-                                c.key.as_str() == Some(fk.as_str()) || c.key.to_string() == *fk
+                                c.key.as_str() == Some(fk.as_str())
+                                    || c.key.to_string().as_str() == fk.as_str()
                             }
                         };
                         table_ok && key_ok

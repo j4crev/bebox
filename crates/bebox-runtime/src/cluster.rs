@@ -630,7 +630,7 @@ fn derive_forward_hmac_key(cfg: &ClusterConfig, app_name: &str) -> [u8; 32] {
         peers.sort_unstable();
         for (id, addr, url) in peers {
             hasher.update(b"|");
-            hasher.update(&id.to_le_bytes());
+            hasher.update(id.to_le_bytes());
             hasher.update(addr.as_bytes());
             hasher.update(url.as_bytes());
         }
@@ -646,13 +646,13 @@ fn hmac_sha256(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 32] {
         opad[i] ^= key[i];
     }
     let mut inner = Sha256::new();
-    inner.update(&ipad);
+    inner.update(ipad);
     for c in chunks {
         inner.update(c);
     }
     let inner_digest = inner.finalize();
     let mut outer = Sha256::new();
-    outer.update(&opad);
+    outer.update(opad);
     outer.update(inner_digest);
     outer.finalize().into()
 }

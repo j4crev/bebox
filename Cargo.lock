@@ -898,6 +898,7 @@ dependencies = [
 [[package]]
 name = "dimedb"
 version = "0.5.2"
+source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -907,6 +908,7 @@ dependencies = [
 [[package]]
 name = "dimedb-consensus"
 version = "0.5.2"
+source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
 dependencies = [
  "chacha20poly1305",
  "crc32c",
@@ -919,6 +921,7 @@ dependencies = [
 [[package]]
 name = "dimedb-derive"
 version = "0.5.2"
+source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -928,6 +931,7 @@ dependencies = [
 [[package]]
 name = "dimedb-wasm"
 version = "0.5.2"
+source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
 dependencies = [
  "dimedb",
  "dimedb-consensus",
@@ -2906,6 +2910,7 @@ dependencies = [
 [[package]]
 name = "rodedb"
 version = "0.1.0"
+source = "git+https://github.com/j4crev/rodedb?branch=main#29e7f9253843e479d23d7fa5049491642579b764"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -3735,6 +3740,7 @@ checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
 [[package]]
 name = "unsworn-core"
 version = "0.12.4"
+source = "git+https://github.com/j4crev/unsworn?branch=main#71f8637dde7d3c18aee40366f0612df890580dca"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3764,6 +3770,7 @@ dependencies = [
 [[package]]
 name = "unsworn-proto"
 version = "0.12.4"
+source = "git+https://github.com/j4crev/unsworn?branch=main#71f8637dde7d3c18aee40366f0612df890580dca"
 dependencies = [
  "bytes",
  "serde",

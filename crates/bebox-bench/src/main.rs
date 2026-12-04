@@ -118,6 +118,7 @@ fn fast_audit_native(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespons
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_engine_bench<F>(
     name: &str,
     category: &str,
@@ -757,7 +758,7 @@ handler = "workers/bench.py#get"
         std::fs::write(
             go_dir.join("go.mod"),
             format!(
-                "module gobench\n\ngo 1.24\n\nrequire github.com/bebox-dev/bebox-go v0.0.0\nreplace github.com/bebox-dev/bebox-go => {}\n",
+                "module gobench\n\ngo 1.24\n\nrequire github.com/j4crev/bebox/sdk/go v0.0.0\nreplace github.com/j4crev/bebox/sdk/go => {}\n",
                 sdk_go.display()
             ),
         )
@@ -766,7 +767,7 @@ handler = "workers/bench.py#get"
             go_dir.join("main.go"),
             r#"package main
 
-import bebox "github.com/bebox-dev/bebox-go"
+import bebox "github.com/j4crev/bebox/sdk/go"
 
 type Acct struct {
 	Balance uint64 `json:"balance"`
@@ -1393,7 +1394,7 @@ fn fmt_commas(n: u64) -> String {
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
         let rem = s.len() - i;
-        if i > 0 && rem % 3 == 0 {
+        if i > 0 && rem.is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

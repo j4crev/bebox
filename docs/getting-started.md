@@ -208,7 +208,7 @@ package main
 
 import (
 	"strconv"
-	bebox "github.com/bebox-dev/bebox-go"
+	bebox "github.com/j4crev/bebox/sdk/go"
 )
 
 func init() {

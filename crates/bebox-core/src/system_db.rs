@@ -309,9 +309,11 @@ impl SystemDb {
         D: Dir + Clone + Send + Sync + 'static,
         D::File: Send,
     {
-        let mut opts = Options::default();
-        opts.log_size = 4 << 20; // compact 4 MiB WAL segments for system metadata
-        opts.abort_on_writer_panic = true;
+        let opts = Options {
+            log_size: 4 << 20, // compact 4 MiB WAL segments for system metadata
+            abort_on_writer_panic: true,
+            ..Options::default()
+        };
         let engine = Engine::<SystemProgram>::start(dir, opts).map_err(|e| e.to_string())?;
         let (recovered_seq, has_revoked) =
             engine.read(|s| (s.meta.get(&()).copied().unwrap_or(0), !s.revoked.is_empty()));

@@ -1,0 +1,217 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Nothing here writes to the repository. Actions are pinned to commits;
+# Dependabot updates the pins.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust build, test, clippy, docs (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # Polyglot integration tests in bebox-sim compile Go wasip1 Wasm reactors
+      # and launch Tier 3 Python workers.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: sdk/go/go.mod
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Check rustdoc
+        run: cargo doc --no-deps -p bebox-abi -p bebox-core -p bebox-runtime -p bebox-sdk
+
+      # shellcheck is preinstalled on ubuntu-latest.
+      - name: Lint install.sh
+        run: shellcheck install.sh
+
+  macos:
+    name: Rust build and test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: sdk/go/go.mod
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run workspace tests
+        run: cargo test --no-fail-fast --workspace
+
+  sdk-rust:
+    name: Rust SDK (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Clippy bebox-sdk (wasm32)
+        run: cargo clippy -p bebox-sdk --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Build bebox-sdk (wasm32)
+        run: cargo build -p bebox-sdk --target wasm32-unknown-unknown --release
+
+      - name: Build example Rust Wasm handler
+        run: cargo build --manifest-path examples/polyglot-wallet/handlers/audit/Cargo.toml --target wasm32-unknown-unknown --release
+
+  sdk-go:
+    name: Go SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache-dependency-path: sdk/go/go.mod
+
+      - name: Format, vet, and test (native + wasip1)
+        working-directory: sdk/go
+        run: |
+          test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+          go vet ./...
+          go test -v ./...
+          GOOS=wasip1 GOARCH=wasm go vet -unsafeptr=false ./...
+          GOOS=wasip1 GOARCH=wasm go build ./...
+
+  sdk-js:
+    name: JS / TypeScript SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Run JS SDK tests and TypeScript typecheck
+        working-directory: sdk/js
+        run: |
+          npm test
+          npx --yes -p typescript tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 test/types.ts
+          npm pack --dry-run
+
+  sdk-python:
+    name: Python SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Python SDK tests
+        working-directory: sdk/python
+        run: python3 -W error -m unittest discover -s tests -v
+
+      - name: Build and verify wheel
+        working-directory: sdk/python
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip build
+          .venv/bin/python -m build --outdir dist
+          python3 -m venv .venv-verify
+          .venv-verify/bin/pip install dist/*.whl
+          .venv-verify/bin/python -c "import bebox; assert hasattr(bebox, 'serve_worker')"
+
+  sdk-c-zig:
+    name: C and Zig SDKs (wasm32)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.1
+
+      - name: Compile C SDK smoke handler (wasm32)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          cat <<'EOF' > /tmp/bebox_c_smoke.c
+          #include "bebox.h"
+
+          __attribute__((export_name("bebox_handle")))
+          uint64_t bebox_handle(uint32_t h_ptr, uint32_t h_len, uint32_t r_ptr, uint32_t r_len) {
+              (void)h_ptr; (void)h_len; (void)r_ptr; (void)r_len;
+              const char arg[] = "{\"sql\":\"SELECT 1\",\"params\":[]}";
+              bebox_slice_t res = bebox_store_query(arg, (uint32_t)(sizeof(arg) - 1));
+              return bebox_pack(res.ptr, res.len);
+          }
+          EOF
+          clang --target=wasm32 -O2 -nostdlib -Wall -Wextra -Werror \
+            -Wl,--no-entry -Wl,--export=bebox_alloc -Wl,--export=bebox_reset \
+            -Wl,--export=bebox_handle -Wl,--allow-undefined \
+            -I sdk/c -o /tmp/bebox_c_smoke.wasm /tmp/bebox_c_smoke.c
+          test -s /tmp/bebox_c_smoke.wasm
+
+      - name: Compile Zig SDK smoke handler (wasm32-freestanding)
+        run: |
+          cat <<'EOF' > sdk/zig/_smoke_ci.zig
+          const bebox = @import("bebox.zig");
+
+          pub export fn bebox_handle(h_ptr: u32, h_len: u32, r_ptr: u32, r_len: u32) u64 {
+              _ = h_ptr;
+              _ = h_len;
+              _ = r_ptr;
+              _ = r_len;
+              const res = bebox.storeQuery("{\"sql\":\"SELECT 1\",\"params\":[]}");
+              return bebox.packSlice(res);
+          }
+          EOF
+          trap 'rm -f sdk/zig/_smoke_ci.zig /tmp/bebox_zig_smoke.wasm' EXIT
+          zig build-exe -target wasm32-freestanding -O ReleaseSmall -fno-entry \
+            --export=bebox_alloc --export=bebox_reset --export=bebox_handle \
+            -femit-bin=/tmp/bebox_zig_smoke.wasm sdk/zig/_smoke_ci.zig
+          test -s /tmp/bebox_zig_smoke.wasm
