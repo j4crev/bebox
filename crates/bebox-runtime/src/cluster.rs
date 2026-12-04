@@ -368,7 +368,9 @@ impl BeboxClusterNode {
         };
 
         let has_sql = app_sql.is_some();
-        let app_state = app_cluster.as_ref().map(|c| AppState::Cluster(Arc::clone(c)));
+        let app_state = app_cluster
+            .as_ref()
+            .map(|c| AppState::Cluster(Arc::clone(c)));
         let engine = BeboxEngine::from_parts_with_sql(
             source,
             config_file,

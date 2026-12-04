@@ -189,7 +189,7 @@ jobs:
           uint64_t bebox_handle(uint32_t h_ptr, uint32_t h_len, uint32_t r_ptr, uint32_t r_len) {
               (void)h_ptr; (void)h_len; (void)r_ptr; (void)r_len;
               const char arg[] = "{\"sql\":\"SELECT 1\",\"params\":[]}";
-              bebox_slice_t res = bebox_store_query(arg, (uint32_t)(sizeof(arg) - 1));
+              bebox_slice_t res = bebox_sql_query(arg, (uint32_t)(sizeof(arg) - 1));
               return bebox_pack(res.ptr, res.len);
           }
           EOF
@@ -252,7 +252,7 @@ jobs:
               _ = h_len;
               _ = r_ptr;
               _ = r_len;
-              const res = bebox.storeQuery("{\"sql\":\"SELECT 1\",\"params\":[]}");
+              const res = bebox.sqlQuery("{\"sql\":\"SELECT 1\",\"params\":[]}");
               return bebox.packSlice(res);
           }
           EOF

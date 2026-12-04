@@ -850,7 +850,8 @@ fn compile_project_inner(
     };
 
     #[cfg(not(feature = "sql"))]
-    let (sql_config, sql_schema_sql): (Option<SqlConfig>, Option<String>) = match table.remove("sql")
+    let (sql_config, sql_schema_sql): (Option<SqlConfig>, Option<String>) = match table
+        .remove("sql")
     {
         Some(_) => {
             return Err(
@@ -953,14 +954,13 @@ fn compile_project_inner(
                     DynamicSchema::from_toml_with_lock(&schema_toml, lock_src.as_deref())?;
                 schema.validate()?;
 
-                let rules_wasm = match &state_cfg.rules {
-                    Some(path) => Some(
-                        source
-                            .read_bytes(path)
-                            .ok_or_else(|| format!("could not read `[state].rules` at `{path}`"))?,
-                    ),
-                    None => None,
-                };
+                let rules_wasm =
+                    match &state_cfg.rules {
+                        Some(path) => Some(source.read_bytes(path).ok_or_else(|| {
+                            format!("could not read `[state].rules` at `{path}`")
+                        })?),
+                        None => None,
+                    };
 
                 (Some(state_cfg), Some(schema), Some(schema_toml), rules_wasm)
             }

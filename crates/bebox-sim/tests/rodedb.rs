@@ -979,10 +979,9 @@ export function getState(req: any, ctx: any) {
     // Wait for the shared App (`[state]` + `[sql]`) Raft leader.
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader_idx = loop {
-        if let Some(pos) = nodes
-            .iter()
-            .position(|n| n.state_role() == Some(Role::Leader) && n.sql_role() == Some(Role::Leader))
-        {
+        if let Some(pos) = nodes.iter().position(|n| {
+            n.state_role() == Some(Role::Leader) && n.sql_role() == Some(Role::Leader)
+        }) {
             break pos;
         }
         assert!(
@@ -1425,7 +1424,10 @@ export function getState(req: any, ctx: any) {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader_idx = loop {
-        if let Some(pos) = nodes.iter().position(|n| n.state_role() == Some(Role::Leader)) {
+        if let Some(pos) = nodes
+            .iter()
+            .position(|n| n.state_role() == Some(Role::Leader))
+        {
             break pos;
         }
         assert!(
@@ -3239,7 +3241,9 @@ respond = { status = 200, json = { ok = true } }
         "relative [sql].dir must be created under project_dir"
     );
     assert!(
-        project_dir.join("data/custom_state/__bebox_system").exists(),
+        project_dir
+            .join("data/custom_state/__bebox_system")
+            .exists(),
         "__bebox_system must be created under project_dir/[state].dir"
     );
     assert!(
@@ -3306,7 +3310,8 @@ method = "GET"
 auth = "none"
 respond = { status = 200, json = { ok = true } }
 "#;
-    std::fs::write(project_dir_bare.join("bebox.toml"), config_bare).expect("write bare bebox.toml");
+    std::fs::write(project_dir_bare.join("bebox.toml"), config_bare)
+        .expect("write bare bebox.toml");
     let src_bare = bebox_core::config::FsSource::new(&project_dir_bare);
     let eng_bare = bebox_runtime::BeboxEngine::open_from_source(
         &src_bare,

@@ -217,7 +217,10 @@ pub async fn serve_engine(
                 resolved_tcfg.key = resolve_opt(&tcfg.key);
                 resolved_tcfg.cache_dir = resolve_opt(&tcfg.cache_dir);
             }
-            Some((TlsRuntime::from_config(&resolved_tcfg)?, resolved_tcfg.http3))
+            Some((
+                TlsRuntime::from_config(&resolved_tcfg)?,
+                resolved_tcfg.http3,
+            ))
         }
         _ => None,
     };

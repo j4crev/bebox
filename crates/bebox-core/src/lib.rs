@@ -23,8 +23,6 @@ pub use config::{
     compile_project, compile_project_symbolic, pack_cartridge, resolve_project_path,
 };
 #[cfg(feature = "sql")]
-pub use config::{
-    CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan,
-};
+pub use config::{CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan};
 pub use journal::DurableJournal;
 pub use system_db::{RevocationRow, StoredHttpRow, SystemDb, SystemProgram, encode_composite_key};

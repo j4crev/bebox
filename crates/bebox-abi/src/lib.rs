@@ -249,12 +249,8 @@ pub struct OutboundResponse {
 /// deterministic simulator (`bebox-sim`) run the exact same handler bytecode.
 pub trait BoxHost: Send + Sync {
     fn state_get(&self, table: &str, key: &Value) -> Result<Option<Value>, String>;
-    fn state_list(
-        &self,
-        table: &str,
-        after: Option<&Value>,
-        limit: usize,
-    ) -> Result<Value, String>;
+    fn state_list(&self, table: &str, after: Option<&Value>, limit: usize)
+    -> Result<Value, String>;
     fn state_find(
         &self,
         table: &str,

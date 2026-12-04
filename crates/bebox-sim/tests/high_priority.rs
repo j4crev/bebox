@@ -286,7 +286,9 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
     let deadline = Instant::now() + Duration::from_secs(10);
     let (sys_leader_idx, db_leader_idx) = loop {
         let sys_pos = nodes.iter().position(|n| n.role() == Role::Leader);
-        let db_pos = nodes.iter().position(|n| n.state_role() == Some(Role::Leader));
+        let db_pos = nodes
+            .iter()
+            .position(|n| n.state_role() == Some(Role::Leader));
         if let (Some(s), Some(d)) = (sys_pos, db_pos) {
             break (s, d);
         }

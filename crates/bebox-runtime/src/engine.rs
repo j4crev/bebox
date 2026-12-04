@@ -49,9 +49,7 @@ use unsworn_proto::{HeaderValues, Json as ProtoJson};
 use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
-use crate::sql_bridge::{
-    AppSql, AppTx, SqlReplicator, SqlStreamEvent, merge_rode_read_set,
-};
+use crate::sql_bridge::{AppSql, AppTx, SqlReplicator, SqlStreamEvent, merge_rode_read_set};
 use crate::static_files::{StaticAssetSource, serve_static_asset};
 use crate::wasm::{PRECOMPILED_WASM_MAGIC, WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
@@ -1033,11 +1031,7 @@ impl BeboxEngine {
         // and initialize dynamic `[[sql.mirror]]` rules (hot-swappable on deploy!).
         if let (Some(app_sql), Some(ddl)) = (
             &sql,
-            initial_snap
-                .active_slot
-                .compiled
-                .sql_schema_sql
-                .as_deref(),
+            initial_snap.active_slot.compiled.sql_schema_sql.as_deref(),
         ) {
             let _ = app_sql.apply_schema_sql(ddl)?;
         }
@@ -1083,7 +1077,7 @@ impl BeboxEngine {
         Ok(engine)
     }
 
-    /// Returns the filesystem project root when started from an [`FsSource`], if any.
+    /// Returns the filesystem project root when started from an `FsSource`, if any.
     pub fn project_root(&self) -> Option<&Path> {
         self.project_root.as_deref()
     }
@@ -1195,7 +1189,11 @@ impl BeboxEngine {
     }
 
     /// Prepares a deterministic `rodedb` `ReplicationFrame` for a SQL mutation (Single-Cluster Mode).
-    pub fn prepare_sql_frame(&self, sql: &str, params: &[Value]) -> Result<(Value, Vec<u8>), String> {
+    pub fn prepare_sql_frame(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(Value, Vec<u8>), String> {
         let app_sql = self
             .sql
             .as_ref()
@@ -1410,8 +1408,7 @@ impl BeboxEngine {
                 if let (Some(state), Some(rules)) = (&self.state, &slot.compiled.state_rules_wasm) {
                     state.hot_swap(rules)?;
                 }
-                if let (Some(sql), Some(ddl)) =
-                    (&self.sql, slot.compiled.sql_schema_sql.as_deref())
+                if let (Some(sql), Some(ddl)) = (&self.sql, slot.compiled.sql_schema_sql.as_deref())
                 {
                     let _ = sql.apply_schema_sql(ddl)?;
                 }
@@ -1473,10 +1470,9 @@ impl BeboxEngine {
                 let Some(target_slot) = cur.slots.get(&version) else {
                     return Err(format!("cartridge version {version} is not loaded"));
                 };
-                if let (Some(sql), Some(ddl)) = (
-                    &self.sql,
-                    target_slot.compiled.sql_schema_sql.as_deref(),
-                ) {
+                if let (Some(sql), Some(ddl)) =
+                    (&self.sql, target_slot.compiled.sql_schema_sql.as_deref())
+                {
                     let _ = sql.apply_schema_sql(ddl)?;
                 }
                 let next_mirrors = target_slot
@@ -2426,7 +2422,12 @@ impl BoxHost for RequestCapHost {
         state.get_json(table, key)
     }
 
-    fn state_list(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {
+    fn state_list(
+        &self,
+        table: &str,
+        after: Option<&Value>,
+        limit: usize,
+    ) -> Result<Value, String> {
         let state = self
             .engine
             .state
@@ -2596,7 +2597,9 @@ impl BoxHost for RequestCapHost {
         let (seq, rs) = run_blocking_io(|| tx.commit())?;
         merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
         if self.engine.cache.has_tracked_deps() {
-            self.engine.cache.invalidate_sql_change_at_seq(seq, &touched);
+            self.engine
+                .cache
+                .invalidate_sql_change_at_seq(seq, &touched);
         }
         Ok(json!({ "committed": true, "seq": seq }))
     }
@@ -2625,16 +2628,14 @@ impl BoxHost for RequestCapHost {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not invoke multi_commit".to_string());
         }
-        let state = self
-            .engine
-            .state
-            .as_ref()
-            .ok_or_else(|| "multi_commit requires [state] configured in bebox.toml".to_string())?;
-        let app_sql = self
-            .engine
-            .sql
-            .as_ref()
-            .ok_or_else(|| "multi_commit requires [sql] configured in bebox.toml".to_string())?;
+        let state =
+            self.engine.state.as_ref().ok_or_else(|| {
+                "multi_commit requires [state] configured in bebox.toml".to_string()
+            })?;
+        let app_sql =
+            self.engine.sql.as_ref().ok_or_else(|| {
+                "multi_commit requires [sql] configured in bebox.toml".to_string()
+            })?;
 
         if let Some(rep) = self.engine.sql_replicator() {
             // Ensure local `[sql]` snapshot reflects latest Raft commits before preparing frame.
@@ -2667,8 +2668,7 @@ impl BoxHost for RequestCapHost {
 
         // Single-node atomic orchestration: validate/prepare `[sql]` frame first, execute `[state]`
         // command, and apply `[sql]` frame only if `[state]` accepted the command.
-        let (sql_res, frame) =
-            run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
+        let (sql_res, frame) = run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
         let state_res = state.call_json(state_command, request_id, state_args)?;
         let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
         if committed {

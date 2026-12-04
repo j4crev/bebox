@@ -3,7 +3,7 @@
 //! Compiles a declarative `DynamicSchema` (e.g. `preset = "ledger"`, `preset = "holds"`,
 //! or custom `[[state.tables]]` + `[[state.commands]]`) straight into strongly typed native
 //! Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>` code with zero Wasm
-//! boundary or `DynamicProgram` `OrderedKey` overhead, plus a [`bebox_runtime::FusedStateBackend`]
+//! boundary or `DynamicProgram` `OrderedKey` overhead, plus a `bebox_runtime::FusedStateBackend`
 //! adapter so `BeboxEngine` executes directly against native `Tier0State` B-trees.
 
 use std::collections::BTreeSet;
