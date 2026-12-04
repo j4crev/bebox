@@ -39,8 +39,9 @@ pub fn unpackSlice(packed_val: u64) []const u8 {
     return @as([*]const u8, @ptrFromInt(ptr))[0..len];
 }
 
-/// Invokes a multiplexed `bebox` host capability (`db.get`, `db.call`, `fetch`,
-/// `call`, `now_ms`, `rand_u64`, `journal.get`, `journal.put`, `log`).
+/// Invokes a multiplexed `bebox` host capability (`db.*`, `store.query`, `store.exec`,
+/// `store.tx.{begin,query,commit,rollback}`, `multi_commit`, `fetch`, `call`, `now_ms`,
+/// `rand_u64`, `journal.get`, `journal.put`, `log`).
 pub fn hostCall(op: []const u8, arg_json: []const u8) []const u8 {
     const packed_res = host_call(
         @intCast(@intFromPtr(op.ptr)),
@@ -49,6 +50,41 @@ pub fn hostCall(op: []const u8, arg_json: []const u8) []const u8 {
         @intCast(arg_json.len),
     );
     return unpackSlice(packed_res);
+}
+
+/// Executes a `rodedb` (`[store]`) SQL query; `arg_json` is `{"sql":"...","params":[...]}`.
+pub fn storeQuery(arg_json: []const u8) []const u8 {
+    return hostCall("store.query", arg_json);
+}
+
+/// Executes a `rodedb` (`[store]`) SQL DML statement; `arg_json` is `{"sql":"...","params":[...]}`.
+pub fn storeExec(arg_json: []const u8) []const u8 {
+    return hostCall("store.exec", arg_json);
+}
+
+/// Begins an interactive `rodedb` SSI transaction, returning `{"ok":<tx_id>}`.
+pub fn storeTxBegin() []const u8 {
+    return hostCall("store.tx.begin", "{}");
+}
+
+/// Executes a SQL query/DML inside an open transaction (`{"tx_id":N,"sql":"...","params":[...]}`).
+pub fn storeTxQuery(arg_json: []const u8) []const u8 {
+    return hostCall("store.tx.query", arg_json);
+}
+
+/// Commits an open `rodedb` SSI transaction (`{"tx_id":N}`).
+pub fn storeTxCommit(arg_json: []const u8) []const u8 {
+    return hostCall("store.tx.commit", arg_json);
+}
+
+/// Rolls back an open `rodedb` SSI transaction (`{"tx_id":N}`).
+pub fn storeTxRollback(arg_json: []const u8) []const u8 {
+    return hostCall("store.tx.rollback", arg_json);
+}
+
+/// Single-Cluster Mode atomic multi-engine commit across `[db]` and `[store]`.
+pub fn multiCommit(arg_json: []const u8) []const u8 {
+    return hostCall("multi_commit", arg_json);
 }
 
 /// Exported allocator required by `bebox-runtime`'s Tier 1A Wasm ABI.

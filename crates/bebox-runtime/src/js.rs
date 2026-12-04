@@ -338,18 +338,24 @@ fn build_module_init_script(transformed: &str) -> String {
     query: (sql, params) => hostCall("store.query", {{ sql: String(sql), params: params || [] }}),
     exec: (sql, params) => hostCall("store.exec", {{ sql: String(sql), params: params || [] }}),
     tx: (fn) => {{
-      const txId = hostCall("store.tx.begin", {{}});
-      const txHandle = {{
-        query: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
-        exec: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
-      }};
-      try {{
-        const out = fn(txHandle);
-        hostCall("store.tx.commit", {{ tx_id: txId }});
-        return out;
-      }} catch (e) {{
-        try {{ hostCall("store.tx.rollback", {{ tx_id: txId }}); }} catch (_) {{}}
-        throw e;
+      for (let attempt = 0; attempt < 8; attempt++) {{
+        const txId = hostCall("store.tx.begin", {{}});
+        const txHandle = {{
+          query: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+          exec: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+        }};
+        try {{
+          const out = fn(txHandle);
+          hostCall("store.tx.commit", {{ tx_id: txId }});
+          return out;
+        }} catch (e) {{
+          try {{ hostCall("store.tx.rollback", {{ tx_id: txId }}); }} catch (_) {{}}
+          const msg = String(e && e.message ? e.message : e).toLowerCase();
+          if (msg.includes("conflict") && attempt < 7) {{
+            continue;
+          }}
+          throw e;
+        }}
       }}
     }},
   }};
@@ -364,6 +370,14 @@ fn build_module_init_script(transformed: &str) -> String {
     }});
   }};
   const callFn = (name, args) => hostCall("call", {{ name, args: args || {{}} }});
+  const multiCommitFn = (dbCommand, requestId, dbArgs, storeSql, storeParams) =>
+    hostCall("multi_commit", {{
+      db_command: String(dbCommand),
+      request_id: requestId,
+      db_args: dbArgs || {{}},
+      store_sql: String(storeSql),
+      store_params: storeParams || [],
+    }});
 
   const exports = {{}};
   const module = {{ exports }};
@@ -404,6 +418,7 @@ fn build_module_init_script(transformed: &str) -> String {
       log: logFn,
       db: dbApi,
       store: storeApi,
+      multiCommit: multiCommitFn,
       fetch: fetchFn,
       call: callFn,
       journal: (step, stepFn) => {{

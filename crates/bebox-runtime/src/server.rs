@@ -132,6 +132,7 @@ pub async fn open_and_serve(
                 .db_config
                 .as_ref()
                 .map(|c| c.dir.as_str())
+                .or_else(|| initial_compiled.store_config.as_ref().map(|c| c.dir.as_str()))
                 .unwrap_or("data");
             let raft_base = Path::new(base).join("__bebox_cluster");
             let (eng, node) = BeboxClusterNode::start_node(
@@ -525,6 +526,8 @@ async fn serve_admin(
                 "leader_id": c.leader_id(),
                 "db_role": c.db_role().map(|r| format!("{r:?}")),
                 "db_leader_id": c.db_leader_id(),
+                "store_role": c.store_role().map(|r| format!("{r:?}")),
+                "store_leader_id": c.store_leader_id(),
             })
         });
         #[cfg(not(feature = "cluster"))]
@@ -810,10 +813,20 @@ fn serve_sse(
                 if store_table != "*" && ev.table != store_table {
                     continue;
                 }
+                if let Some(ref fk) = filter_key {
+                    let key_ok = match &ev.key {
+                        Some(k) => k.as_str() == Some(fk.as_str()) || k.to_string() == *fk,
+                        None => false,
+                    };
+                    if !key_ok {
+                        continue;
+                    }
+                }
                 let payload = serde_json::json!({
                     "seq": ev.seq,
                     "table": ev.table,
                     "kind": ev.kind,
+                    "key": ev.key,
                     "row": ev.row,
                 });
                 let line = format!("event: change\ndata: {payload}\n\n");

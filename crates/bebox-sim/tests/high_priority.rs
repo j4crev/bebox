@@ -167,7 +167,7 @@ async fn persisted_cartridge_survives_node_restart_via_system_db() {
     let outbound = Arc::clone(&sim1.outbound);
     drop(sim1);
 
-    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 303, app_dir, sys_dir, clock, outbound)
+    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 303, app_dir, sys_dir, None, clock, outbound)
         .expect("restart");
     assert_eq!(
         sim2.engine.active_version(),
@@ -243,6 +243,7 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
             // Use local reads so we can directly query followers' Raft-replicated state!
             read_consistency: "local".to_string(),
             forward_to_leader: true,
+            compact_threshold: None,
             peers: all_peers.clone(),
         };
 

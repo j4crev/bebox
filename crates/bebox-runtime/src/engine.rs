@@ -3,11 +3,11 @@
 //! QuickJS-NG, Tier 2 native Rust, and hot-swappable versioned [`CartridgeSlot`]s
 //! inside one live stateful binary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,8 +16,11 @@ use bebox_abi::{
     BoxHost, Cartridge, CartridgeOp, HandlerRequest, HandlerResponse, OutboundRequest,
     OutboundResponse, ReadSet, ShadowReport,
 };
+#[cfg(feature = "store")]
+use bebox_core::config::check_store_schema_safety;
 use bebox_core::config::{
-    CartridgeSource, CompiledBebox, ProjectSource, check_plan_safety, compile_project,
+    CartridgeSource, CompiledBebox, ProjectSource, StoreProjectionConfig, check_plan_safety,
+    compile_project,
 };
 use bebox_core::{DurableJournal, ReadSetCache, RequestStore, StoredHttpRow, SystemDb};
 use bytes::Bytes;
@@ -43,7 +46,9 @@ use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
 use crate::static_files::{StaticAssetSource, serve_static_asset};
-use crate::store_bridge::{AppStore, AppTx, StoreStreamEvent, merge_rode_read_set};
+use crate::store_bridge::{
+    AppStore, AppTx, StoreReplicator, StoreStreamEvent, merge_rode_read_set,
+};
 use crate::wasm::{WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
 
@@ -409,6 +414,7 @@ pub struct HandledResponse {
 /// Application `[db]` storage engine: single-node embedded `DynamicEngine`,
 /// statically fused Tier 0 `FusedDbBackend`, or a live multi-host TCP Raft
 /// `DynamicClusterNode` (`RPO = 0`).
+#[derive(Clone)]
 pub enum AppDb {
     Embedded(Arc<DynamicEngine>),
     Fused(Arc<dyn FusedDbBackend>),
@@ -417,7 +423,7 @@ pub enum AppDb {
 }
 
 #[cfg(feature = "cluster")]
-fn run_cluster_fut<F: std::future::Future + Send>(fut: F) -> F::Output
+pub(crate) fn run_cluster_fut<F: std::future::Future + Send>(fut: F) -> F::Output
 where
     F::Output: Send,
 {
@@ -591,6 +597,9 @@ pub struct BeboxEngine {
     keys: Arc<KeyCache>,
     pub db: Option<AppDb>,
     pub store: Option<Arc<AppStore>>,
+    store_replicator: OnceLock<Arc<dyn StoreReplicator>>,
+    active_projections: Arc<ArcSwap<Vec<StoreProjectionConfig>>>,
+    projector_started: AtomicBool,
     pub system_db: Arc<SystemDb>,
     pub cache: Arc<ReadSetCache>,
     pub journal: Arc<DurableJournal>,
@@ -670,6 +679,7 @@ impl BeboxEngine {
                     .db_config
                     .as_ref()
                     .map(|c| c.dir.as_str())
+                    .or_else(|| compiled.store_config.as_ref().map(|c| c.dir.as_str()))
                     .unwrap_or("data");
                 let sys_path = std::path::Path::new(base).join("__bebox_system");
                 SystemDb::open(&sys_path)?
@@ -811,38 +821,6 @@ impl BeboxEngine {
         let (store_change_tx, _) = broadcast::channel(1024);
         if let Some(ref app_store) = store {
             app_store.start_change_feed(Arc::clone(&cache), store_change_tx.clone())?;
-
-            // Wire declarative `[[store.projection]]` (`dimedb` -> `rodedb` with transactional watermark).
-            if let Some(ref scfg) = compiled.store_config
-                && !scfg.projections.is_empty()
-                && db.is_some()
-            {
-                let mut rx = change_tx.subscribe();
-                let proj_store = Arc::clone(app_store);
-                let projections = scfg.projections.clone();
-                std::thread::Builder::new()
-                    .name("bebox-store-projector".into())
-                    .spawn(move || {
-                        loop {
-                            match rx.blocking_recv() {
-                                Ok(ev) => {
-                                    if let Err(e) =
-                                        proj_store.apply_dimedb_projection(&projections, &ev)
-                                    {
-                                        tracing::warn!(
-                                            seq = ev.seq,
-                                            error = %e,
-                                            "dimedb -> rodedb projection failed"
-                                        );
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                    })
-                    .map_err(|e| format!("failed to spawn store projector thread: {e}"))?;
-            }
         }
 
         // Store all declared `[outbound.*]` credential headers inside the hardware
@@ -880,12 +858,32 @@ impl BeboxEngine {
 
         let initial_snap = GenerationSnapshot::build(active_version, None, slots);
 
-        Ok(Arc::new(Self {
+        // Apply any additive `[store]` schema DDL from the restored active Cartridge,
+        // and initialize dynamic `[[store.projection]]` rules (hot-swappable on deploy!).
+        if let (Some(app_store), Some(sql)) = (
+            &store,
+            initial_snap.active_slot.compiled.store_schema_sql.as_deref(),
+        ) {
+            let _ = app_store.apply_schema_sql(sql)?;
+        }
+        let initial_projs = initial_snap
+            .active_slot
+            .compiled
+            .store_config
+            .as_ref()
+            .map(|c| c.projections.clone())
+            .unwrap_or_default();
+        let active_projections = Arc::new(ArcSwap::from_pointee(initial_projs));
+
+        let engine = Arc::new(Self {
             generations: ArcSwap::from(initial_snap),
             gen_write_lock: Mutex::new(()),
             keys,
             db,
             store,
+            store_replicator: OnceLock::new(),
+            active_projections,
+            projector_started: AtomicBool::new(false),
             system_db,
             cache,
             journal,
@@ -899,12 +897,101 @@ impl BeboxEngine {
             store_change_tx,
             req_seq: AtomicU64::new(1),
             dev,
-        }))
+        });
+        engine.reconcile_projections_now();
+        engine.ensure_projector_running()?;
+        Ok(engine)
+    }
+
+    /// Reconciles all active `[[store.projection]]` tables against `dimedb` when
+    /// `[store]`'s watermark lags behind `dimedb` (used at startup, after hot-deploy
+    /// adding new projections, and on `broadcast::error::RecvError::Lagged` recovery).
+    pub fn reconcile_projections_now(&self) {
+        let (Some(app_db), Some(app_store)) = (&self.db, &self.store) else {
+            return;
+        };
+        let projs = self.active_projections.load();
+        if projs.is_empty() {
+            return;
+        }
+        reconcile_all_projections(app_db, app_store, &projs);
+    }
+
+    /// Lazily spawns the background `bebox-store-projector` thread when both `[db]` and
+    /// `[store]` exist and at least one `[[store.projection]]` is active. The projector
+    /// reads `self.active_projections` on every committed event so hot-deployed Cartridges
+    /// can add/update projections live without restarting, and automatically reconciles
+    /// from `dimedb` if the broadcast channel ever lags.
+    fn ensure_projector_running(&self) -> Result<(), String> {
+        let (Some(app_db), Some(app_store)) = (&self.db, &self.store) else {
+            return Ok(());
+        };
+        if self.active_projections.load().is_empty() {
+            return Ok(());
+        }
+        if self
+            .projector_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let mut rx = self.change_tx.subscribe();
+        let proj_db = app_db.clone();
+        let proj_store = Arc::clone(app_store);
+        let active_projs = Arc::clone(&self.active_projections);
+        std::thread::Builder::new()
+            .name("bebox-store-projector".into())
+            .spawn(move || {
+                loop {
+                    match rx.blocking_recv() {
+                        Ok(ev) => {
+                            let projs = active_projs.load();
+                            if !projs.is_empty()
+                                && let Err(e) = proj_store.apply_dimedb_projection(&projs, &ev)
+                            {
+                                tracing::warn!(
+                                    seq = ev.seq,
+                                    error = %e,
+                                    "dimedb -> rodedb projection failed"
+                                );
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "dimedb -> rodedb projector lagged; reconciling full projection tables"
+                            );
+                            let projs = active_projs.load();
+                            if !projs.is_empty() {
+                                reconcile_all_projections(&proj_db, &proj_store, &projs);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| {
+                self.projector_started.store(false, Ordering::Release);
+                format!("failed to spawn store projector thread: {e}")
+            })
     }
 
     /// Subscribes to live `[store]` (`rodedb`) change events for `[[stream]]` SSE routes.
     pub fn subscribe_store_changes(&self) -> broadcast::Receiver<StoreStreamEvent> {
         self.store_change_tx.subscribe()
+    }
+
+    /// Attaches a Raft [`StoreReplicator`] (called by `BeboxClusterNode` during cluster startup)
+    /// so all live `[store]` mutations replicate through Raft instead of committing locally-only.
+    pub fn set_store_replicator(&self, rep: Arc<dyn StoreReplicator>) {
+        let _ = self.store_replicator.set(rep);
+    }
+
+    /// Returns the attached Raft [`StoreReplicator`], if running in clustered mode.
+    pub fn store_replicator(&self) -> Option<&Arc<dyn StoreReplicator>> {
+        self.store_replicator.get()
     }
 
     /// Returns true if a Raft `AppBlob` payload is a `rodedb` `ReplicationFrame`.
@@ -1027,26 +1114,46 @@ impl BeboxEngine {
         }
     }
 
-    /// Validates a [`CartridgeOp`] against `unsworn plan --diff` BEFORE committing
-    /// or proposing it to Raft. Rejects deploys that loosen auth/policies or open
-    /// new unauthenticated routes unless `allow_looser` is true.
+    /// Validates a [`CartridgeOp`] against BOTH `unsworn plan --diff` AND
+    /// `rodedb::diff_catalogs` BEFORE committing or proposing it to Raft.
+    /// Rejects deploys that loosen auth/policies, open new unauthenticated routes,
+    /// or introduce breaking `[store]` DDL unless `allow_looser` is true.
     pub fn check_op_safety(&self, op: &CartridgeOp, allow_looser: bool) -> Result<(), String> {
         let snap = self.generations.load();
-        let current_project = Arc::clone(&snap.active_slot.compiled.unsworn_project);
+        let current_compiled = Arc::clone(&snap.active_slot.compiled);
+        let current_project = Arc::clone(&current_compiled.unsworn_project);
+        #[cfg(feature = "store")]
+        let current_store_cat = current_compiled.store_catalog.as_ref();
         match op {
             CartridgeOp::Deploy(cartridge) => {
                 let src = CartridgeSource::new(cartridge);
                 let compiled = compile_project(&src, "bebox.toml")?;
                 check_plan_safety(&current_project, &compiled.unsworn_project, allow_looser)?;
+                #[cfg(feature = "store")]
+                check_store_schema_safety(
+                    current_store_cat,
+                    compiled.store_catalog.as_ref(),
+                    allow_looser,
+                )?;
                 Ok(())
             }
             CartridgeOp::Activate { version } => {
-                let target_proj = snap
+                let target_compiled = snap
                     .slots
                     .get(version)
-                    .map(|s| Arc::clone(&s.compiled.unsworn_project))
+                    .map(|s| Arc::clone(&s.compiled))
                     .ok_or_else(|| format!("cartridge version {version} is not loaded"))?;
-                check_plan_safety(&current_project, &target_proj, allow_looser)?;
+                check_plan_safety(
+                    &current_project,
+                    &target_compiled.unsworn_project,
+                    allow_looser,
+                )?;
+                #[cfg(feature = "store")]
+                check_store_schema_safety(
+                    current_store_cat,
+                    target_compiled.store_catalog.as_ref(),
+                    allow_looser,
+                )?;
                 Ok(())
             }
             CartridgeOp::Stage(_) | CartridgeOp::SetShadow { .. } => Ok(()),
@@ -1080,6 +1187,20 @@ impl BeboxEngine {
                 if let (Some(db), Some(rules)) = (&self.db, &slot.compiled.db_rules_wasm) {
                     db.hot_swap(rules)?;
                 }
+                if let (Some(store), Some(sql)) =
+                    (&self.store, slot.compiled.store_schema_sql.as_deref())
+                {
+                    let _ = store.apply_schema_sql(sql)?;
+                }
+                let next_projs = slot
+                    .compiled
+                    .store_config
+                    .as_ref()
+                    .map(|c| c.projections.clone())
+                    .unwrap_or_default();
+                self.active_projections.store(Arc::new(next_projs));
+                self.reconcile_projections_now();
+                self.ensure_projector_running()?;
                 if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
                     let _ = self.system_db.store_cartridge(version, raw_bytes, true);
                 }
@@ -1126,9 +1247,23 @@ impl BeboxEngine {
             CartridgeOp::Activate { version } => {
                 let _wg = self.gen_write_lock.lock().unwrap();
                 let cur = self.generations.load();
-                if !cur.slots.contains_key(&version) {
+                let Some(target_slot) = cur.slots.get(&version) else {
                     return Err(format!("cartridge version {version} is not loaded"));
+                };
+                if let (Some(store), Some(sql)) =
+                    (&self.store, target_slot.compiled.store_schema_sql.as_deref())
+                {
+                    let _ = store.apply_schema_sql(sql)?;
                 }
+                let next_projs = target_slot
+                    .compiled
+                    .store_config
+                    .as_ref()
+                    .map(|c| c.projections.clone())
+                    .unwrap_or_default();
+                self.active_projections.store(Arc::new(next_projs));
+                self.reconcile_projections_now();
+                self.ensure_projector_running()?;
                 let next = GenerationSnapshot::build(version, cur.shadow_version, cur.slots.clone());
                 let shadow_version = next.shadow_version;
                 let loaded_versions = next.slots.keys().copied().collect();
@@ -1336,20 +1471,24 @@ impl BeboxEngine {
         // Keep a copy of requests when live shadow execution is active.
         // Read-only requests always shadow; mutating requests also shadow when `[store]`
         // (`rodedb`) is configured because `rodedb` provides a discardable CoW write-overlay.
+        // Pin `rodedb`'s MVCC shadow snapshot BEFORE live execution mutates `[store]` so
+        // shadow v2 runs against the exact same pre-request database state as live v1!
         let shadow_pair = if (!is_mutating || self.store.is_some())
             && let Some(ref sh_slot) = snap.shadow_slot
         {
+            let pre_shadow_tx = self.store.as_ref().map(|s| s.begin_tx(true));
             Some((
                 Arc::clone(sh_slot),
                 req.method().as_str().to_string(),
                 req.uri().path().to_string(),
                 req.clone(),
+                pre_shadow_tx,
             ))
         } else {
             None
         };
 
-        let mut handled_resp = self
+        let (mut handled_resp, _) = self
             .run_on_slot(
                 &selected_slot,
                 req,
@@ -1359,6 +1498,7 @@ impl BeboxEngine {
                 seq,
                 idempotency_hdr.clone(),
                 false,
+                None,
             )
             .await;
 
@@ -1389,10 +1529,13 @@ impl BeboxEngine {
             let _ = run_blocking_io(move || sys.put_idempotent(&m_str, &p_str, &idem_key, row));
         }
 
-        // 5. Live in-process shadow execution against staged Cartridge version (read-only).
-        if let Some((shadow, m_str, p_str, s_req)) = shadow_pair {
+        // 5. Live in-process shadow execution against staged Cartridge version
+        //    (read-only for `[db]`, write-capable CoW overlay for `[store]`).
+        //    If a mutating route touches `[db]` (`dimedb`), skip recording a spurious
+        //    500 mismatch since `[db]` mutations are intentionally blocked in shadow mode.
+        if let Some((shadow, m_str, p_str, s_req, pre_shadow_tx)) = shadow_pair {
             let shadow_id = Some(format!("shadow-{seq}"));
-            let s_resp = self
+            let (s_resp, blocked_by_db) = self
                 .run_on_slot(
                     &shadow,
                     s_req,
@@ -1402,18 +1545,21 @@ impl BeboxEngine {
                     seq,
                     shadow_id,
                     true,
+                    pre_shadow_tx,
                 )
                 .await;
-            let report = ShadowReport {
-                method: m_str,
-                path: p_str,
-                active_version: selected_slot.version,
-                shadow_version: shadow.version,
-                active_status: handled_resp.status.as_u16(),
-                shadow_status: s_resp.status.as_u16(),
-                body_match: handled_resp.body == s_resp.body,
-            };
-            self.shadow_reports.lock().unwrap().push(report);
+            if !blocked_by_db {
+                let report = ShadowReport {
+                    method: m_str,
+                    path: p_str,
+                    active_version: selected_slot.version,
+                    shadow_version: shadow.version,
+                    active_status: handled_resp.status.as_u16(),
+                    shadow_status: s_resp.status.as_u16(),
+                    body_match: handled_resp.body == s_resp.body,
+                };
+                self.shadow_reports.lock().unwrap().push(report);
+            }
         }
 
         handled_resp
@@ -1430,7 +1576,9 @@ impl BeboxEngine {
         seq: u64,
         explicit_id: Option<String>,
         shadow_mode: bool,
-    ) -> HandledResponse {
+        pre_shadow_tx: Option<AppTx>,
+    ) -> (HandledResponse, bool) {
+        let shadow_blocked_by_db = Arc::new(AtomicBool::new(false));
         let host = RequestHost {
             engine: Arc::clone(self),
             slot: Arc::clone(slot),
@@ -1440,9 +1588,12 @@ impl BeboxEngine {
             tls,
             read_set: OnceLock::new(),
             read_seq: AtomicU64::new(0),
+            store_read_seq: AtomicU64::new(0),
             steps: Mutex::new(Vec::new()),
             logs: OnceLock::new(),
             shadow_mode,
+            shadow_blocked_by_db: Arc::clone(&shadow_blocked_by_db),
+            shadow_tx: Arc::new(Mutex::new(pre_shadow_tx)),
         };
 
         let handled = slot.router.handle(&host, req, client_ip).await;
@@ -1469,16 +1620,19 @@ impl BeboxEngine {
             .map(|l| l.lock().unwrap().clone())
             .unwrap_or_default();
 
-        HandledResponse {
-            status: resp_parts.status,
-            headers: resp_parts.headers,
-            body: body_out,
-            route: handled.route,
-            steps: steps_out,
-            read_set: read_set_out,
-            logs: logs_out,
-            cartridge_version: slot.version,
-        }
+        (
+            HandledResponse {
+                status: resp_parts.status,
+                headers: resp_parts.headers,
+                body: body_out,
+                route: handled.route,
+                steps: steps_out,
+                read_set: read_set_out,
+                logs: logs_out,
+                cartridge_version: slot.version,
+            },
+            shadow_blocked_by_db.load(Ordering::Acquire),
+        )
     }
 
     #[inline]
@@ -1522,6 +1676,61 @@ fn is_js_or_ts(path: &str) -> bool {
         || path.ends_with(".mts")
 }
 
+fn reconcile_all_projections(
+    db: &AppDb,
+    store: &AppStore,
+    projections: &[StoreProjectionConfig],
+) {
+    let target_seq = db.published_seq();
+    for proj in projections {
+        let proj_wm_key = format!("dimedb_proj_seq:{}", proj.into_table);
+        let proj_wm = store.get_watermark(&proj_wm_key).unwrap_or(0);
+        // Reconcile if dimedb has commits past this projection's watermark (or on lag/initial sync).
+        if target_seq > 0 && proj_wm >= target_seq {
+            continue;
+        }
+        let mut live_rows: Vec<(Value, Value)> = Vec::new();
+        let mut after: Option<Value> = None;
+        let mut scan_ok = true;
+        loop {
+            match db.list_json(&proj.from_db_table, after.as_ref(), 500) {
+                Ok(page) => {
+                    if let Some(arr) = page.get("rows").and_then(Value::as_array) {
+                        for entry in arr {
+                            if let (Some(k), Some(r)) = (entry.get("key"), entry.get("row")) {
+                                live_rows.push((k.clone(), r.clone()));
+                            }
+                        }
+                    }
+                    match page.get("next_cursor") {
+                        Some(c) if !c.is_null() => after = Some(c.clone()),
+                        _ => break,
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        table = %proj.from_db_table,
+                        error = %e,
+                        "failed scanning dimedb table for rodedb projection backfill"
+                    );
+                    scan_ok = false;
+                    break;
+                }
+            }
+        }
+        if scan_ok
+            && (!live_rows.is_empty() || target_seq > 0)
+            && let Err(e) = store.reconcile_projection_table(proj, &live_rows, target_seq)
+        {
+            tracing::warn!(
+                into_table = %proj.into_table,
+                error = %e,
+                "failed reconciling dimedb -> rodedb projection"
+            );
+        }
+    }
+}
+
 /// Per-request capability host passed into Tier 1/2/3 handlers.
 struct RequestCapHost {
     engine: Arc<BeboxEngine>,
@@ -1530,8 +1739,10 @@ struct RequestCapHost {
     read_set: Arc<Mutex<ReadSet>>,
     logs: Arc<Mutex<Vec<(String, String)>>>,
     shadow_mode: bool,
+    shadow_blocked_by_db: Arc<AtomicBool>,
     open_txs: Mutex<BTreeMap<u64, AppTx>>,
-    shadow_tx: Mutex<Option<AppTx>>,
+    shadow_tx: Arc<Mutex<Option<AppTx>>>,
+    shadow_tx_ids: Mutex<BTreeSet<u64>>,
     next_tx_id: AtomicU64,
 }
 
@@ -1584,6 +1795,7 @@ impl BoxHost for RequestCapHost {
         args: &Value,
     ) -> Result<Value, String> {
         if self.shadow_mode {
+            self.shadow_blocked_by_db.store(true, Ordering::Release);
             return Err("shadow execution may not mutate dimedb state".to_string());
         }
         let db = self
@@ -1630,8 +1842,9 @@ impl BoxHost for RequestCapHost {
             merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rode_rs);
             return Ok(res);
         }
+        let rep = self.engine.store_replicator().map(|r| r.as_ref());
         let (res, rode_rs, touched) =
-            run_blocking_io(|| store.run_sql_json(sql, params, false))?;
+            run_blocking_io(|| store.run_sql_json_replicated(sql, params, false, rep))?;
         merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rode_rs);
         if !touched.is_empty() && self.engine.cache.has_tracked_deps() {
             self.engine.cache.invalidate_store_change(&touched);
@@ -1649,13 +1862,35 @@ impl BoxHost for RequestCapHost {
             .store
             .as_ref()
             .ok_or_else(|| "no [store] configured in bebox.toml".to_string())?;
-        let tx = store.begin_tx(self.shadow_mode);
         let id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        if self.shadow_mode {
+            // Share one CoW shadow overlay across all `store.query`, `store.exec`,
+            // and `store.tx` operations within the same shadow request so writes
+            // inside `tx` remain visible to subsequent reads in that shadow request.
+            let mut guard = self.shadow_tx.lock().unwrap();
+            let _ = guard.get_or_insert_with(|| store.begin_tx(true));
+            self.shadow_tx_ids.lock().unwrap().insert(id);
+            return Ok(id);
+        }
+        if let Some(rep) = self.engine.store_replicator() {
+            run_blocking_io(|| rep.read_barrier())?;
+        }
+        let tx = store.begin_tx(false);
         self.open_txs.lock().unwrap().insert(id, tx);
         Ok(id)
     }
 
     fn store_tx_query(&self, tx_id: u64, sql: &str, params: &[Value]) -> Result<Value, String> {
+        if self.shadow_mode {
+            if !self.shadow_tx_ids.lock().unwrap().contains(&tx_id) {
+                return Err(format!("unknown or closed store tx `{tx_id}`"));
+            }
+            let mut guard = self.shadow_tx.lock().unwrap();
+            let tx = guard
+                .as_mut()
+                .ok_or_else(|| format!("unknown or closed store tx `{tx_id}`"))?;
+            return run_blocking_io(|| tx.query_sql_json(sql, params));
+        }
         let mut guard = self.open_txs.lock().unwrap();
         let tx = guard
             .get_mut(&tx_id)
@@ -1664,29 +1899,140 @@ impl BoxHost for RequestCapHost {
     }
 
     fn store_tx_commit(&self, tx_id: u64) -> Result<Value, String> {
+        if self.shadow_mode {
+            if !self.shadow_tx_ids.lock().unwrap().remove(&tx_id) {
+                return Err(format!("unknown or closed store tx `{tx_id}`"));
+            }
+            if let Some(tx) = self.shadow_tx.lock().unwrap().as_ref() {
+                let rs = tx.read_set();
+                merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
+            }
+            return Ok(json!({ "committed": false, "shadow": true }));
+        }
         let tx = self
             .open_txs
             .lock()
             .unwrap()
             .remove(&tx_id)
             .ok_or_else(|| format!("unknown or closed store tx `{tx_id}`"))?;
-        if self.shadow_mode {
-            let rs = tx.finish_shadow();
-            merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
-            return Ok(json!({ "committed": false, "shadow": true }));
-        }
         let touched = tx.pending_write_keys();
+        if touched.is_empty() {
+            let rs = tx.read_set();
+            merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
+            return Ok(json!({ "committed": true, "seq": 0 }));
+        }
+        if let Some(rep) = self.engine.store_replicator() {
+            let (frame, rs) = run_blocking_io(|| tx.prepare_replication_frame())?;
+            let raft_index = if frame.is_empty() {
+                0
+            } else {
+                run_blocking_io(|| rep.propose_store_frame(frame))?
+            };
+            merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
+            if self.engine.cache.has_tracked_deps() {
+                self.engine.cache.invalidate_store_change(&touched);
+            }
+            return Ok(json!({ "committed": true, "raft_index": raft_index }));
+        }
         let (seq, rs) = run_blocking_io(|| tx.commit())?;
         merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
-        if !touched.is_empty() && self.engine.cache.has_tracked_deps() {
-            self.engine.cache.invalidate_store_change(&touched);
+        if self.engine.cache.has_tracked_deps() {
+            self.engine
+                .cache
+                .invalidate_store_change_at_seq(seq, &touched);
         }
         Ok(json!({ "committed": true, "seq": seq }))
     }
 
     fn store_tx_rollback(&self, tx_id: u64) -> Result<(), String> {
+        if self.shadow_mode {
+            self.shadow_tx_ids.lock().unwrap().remove(&tx_id);
+            *self.shadow_tx.lock().unwrap() = None;
+            return Ok(());
+        }
         let _ = self.open_txs.lock().unwrap().remove(&tx_id);
         Ok(())
+    }
+
+    fn multi_commit(
+        &self,
+        db_command: &str,
+        request_id: u128,
+        db_args: &Value,
+        store_sql: &str,
+        store_params: &[Value],
+    ) -> Result<Value, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_db.store(true, Ordering::Release);
+            return Err("shadow execution may not invoke multi_commit".to_string());
+        }
+        let db = self
+            .engine
+            .db
+            .as_ref()
+            .ok_or_else(|| "multi_commit requires [db] configured in bebox.toml".to_string())?;
+        let store = self
+            .engine
+            .store
+            .as_ref()
+            .ok_or_else(|| "multi_commit requires [store] configured in bebox.toml".to_string())?;
+
+        if let Some(rep) = self.engine.store_replicator() {
+            // Ensure local store snapshot reflects latest Raft commits before preparing frame.
+            run_blocking_io(|| rep.read_barrier())?;
+            let (store_res, frame) =
+                run_blocking_io(|| store.prepare_sql_frame(store_sql, store_params))?;
+            let (raft_index, db_res) = run_blocking_io(|| {
+                rep.propose_multi_commit(db_command, request_id, db_args, frame)
+            })?;
+            let committed = db_res.get("outcome").and_then(Value::as_str) == Some("done");
+            if committed && self.engine.cache.has_tracked_deps() {
+                if let Some(obj) = db_args.as_object() {
+                    for table in &db.schema().tables {
+                        for val in obj.values() {
+                            if val.is_number() || val.is_string() {
+                                self.engine.cache.invalidate_row(&table.name, val);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(json!({
+                "committed": committed,
+                "raft_index": raft_index,
+                "db": db_res,
+                "store": if committed { store_res } else { Value::Null },
+            }));
+        }
+
+        // Single-node atomic orchestration: validate/prepare store frame first, execute dimedb
+        // command, and apply store frame only if dimedb accepted the command.
+        let (store_res, frame) =
+            run_blocking_io(|| store.prepare_sql_frame(store_sql, store_params))?;
+        let db_res = db.call_json(db_command, request_id, db_args)?;
+        let committed = db_res.get("outcome").and_then(Value::as_str) == Some("done");
+        if committed {
+            if !frame.is_empty() {
+                run_blocking_io(|| store.apply_replication_frame(0, &frame))?;
+            }
+            if self.engine.cache.has_tracked_deps()
+                && let Some(obj) = db_args.as_object()
+            {
+                for table in &db.schema().tables {
+                    for val in obj.values() {
+                        if val.is_number() || val.is_string() {
+                            self.engine.cache.invalidate_row(&table.name, val);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "committed": committed,
+            "raft_index": 0,
+            "db": db_res,
+            "store": if committed { store_res } else { Value::Null },
+        }))
     }
 
     fn fetch(&self, req: OutboundRequest) -> Result<OutboundResponse, String> {
@@ -1749,8 +2095,10 @@ impl BoxHost for RequestCapHost {
             read_set: Arc::clone(&self.read_set),
             logs: Arc::clone(&self.logs),
             shadow_mode: self.shadow_mode,
+            shadow_blocked_by_db: Arc::clone(&self.shadow_blocked_by_db),
             open_txs: Mutex::new(BTreeMap::new()),
-            shadow_tx: Mutex::new(None),
+            shadow_tx: Arc::clone(&self.shadow_tx),
+            shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
         });
 
@@ -1817,9 +2165,12 @@ struct RequestHost {
     tls: bool,
     read_set: OnceLock<Arc<Mutex<ReadSet>>>,
     read_seq: AtomicU64,
+    store_read_seq: AtomicU64,
     steps: Mutex<Vec<String>>,
     logs: OnceLock<Arc<Mutex<Vec<(String, String)>>>>,
     shadow_mode: bool,
+    shadow_blocked_by_db: Arc<AtomicBool>,
+    shadow_tx: Arc<Mutex<Option<AppTx>>>,
 }
 
 impl RequestHost {
@@ -1828,6 +2179,10 @@ impl RequestHost {
         Arc::clone(self.read_set.get_or_init(|| {
             if let Some(ref db) = self.engine.db {
                 self.read_seq.store(db.published_seq(), Ordering::Release);
+            }
+            if let Some(ref store) = self.engine.store {
+                self.store_read_seq
+                    .store(store.published_seq(), Ordering::Release);
             }
             Arc::new(Mutex::new(ReadSet::default()))
         }))
@@ -1847,16 +2202,19 @@ impl PipelineHost for RequestHost {
     #[inline]
     fn store(&self) -> Self::Store {
         let rseq = self.read_seq.load(Ordering::Acquire);
+        let store_rseq = self.store_read_seq.load(Ordering::Acquire);
         if self.shadow_mode {
             // Shadow requests bypass the live HTTP cache so they always execute the
             // staged cartridge code and never pollute production cache entries.
             let clock = Arc::clone(&self.engine.clock);
             ReadSetCache::new_with_clock(Arc::new(move || clock.now_ms()))
-                .for_request_opt(self.read_set.get().cloned(), rseq)
+                .for_request_opt_seqs(self.read_set.get().cloned(), rseq, store_rseq)
         } else {
-            self.engine
-                .cache
-                .for_request_opt(self.read_set.get().cloned(), rseq)
+            self.engine.cache.for_request_opt_seqs(
+                self.read_set.get().cloned(),
+                rseq,
+                store_rseq,
+            )
         }
     }
 
@@ -1950,8 +2308,10 @@ impl PipelineHost for RequestHost {
             read_set: self.ensure_read_set(),
             logs: self.ensure_logs(),
             shadow_mode: self.shadow_mode,
+            shadow_blocked_by_db: Arc::clone(&self.shadow_blocked_by_db),
             open_txs: Mutex::new(BTreeMap::new()),
-            shadow_tx: Mutex::new(None),
+            shadow_tx: Arc::clone(&self.shadow_tx),
+            shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
         });
 

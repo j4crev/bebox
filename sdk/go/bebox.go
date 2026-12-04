@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -92,10 +93,11 @@ func lookupHandler(name string) (HandlerFunc, bool) {
 
 type hostCaller func(op string, arg any) (json.RawMessage, error)
 
-// Context exposes `bebox` capabilities (`DB`, `Fetch`, `Call`, `Journal`, `NowMs`, `RandU64`, `Log`).
+// Context exposes `bebox` capabilities (`DB`, `Store`, `MultiCommit`, `Fetch`, `Call`, `Journal`, `NowMs`, `RandU64`, `Log`).
 type Context struct {
 	RequestID string
 	DB        DBClient
+	Store     StoreClient
 	caller    hostCaller
 }
 
@@ -103,6 +105,7 @@ func newContext(requestID string, caller hostCaller) *Context {
 	return &Context{
 		RequestID: requestID,
 		DB:        DBClient{caller: caller},
+		Store:     StoreClient{caller: caller},
 		caller:    caller,
 	}
 }
@@ -146,6 +149,142 @@ func (d DBClient) Call(command string, requestID any, args any) (json.RawMessage
 
 func (d DBClient) Lookup(requestID any) (json.RawMessage, error) {
 	return d.caller("db.lookup", map[string]any{"request_id": requestID})
+}
+
+// StoreQueryResult holds the rows, columns, and physical plan returned by embedded `rodedb`.
+type StoreQueryResult struct {
+	Columns      []string          `json:"columns"`
+	Rows         []json.RawMessage `json:"rows"`
+	RowsAffected uint64            `json:"rows_affected"`
+	Plan         string            `json:"plan"`
+}
+
+// StoreClient provides access to embedded/clustered `rodedb` (`[store]`) SQL, JSONB,
+// BM25 full-text, and vector search with automatic surgical ReadSet tracking.
+type StoreClient struct {
+	caller hostCaller
+}
+
+func (s StoreClient) Query(sql string, params ...any) (StoreQueryResult, error) {
+	if params == nil {
+		params = []any{}
+	}
+	raw, err := s.caller("store.query", map[string]any{"sql": sql, "params": params})
+	if err != nil {
+		return StoreQueryResult{}, err
+	}
+	var res StoreQueryResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return StoreQueryResult{}, err
+	}
+	return res, nil
+}
+
+func (s StoreClient) Exec(sql string, params ...any) (StoreQueryResult, error) {
+	if params == nil {
+		params = []any{}
+	}
+	raw, err := s.caller("store.exec", map[string]any{"sql": sql, "params": params})
+	if err != nil {
+		return StoreQueryResult{}, err
+	}
+	var res StoreQueryResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return StoreQueryResult{}, err
+	}
+	return res, nil
+}
+
+// StoreTx is an open interactive `rodedb` SSI transaction created by StoreClient.Tx.
+type StoreTx struct {
+	txID   uint64
+	caller hostCaller
+}
+
+func (t StoreTx) Query(sql string, params ...any) (StoreQueryResult, error) {
+	if params == nil {
+		params = []any{}
+	}
+	raw, err := t.caller("store.tx.query", map[string]any{
+		"tx_id":  t.txID,
+		"sql":    sql,
+		"params": params,
+	})
+	if err != nil {
+		return StoreQueryResult{}, err
+	}
+	var res StoreQueryResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return StoreQueryResult{}, err
+	}
+	return res, nil
+}
+
+func (t StoreTx) Exec(sql string, params ...any) (StoreQueryResult, error) {
+	return t.Query(sql, params...)
+}
+
+// Tx runs fn inside an interactive SSI transaction (or write-capable CoW shadow overlay),
+// automatically retrying up to 8 times on SSI OCC conflicts, committing on nil error,
+// and rolling back on error or panic.
+func (s StoreClient) Tx(fn func(tx StoreTx) error) error {
+	for attempt := 0; attempt < 8; attempt++ {
+		err := s.txOnce(fn)
+		if err == nil {
+			return nil
+		}
+		if strings.Contains(strings.ToLower(err.Error()), "conflict") && attempt < 7 {
+			continue
+		}
+		return err
+	}
+	return nil
+}
+
+func (s StoreClient) txOnce(fn func(tx StoreTx) error) (err error) {
+	raw, err := s.caller("store.tx.begin", map[string]any{})
+	if err != nil {
+		return err
+	}
+	var txID uint64
+	if err := json.Unmarshal(raw, &txID); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = s.caller("store.tx.rollback", map[string]any{"tx_id": txID})
+		}
+	}()
+	if err := fn(StoreTx{txID: txID, caller: s.caller}); err != nil {
+		return err
+	}
+	if _, err := s.caller("store.tx.commit", map[string]any{"tx_id": txID}); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// MultiCommit atomically executes a `dimedb` command and, if accepted, commits BOTH
+// the `[db]` mutation and `storeSQL` in `[store]` inside a single Raft log entry.
+func (c *Context) MultiCommit(
+	dbCommand string,
+	requestID any,
+	dbArgs any,
+	storeSQL string,
+	storeParams ...any,
+) (json.RawMessage, error) {
+	if storeParams == nil {
+		storeParams = []any{}
+	}
+	return c.caller("multi_commit", map[string]any{
+		"db_command":   dbCommand,
+		"request_id":   requestID,
+		"db_args":      dbArgs,
+		"store_sql":    storeSQL,
+		"store_params": storeParams,
+	})
 }
 
 // Fetch performs a host-authorized outbound call with credentials injected by the PKU vault.

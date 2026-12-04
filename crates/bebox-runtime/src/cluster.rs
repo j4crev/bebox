@@ -1,12 +1,16 @@
 //! Real multi-host TCP Raft consensus integration powered by `dimedb-consensus`
 //! and `dimedb_wasm::dynamic::DynamicClusterNode`.
 //!
-//! Unifies BOTH:
+//! Unifies:
 //! 1. **System & Cartridge Raft (`ConsensusNode<SystemProgram>`)** on `[cluster].listen`:
 //!    replicates `rate_limits`, `idempotency`, `journal`, `revoked`, `workflow_versions`,
 //!    `cartridges`, and atomic `CartridgeOp` deploys (`RaftPayload::AppBlob`) with RPO=0.
-//! 2. **App `[db]` Raft (`DynamicClusterNode`)** on `[cluster].effective_db_listen()`:
-//!    replicates all user `[db]` tables, transactional commands, and Wasm rules with RPO=0.
+//!    When `[store]` is configured without `[db]`, `sys_consensus` also replicates `[store]`
+//!    (`rodedb`) `ReplicationFrame`s and `InstallSnapshot` state.
+//! 2. **App Single-Cluster Raft (`DynamicClusterNode`)** on `[cluster].effective_db_listen()`:
+//!    when `[db]` is configured, replicates BOTH `[db]` (`dimedb`) AND `[store]` (`rodedb`)
+//!    inside ONE Raft group (`RaftPayload::MultiCommit` + `AppBlob` + bundled `InstallSnapshot`)
+//!    with RPO=0, unified leader election, and unified `ReadIndex`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,23 +26,102 @@ use dimedb_consensus::{
 };
 use dimedb_wasm::WasmConfig;
 use dimedb_wasm::dynamic::{DynamicClusterConfig, DynamicClusterNode};
+use serde_json::Value;
 
-use crate::engine::{AppDb, BeboxEngine, BoxClock, BoxRng, DeployReceipt, OutboundExecutor};
+use crate::engine::{
+    AppDb, BeboxEngine, BoxClock, BoxRng, DeployReceipt, OutboundExecutor, run_cluster_fut,
+};
+use crate::store_bridge::{AppStore, StoreReplicator};
 
-/// Live multi-host TCP Raft controller managing both System/Cartridge Raft and
-/// App `[db]` Raft for a [`BeboxEngine`].
+struct AppClusterStoreReplicator {
+    cluster: Weak<DynamicClusterNode>,
+}
+
+impl StoreReplicator for AppClusterStoreReplicator {
+    fn read_barrier(&self) -> Result<(), String> {
+        let cluster = self
+            .cluster
+            .upgrade()
+            .ok_or_else(|| "cluster node has stopped".to_string())?;
+        run_cluster_fut(cluster.read_barrier_async()).map_err(|e| e.to_string())
+    }
+
+    fn propose_store_frame(&self, frame: Vec<u8>) -> Result<u64, String> {
+        let cluster = self
+            .cluster
+            .upgrade()
+            .ok_or_else(|| "cluster node has stopped".to_string())?;
+        cluster.propose_app_blob(frame).map_err(|e| e.to_string())
+    }
+
+    fn propose_multi_commit(
+        &self,
+        command: &str,
+        request_id: u128,
+        args: &Value,
+        store_frame: Vec<u8>,
+    ) -> Result<(u64, Value), String> {
+        let cluster = self
+            .cluster
+            .upgrade()
+            .ok_or_else(|| "cluster node has stopped".to_string())?;
+        cluster
+            .propose_multi_commit(command, request_id, args, store_frame)
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct SysClusterStoreReplicator {
+    consensus: Weak<ConsensusNode<SystemProgram>>,
+    read_consistency: ReadConsistency,
+}
+
+impl StoreReplicator for SysClusterStoreReplicator {
+    fn read_barrier(&self) -> Result<(), String> {
+        if self.read_consistency != ReadConsistency::Linearizable {
+            return Ok(());
+        }
+        let consensus = self
+            .consensus
+            .upgrade()
+            .ok_or_else(|| "cluster node has stopped".to_string())?;
+        consensus.read(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn propose_store_frame(&self, frame: Vec<u8>) -> Result<u64, String> {
+        let consensus = self
+            .consensus
+            .upgrade()
+            .ok_or_else(|| "cluster node has stopped".to_string())?;
+        consensus.propose_app_blob(frame).map_err(|e| e.to_string())
+    }
+
+    fn propose_multi_commit(
+        &self,
+        _command: &str,
+        _request_id: u128,
+        _args: &Value,
+        _store_frame: Vec<u8>,
+    ) -> Result<(u64, Value), String> {
+        Err("multi_commit requires [db] configured in bebox.toml".to_string())
+    }
+}
+
+/// Live multi-host TCP Raft controller managing System/Cartridge Raft, App `[db]` Raft,
+/// and `[store]` (`rodedb`) Single-Cluster replication for a [`BeboxEngine`].
 pub struct BeboxClusterNode {
     node_id: NodeId,
     forward_to_leader: bool,
     peer_urls: HashMap<NodeId, String>,
     sys_consensus: Arc<ConsensusNode<SystemProgram>>,
     app_cluster: Option<Arc<DynamicClusterNode>>,
+    has_store: bool,
     last_applied: Arc<Mutex<Vec<DeployReceipt>>>,
 }
 
 impl BeboxClusterNode {
-    /// Starts a complete clustered `bebox` node (System/Cartridge Raft + App `[db]`
-    /// Raft + live `BeboxEngine`) wired over real TCP sockets.
+    /// Starts a complete clustered `bebox` node (System/Cartridge Raft + App `[db]`/`[store]`
+    /// Single-Cluster Raft + live `BeboxEngine`) wired over real TCP sockets.
     #[allow(clippy::too_many_arguments)]
     pub fn start_node(
         source: &dyn ProjectSource,
@@ -50,6 +133,33 @@ impl BeboxClusterNode {
         outbound: Arc<dyn OutboundExecutor>,
         dev: bool,
     ) -> Result<(Arc<BeboxEngine>, Arc<Self>), String> {
+        // Compile initial config first so we know whether `[db]` and/or `[store]` are configured
+        // and can open the per-node `rodedb` store BEFORE Raft starts replaying committed entries.
+        let compiled = bebox_core::compile_project(source, config_file)?;
+        let read_consistency = match cfg.read_consistency.as_str() {
+            "local" => ReadConsistency::Local,
+            _ => ReadConsistency::Linearizable,
+        };
+        let has_app_db = compiled.db_config.is_some() && compiled.db_schema.is_some();
+
+        let app_store: Option<Arc<AppStore>> = match &compiled.store_config {
+            Some(scfg) => {
+                let store_dir = base_dir.join(format!("store_raft_{}", cfg.node_id));
+                std::fs::create_dir_all(&store_dir).map_err(|e| {
+                    format!(
+                        "failed to create store raft dir `{}`: {e}",
+                        store_dir.display()
+                    )
+                })?;
+                Some(Arc::new(AppStore::open_file(
+                    &store_dir,
+                    scfg.memory_limit_mb,
+                    compiled.store_schema_sql.as_deref(),
+                )?))
+            }
+            None => None,
+        };
+
         let sys_raft_dir = base_dir.join(format!("sys_raft_{}", cfg.node_id));
         std::fs::create_dir_all(&sys_raft_dir).map_err(|e| {
             format!(
@@ -83,23 +193,54 @@ impl BeboxClusterNode {
             sys_peer_addrs,
         );
         sys_raft_cfg.auth_token = cfg.auth_token.clone();
+        if let Some(ct) = cfg.compact_threshold {
+            sys_raft_cfg.compact_threshold = ct;
+        }
         sys_raft_cfg.options = Options {
             log_size: 4 << 20,
             abort_on_writer_panic: true,
             ..Options::default()
         };
+
+        // When `[store]` is configured without `[db]`, `sys_consensus` owns `[store]` replication
+        // and bundles `rodedb` CoW snapshots into Raft `InstallSnapshot`.
+        let sys_store_for_blob = if !has_app_db { app_store.clone() } else { None };
+        if !has_app_db
+            && let Some(ref st) = app_store
+        {
+            let st_exp = Arc::clone(st);
+            sys_raft_cfg.on_export_app_snapshot =
+                Some(Arc::new(move || st_exp.export_snapshot_bytes()));
+            let st_ins = Arc::clone(st);
+            sys_raft_cfg.on_install_app_snapshot = Some(Arc::new(move |bytes: &[u8]| {
+                st_ins.install_snapshot_bytes(bytes).map(|_| ())
+            }));
+        }
+
         sys_raft_cfg.on_app_blob = Some(Arc::new(move |raft_index: u64, bytes: &[u8]| {
-            if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
-                if BeboxEngine::is_store_raft_blob(bytes) {
-                    if let Err(e) = eng.apply_store_raft_frame(raft_index, bytes) {
+            if BeboxEngine::is_store_raft_blob(bytes) {
+                if let Some(ref st) = sys_store_for_blob {
+                    if let Err(e) = st.apply_replication_frame(raft_index, bytes) {
                         tracing::error!(
                             raft_index,
                             error = %e,
-                            "failed to apply Raft rodedb ReplicationFrame"
+                            "failed to apply Raft rodedb ReplicationFrame on sys_consensus"
                         );
                     }
                     return;
                 }
+                if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade)
+                    && let Err(e) = eng.apply_store_raft_frame(raft_index, bytes)
+                {
+                    tracing::error!(
+                        raft_index,
+                        error = %e,
+                        "failed to apply Raft rodedb ReplicationFrame"
+                    );
+                }
+                return;
+            }
+            if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
                 match eng.apply_raft_blob(raft_index, bytes) {
                     Ok(receipt) => {
                         tracing::info!(
@@ -123,13 +264,8 @@ impl BeboxClusterNode {
         );
         let system_db = SystemDb::from_consensus(Arc::clone(&sys_consensus));
 
-        // Compile initial config to check if `[db]` is declared.
-        let compiled = bebox_core::compile_project(source, config_file)?;
-        let read_consistency = match cfg.read_consistency.as_str() {
-            "local" => ReadConsistency::Local,
-            _ => ReadConsistency::Linearizable,
-        };
-
+        // When `[db]` is configured, `app_cluster` owns BOTH `[db]` and `[store]`
+        // (Single-Cluster Mode: shared Raft log, atomic `MultiCommit`, bundled `InstallSnapshot`).
         let app_cluster = match (&compiled.db_config, &compiled.db_schema) {
             (Some(db_cfg), Some(schema)) => {
                 let db_raft_dir = base_dir.join(format!("db_raft_{}", cfg.node_id));
@@ -141,6 +277,36 @@ impl BeboxClusterNode {
                 opts.limits.lookup_window_ms = db_cfg.lookup_window_ms;
                 opts.abort_on_writer_panic = true;
 
+                let (on_app_blob, on_export_app_snapshot, on_install_app_snapshot) =
+                    match &app_store {
+                        Some(st) => {
+                            let st_blob = Arc::clone(st);
+                            let blob_cb: dimedb_consensus::AppBlobHandler =
+                                Arc::new(move |raft_index: u64, bytes: &[u8]| {
+                                    if BeboxEngine::is_store_raft_blob(bytes)
+                                        && let Err(e) =
+                                            st_blob.apply_replication_frame(raft_index, bytes)
+                                    {
+                                        tracing::error!(
+                                            raft_index,
+                                            error = %e,
+                                            "failed to apply Single-Cluster rodedb ReplicationFrame"
+                                        );
+                                    }
+                                });
+                            let st_exp = Arc::clone(st);
+                            let exp_cb: dimedb_consensus::AppSnapshotExporter =
+                                Arc::new(move || st_exp.export_snapshot_bytes());
+                            let st_ins = Arc::clone(st);
+                            let ins_cb: dimedb_consensus::AppSnapshotInstaller =
+                                Arc::new(move |bytes: &[u8]| {
+                                    st_ins.install_snapshot_bytes(bytes).map(|_| ())
+                                });
+                            (Some(blob_cb), Some(exp_cb), Some(ins_cb))
+                        }
+                        None => (None, None, None),
+                    };
+
                 let dyn_cfg = DynamicClusterConfig {
                     node_id: cfg.node_id,
                     listen_addr: cfg.effective_db_listen(),
@@ -150,6 +316,10 @@ impl BeboxClusterNode {
                     election_timeout_ticks: 15,
                     heartbeat_interval_ticks: 3,
                     read_consistency,
+                    compact_threshold: cfg.compact_threshold,
+                    on_app_blob,
+                    on_export_app_snapshot,
+                    on_install_app_snapshot,
                 };
                 let node = DynamicClusterNode::open_with_rules(
                     &db_raft_dir,
@@ -164,17 +334,31 @@ impl BeboxClusterNode {
             _ => None,
         };
 
+        let has_store = app_store.is_some();
         let app_db = app_cluster.as_ref().map(|c| AppDb::Cluster(Arc::clone(c)));
-        let engine = BeboxEngine::from_parts(
+        let engine = BeboxEngine::from_parts_with_store(
             source,
             config_file,
             app_db,
+            app_store,
             system_db,
             clock,
             rng,
             outbound,
             dev,
         )?;
+        if has_store {
+            let rep: Arc<dyn StoreReplicator> = match &app_cluster {
+                Some(c) => Arc::new(AppClusterStoreReplicator {
+                    cluster: Arc::downgrade(c),
+                }),
+                None => Arc::new(SysClusterStoreReplicator {
+                    consensus: Arc::downgrade(&sys_consensus),
+                    read_consistency,
+                }),
+            };
+            engine.set_store_replicator(rep);
+        }
         let _ = engine_slot.set(Arc::downgrade(&engine));
 
         let cluster_node = Arc::new(Self {
@@ -183,6 +367,7 @@ impl BeboxClusterNode {
             peer_urls,
             sys_consensus,
             app_cluster,
+            has_store,
             last_applied,
         });
         Ok((engine, cluster_node))
@@ -212,6 +397,30 @@ impl BeboxClusterNode {
         self.app_cluster.as_ref().and_then(|c| c.leader_id())
     }
 
+    /// Role of this node in the Raft group owning `[store]` (`rodedb`), if configured.
+    pub fn store_role(&self) -> Option<Role> {
+        if !self.has_store {
+            return None;
+        }
+        Some(
+            self.app_cluster
+                .as_ref()
+                .map(|c| c.role())
+                .unwrap_or_else(|| self.sys_consensus.role()),
+        )
+    }
+
+    /// Leader ID of the Raft group owning `[store]` (`rodedb`), if configured.
+    pub fn store_leader_id(&self) -> Option<NodeId> {
+        if !self.has_store {
+            return None;
+        }
+        match &self.app_cluster {
+            Some(c) => c.leader_id(),
+            None => self.sys_consensus.leader_id(),
+        }
+    }
+
     pub fn forward_to_leader(&self) -> bool {
         self.forward_to_leader
     }
@@ -234,6 +443,15 @@ impl BeboxClusterNode {
         self.peer_urls.get(&lid).cloned()
     }
 
+    /// Returns the HTTP URL of the current `[store]` Raft leader if it is another peer.
+    pub fn store_leader_url(&self) -> Option<String> {
+        let lid = self.store_leader_id()?;
+        if lid == self.node_id {
+            return None;
+        }
+        self.peer_urls.get(&lid).cloned()
+    }
+
     /// Proposes a [`CartridgeOp`] onto the live TCP Raft log, returning the
     /// committed `raft_index` once a quorum has persisted and applied it.
     pub fn propose_cartridge_op(&self, op: &CartridgeOp) -> Result<u64, CallError> {
@@ -241,12 +459,43 @@ impl BeboxClusterNode {
         self.sys_consensus.propose_app_blob(bytes)
     }
 
+    /// Proposes a prepared `rodedb` `ReplicationFrame` onto the owning Raft group.
+    pub fn propose_store_frame(&self, frame: Vec<u8>) -> Result<u64, String> {
+        if !self.has_store {
+            return Err("no [store] configured in bebox.toml".to_string());
+        }
+        match &self.app_cluster {
+            Some(c) => c.propose_app_blob(frame).map_err(|e| e.to_string()),
+            None => self
+                .sys_consensus
+                .propose_app_blob(frame)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Single-Cluster Mode: commits BOTH a `dimedb` command AND a prepared `rodedb`
+    /// `ReplicationFrame` atomically inside one `RaftPayload::MultiCommit` entry.
+    pub fn propose_multi_commit(
+        &self,
+        command: &str,
+        request_id: u128,
+        args: &Value,
+        store_frame: Vec<u8>,
+    ) -> Result<(u64, Value), String> {
+        let app = self
+            .app_cluster
+            .as_ref()
+            .ok_or_else(|| "multi_commit requires [db] configured in bebox.toml".to_string())?;
+        app.propose_multi_commit(command, request_id, args, store_frame)
+            .map_err(|e| e.to_string())
+    }
+
     /// Returns receipts of all Raft-replicated CartridgeOps applied on this node.
     pub fn applied_receipts(&self) -> Vec<DeployReceipt> {
         self.last_applied.lock().unwrap().clone()
     }
 
-    /// Gracefully stops both the App `[db]` and System/Cartridge Raft nodes.
+    /// Gracefully stops both the App `[db]`/`[store]` and System/Cartridge Raft nodes.
     pub fn close(self) {
         if let Some(app) = self.app_cluster
             && let Ok(inner) = Arc::try_unwrap(app)

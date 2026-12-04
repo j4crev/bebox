@@ -104,6 +104,13 @@ export interface StoreClient {
   tx<T>(fn: (tx: StoreTx) => T): T;
 }
 
+export interface MultiCommitResult<TReply = any, TRow = Record<string, any>> {
+  committed: boolean;
+  raft_index: number;
+  db: DbCallResult<TReply>;
+  store: StoreQueryResult<TRow> | null;
+}
+
 export interface BeboxContext {
   readonly requestId: string;
   readonly auth: Record<string, any> | null;
@@ -117,6 +124,14 @@ export interface BeboxContext {
   readonly db: DbClient;
   /** Embedded rodedb general-purpose relational + JSONB + FTS + vector store client. */
   readonly store: StoreClient;
+  /** Single-Cluster Mode atomic commit across BOTH `[db]` (dimedb) and `[store]` (rodedb) in one Raft entry. */
+  multiCommit<TReply = any, TRow = Record<string, any>>(
+    dbCommand: string,
+    requestId: string | number,
+    dbArgs: Record<string, any>,
+    storeSql: string,
+    storeParams?: JsonValue[],
+  ): MultiCommitResult<TReply, TRow>;
   /** Calls a declared `[outbound.<service>]` endpoint; host injects credentials. */
   fetch<TBody = any>(
     service: string,

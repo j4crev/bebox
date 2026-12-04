@@ -6,12 +6,13 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls"]
+default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "store"]
 js = ["dep:rquickjs"]
 ts-compiler = ["js", "dep:oxc"]
 wasm = ["dep:wasmtime"]
 wasm-jit = ["wasm", "wasmtime/cranelift"]
 cluster = ["dep:dimedb-consensus", "bebox-core/cluster", "dimedb-wasm/consensus"]
+store = ["dep:rodedb", "bebox-core/store"]
 tls = [
     "dep:tokio-rustls",
     "dep:rcgen",
@@ -40,7 +41,7 @@ libc = "0.2"
 oxc = { workspace = true, optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rcgen = { version = "0.13", optional = true }
-rodedb = { workspace = true }
+rodedb = { workspace = true, optional = true }
 rquickjs = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

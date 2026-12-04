@@ -94,6 +94,83 @@ class DBClient:
         return self._caller("db.lookup", {"request_id": request_id})
 
 
+class StoreTx:
+    """Open interactive `rodedb` SSI transaction (supports context-manager `with ctx.store.tx() as tx:`)."""
+
+    def __init__(self, tx_id: int, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._tx_id = int(tx_id)
+        self._caller = caller
+        self._closed = False
+
+    def query(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
+        return self._caller(
+            "store.tx.query",
+            {"tx_id": self._tx_id, "sql": str(sql), "params": list(params or [])},
+        )
+
+    def exec(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
+        return self.query(sql, params)
+
+    def commit(self) -> Dict[str, Any]:
+        self._closed = True
+        return self._caller("store.tx.commit", {"tx_id": self._tx_id})
+
+    def rollback(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._caller("store.tx.rollback", {"tx_id": self._tx_id})
+
+    def __enter__(self) -> "StoreTx":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        if exc_type is not None:
+            try:
+                self.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        if not self._closed:
+            self.commit()
+        return False
+
+
+class StoreClient:
+    """Client for embedded / Raft-replicated `rodedb` (`[store]`) relational, JSONB, BM25, and vector SQL."""
+
+    def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._caller = caller
+
+    def query(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
+        return self._caller("store.query", {"sql": str(sql), "params": list(params or [])})
+
+    def exec(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
+        return self._caller("store.exec", {"sql": str(sql), "params": list(params or [])})
+
+    def tx(self, fn: Optional[Callable[[StoreTx], T]] = None) -> Any:
+        """Runs an interactive SSI transaction.
+
+        - Callback style (`ctx.store.tx(lambda tx: ...)`): automatically retries up to 8 times
+          on SSI OCC conflicts.
+        - Context-manager style (`with ctx.store.tx() as tx:`): commits on clean exit and rolls
+          back automatically on exception.
+        """
+        if fn is None:
+            tx_id = int(self._caller("store.tx.begin", {}))
+            return StoreTx(tx_id, self._caller)
+        for attempt in range(8):
+            tx_id = int(self._caller("store.tx.begin", {}))
+            handle = StoreTx(tx_id, self._caller)
+            try:
+                with handle:
+                    return fn(handle)
+            except BeboxHostError as exc:
+                if "conflict" in str(exc).lower() and attempt < 7:
+                    continue
+                raise
+        return None
+
+
 class BeboxContext:
     """Capability context exposed to every Python `bebox` handler."""
 
@@ -101,6 +178,27 @@ class BeboxContext:
         self.request_id = request_id
         self._caller = caller
         self.db = DBClient(caller)
+        self.store = StoreClient(caller)
+
+    def multi_commit(
+        self,
+        db_command: str,
+        request_id: Any,
+        db_args: Optional[Dict[str, Any]],
+        store_sql: str,
+        store_params: Optional[list[Any]] = None,
+    ) -> Dict[str, Any]:
+        """Single-Cluster Mode atomic commit across BOTH `[db]` and `[store]` in one Raft entry."""
+        return self._caller(
+            "multi_commit",
+            {
+                "db_command": str(db_command),
+                "request_id": request_id,
+                "db_args": db_args or {},
+                "store_sql": str(store_sql),
+                "store_params": list(store_params or []),
+            },
+        )
 
     def fetch(
         self,
@@ -215,6 +313,8 @@ __all__ = [
     "DBClient",
     "HandlerRequest",
     "HandlerResponse",
+    "StoreClient",
+    "StoreTx",
     "dispatch",
     "handler",
     "json_response",

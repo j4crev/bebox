@@ -890,6 +890,7 @@ handler = "handlers/go_bench.wasm#get"
                 auth_token: Some("bench-encrypted-raft-psk".into()),
                 read_consistency: "local".into(),
                 forward_to_leader: true,
+                compact_threshold: None,
                 peers: peers.clone(),
             };
             let (eng, node) = BeboxClusterNode::start_node(
@@ -972,6 +973,360 @@ handler = "handlers/go_bench.wasm#get"
                 inner.close();
             }
         }
+    }
+
+    // 11. Embedded `rodedb` (`[store]`) SQL, ReadSetCache, BM25/Vector Search & `multiCommit`
+    {
+        let store_tmp = tmp_base.join("rodedb-bench");
+        let store_db_dir = store_tmp.join("db");
+        let store_data_dir = store_tmp.join("store");
+        let store_toml = format!(
+            r#"
+[app]
+name = "rodedb-bench"
+version = 1
+
+[server]
+listen = "127.0.0.1:8080"
+
+[db]
+dir = "{}"
+preset = "ledger"
+
+[store]
+dir = "{}"
+memory_limit_mb = 64
+schema_sql = """
+CREATE TABLE products (
+    id INT PRIMARY KEY,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    price_cents INT NOT NULL,
+    embedding JSON
+);
+CREATE INDEX idx_products_category ON products (category);
+CREATE FULLTEXT INDEX idx_products_desc_fts ON products (description);
+CREATE VECTOR INDEX idx_products_emb_vec ON products (embedding) DIMENSIONS 4 METRIC COSINE;
+
+CREATE TABLE orders (
+    id INT PRIMARY KEY,
+    account_id INT NOT NULL,
+    product_id INT NOT NULL,
+    total_cents INT NOT NULL
+);
+CREATE INDEX idx_orders_account ON orders (account_id);
+"""
+
+[[route]]
+path = "/products"
+method = "POST"
+auth = "none"
+handler = "handlers/store.ts#createProduct"
+
+[[route]]
+path = "/products/{{id}}"
+method = "GET"
+auth = "none"
+params = {{ id = {{ type = "integer", min = 1 }} }}
+handler = "handlers/store.ts#getProduct"
+
+[[route]]
+path = "/products-cached/{{id}}"
+method = "GET"
+auth = "none"
+params = {{ id = {{ type = "integer", min = 1 }} }}
+cache = {{ ttl = "60s" }}
+handler = "handlers/store.ts#getProduct"
+
+[[route]]
+path = "/search/bm25"
+method = "POST"
+auth = "none"
+handler = "handlers/store.ts#searchBm25"
+
+[[route]]
+path = "/search/vector"
+method = "POST"
+auth = "none"
+handler = "handlers/store.ts#searchVector"
+
+[[route]]
+path = "/orders"
+method = "POST"
+auth = "none"
+handler = "handlers/store.ts#createOrder"
+
+[[route]]
+path = "/checkout"
+method = "POST"
+auth = "none"
+handler = "handlers/store.ts#checkout"
+"#,
+            store_db_dir.to_string_lossy().replace('\\', "/"),
+            store_data_dir.to_string_lossy().replace('\\', "/"),
+        );
+
+        let store_ts = r#"
+export function createProduct(req: any, ctx: any) {
+  const b = req.body;
+  ctx.store.exec(
+    "INSERT INTO products (id, category, title, description, price_cents, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
+    [b.id, b.category, b.title, b.description, b.price_cents, b.embedding]
+  );
+  return { status: 201, json: { id: b.id } };
+}
+export function getProduct(req: any, ctx: any) {
+  const id = Number(req.params.id);
+  const rows = ctx.store.query(
+    "SELECT id, category, title, price_cents FROM products WHERE id = $1",
+    [id]
+  ).rows;
+  return { status: 200, json: rows[0] ?? null };
+}
+export function searchBm25(req: any, ctx: any) {
+  const rows = ctx.store.query(
+    "SELECT id, title, BM25(description, $1) AS score FROM products WHERE description MATCH $1 ORDER BY score DESC LIMIT 5",
+    [req.body.q]
+  ).rows;
+  return { status: 200, json: { rows } };
+}
+export function searchVector(req: any, ctx: any) {
+  const rows = ctx.store.query(
+    "SELECT id, title, DISTANCE(embedding, $1) AS dist FROM products WHERE category = $2 AND embedding NEAR $1 LIMIT 5",
+    [req.body.vec, req.body.category]
+  ).rows;
+  return { status: 200, json: { rows } };
+}
+export function createOrder(req: any, ctx: any) {
+  const b = req.body;
+  ctx.store.exec(
+    "INSERT INTO orders (id, account_id, product_id, total_cents) VALUES ($1, $2, $3, $4)",
+    [b.id, b.account_id, b.product_id, b.total_cents]
+  );
+  return { status: 201, json: { id: b.id } };
+}
+export function checkout(req: any, ctx: any) {
+  const b = req.body;
+  const res = ctx.multiCommit(
+    "Debit",
+    ctx.requestId,
+    { account: b.account_id, amount: b.total_cents },
+    "INSERT INTO orders (id, account_id, product_id, total_cents) VALUES ($1, $2, $3, $4)",
+    [b.id, b.account_id, b.product_id, b.total_cents]
+  );
+  return { status: 201, json: res };
+}
+"#;
+        let store_src = MemorySource::default()
+            .with_text("bebox.toml", store_toml)
+            .with_text("handlers/store.ts", store_ts);
+        let store_eng = BeboxEngine::open_from_source(
+            &store_src,
+            "bebox.toml",
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemRng::new()),
+            Arc::new(NoopOutbound),
+            false,
+        )
+        .expect("open rodedb bench engine");
+
+        store_eng
+            .db
+            .as_ref()
+            .unwrap()
+            .call_json("CreateAccount", 1, &json!({ "account": 1001, "balance": 100_000_000 }))
+            .unwrap();
+
+        for i in 1..=64u64 {
+            let cat = if i % 2 == 0 { "books" } else { "hardware" };
+            let desc = if i % 4 == 0 {
+                "embedded rust transactional sql database engine with bm25 search"
+            } else {
+                "high speed nvme solid state storage controller module"
+            };
+            let emb = json!([
+                (i as f64 % 7.0) / 7.0,
+                ((i * 3) as f64 % 7.0) / 7.0,
+                0.5,
+                0.25
+            ]);
+            let resp = store_eng
+                .handle_request(
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/products")
+                        .header("content-type", "application/json")
+                        .body(Bytes::from(
+                            serde_json::to_vec(&json!({
+                                "id": i,
+                                "category": cat,
+                                "title": format!("Item {i}"),
+                                "description": desc,
+                                "price_cents": 100,
+                                "embedding": emb,
+                            }))
+                            .unwrap(),
+                        ))
+                        .unwrap(),
+                    ip,
+                )
+                .await;
+            assert_eq!(resp.status.as_u16(), 201);
+        }
+
+        results.push(
+            run_engine_bench(
+                "rodedb_pk_read_c1",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                1,
+                100,
+                5_000,
+                "GET /products/1 (TS + rodedb PK point lookup, uncached)",
+                |_| {
+                    http::Request::builder()
+                        .method("GET")
+                        .uri("/products/1")
+                        .body(Bytes::new())
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+        results.push(
+            run_engine_bench(
+                "rodedb_pk_read_c16",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                16,
+                200,
+                16_000,
+                "GET /products/1 @ 16 tasks (TS + rodedb PK lookup, uncached)",
+                |_| {
+                    http::Request::builder()
+                        .method("GET")
+                        .uri("/products/1")
+                        .body(Bytes::new())
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+        results.push(
+            run_engine_bench(
+                "rodedb_readset_cache_hit_c16",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                16,
+                200,
+                32_000,
+                "GET /products-cached/1 @ 16 tasks (exact ReadSetCache hit)",
+                |_| {
+                    http::Request::builder()
+                        .method("GET")
+                        .uri("/products-cached/1")
+                        .body(Bytes::new())
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+        results.push(
+            run_engine_bench(
+                "rodedb_bm25_search_c1",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                1,
+                50,
+                1_500,
+                "POST /search/bm25 (CoW-paged BM25 full-text top-5)",
+                |_| {
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/search/bm25")
+                        .header("content-type", "application/json")
+                        .body(Bytes::from_static(br#"{"q":"rust sql database"}"#))
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+        results.push(
+            run_engine_bench(
+                "rodedb_vector_search_c1",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                1,
+                50,
+                1_500,
+                "POST /search/vector (filtered Int8 cosine vector top-5)",
+                |_| {
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/search/vector")
+                        .header("content-type", "application/json")
+                        .body(Bytes::from_static(
+                            br#"{"category":"books","vec":[0.5,0.4,0.5,0.25]}"#,
+                        ))
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+
+        let oseq = Arc::new(AtomicU64::new(1));
+        let oseq1 = Arc::clone(&oseq);
+        results.push(
+            run_engine_bench(
+                "rodedb_sql_insert_c1",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                1,
+                20,
+                300,
+                "POST /orders (durable rodedb WAL INSERT + secondary index)",
+                move |_| {
+                    let id = oseq1.fetch_add(1, Ordering::Relaxed);
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/orders")
+                        .header("content-type", "application/json")
+                        .body(Bytes::from(format!(
+                            r#"{{"id":{id},"account_id":1001,"product_id":1,"total_cents":100}}"#
+                        )))
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+
+        let mcseq = Arc::new(AtomicU64::new(100_000));
+        results.push(
+            run_engine_bench(
+                "rodedb_multicommit_c1",
+                "rodedb [store]",
+                Arc::clone(&store_eng),
+                1,
+                20,
+                300,
+                "POST /checkout (atomic dimedb Debit + rodedb order INSERT)",
+                move |_| {
+                    let id = mcseq.fetch_add(1, Ordering::Relaxed);
+                    http::Request::builder()
+                        .method("POST")
+                        .uri("/checkout")
+                        .header("content-type", "application/json")
+                        .body(Bytes::from(format!(
+                            r#"{{"id":{id},"account_id":1001,"product_id":1,"total_cents":10}}"#
+                        )))
+                        .unwrap()
+                },
+            )
+            .await,
+        );
+
+        drop(store_eng);
     }
 
     // Print human-readable Markdown summary table

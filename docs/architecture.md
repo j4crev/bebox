@@ -1,6 +1,6 @@
 # `bebox` Architecture & Design RFC
 
-**`bebox`** (**B**ack**e**nd-in-a-**Box**) is a single-binary meta-backend that collapses HTTP/MCP routing, declarative security & validation ([`unsworn`](../../unsworn)), durable transactional in-memory state + Raft consensus ([`dimedb`](../../dimedb)), and polyglot endpoint handlers into one process—with **zero IPC boundary** between ingress, state, and business logic.
+**`bebox`** (**B**ack**e**nd-in-a-**Box**) is a single-binary meta-backend that collapses HTTP/MCP routing, declarative security & validation ([`unsworn`](../../unsworn)), durable transactional in-memory state + Raft consensus ([`dimedb`](../../dimedb)), a CoW-paged relational SQL + BM25 + vector database ([`rodedb`](../../rodedb)), and polyglot endpoint handlers into one process—with **zero IPC boundary** between ingress, state, and business logic.
 
 ---
 
@@ -18,8 +18,9 @@ Traditional backends separate the API gateway, application servers, cache, messa
 ```text
 ┌───────────────────────────────────────────────────────────────────────────┐
 │  AXIS 2: LIFECYCLE & DISTRIBUTION                                         │
-│    • Immutable Kernel Binary  → HTTP/TLS, unsworn-core, dimedb, Raft      │
-│    • Versioned App Cartridge  → bebox.toml + dimedb schema + Tier 1 code  │
+│    • Immutable Kernel Binary  → HTTP/TLS, unsworn-core, dimedb, rodedb,   │
+│      Raft (Single-Cluster Mode)                                           │
+│    • Versioned App Cartridge  → bebox.toml + dimedb/rodedb schemas + code │
 │      (hot-swapped atomically across the cluster as a Raft transaction)    │
 ├───────────────────────────────────────────────────────────────────────────┤
 │  AXIS 1: PER-ROUTE EXECUTION TIERS (mixed freely in one project)          │
@@ -30,10 +31,11 @@ Traditional backends separate the API gateway, application servers, cache, messa
 │                                      ▼                                    │
 ├───────────────────────────────────────────────────────────────────────────┤
 │  AXIS 3: UNIFIED CAPABILITY ABI (`BoxHost` — Sans-I/O Effect Machine)     │
-│    db.get / db.list / db.find / db.call / db.lookup / fetch / call /      │
-│    now_ms / rand_u64 / journal_get / journal_put / log                    │
-│    • Exact Read-Set HTTP Cache Invalidation (wired to dimedb change feed) │
-│    • Built-In Durable Execution Journaling                                │
+│    db.* / store.query / store.exec / store.tx.* / multi_commit / fetch /  │
+│    call / now_ms / rand_u64 / journal_get / journal_put / log             │
+│    • Exact Read-Set HTTP Cache Invalidation (dimedb + rodedb change feed) │
+│    • Declarative `[[store.projection]]` (dimedb → rodedb) + Backfill      │
+│    • Built-In Durable Execution Journaling & CoW Shadow Overlays          │
 │    • Production Host (tokio/hyper/disk) ◄──swap──► SimHost (u64 seed)     │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -110,7 +112,22 @@ table = "accounts"
 
 Under the hood, `bebox-core` compiles `bebox.toml` into:
 1. A genuine `unsworn_core::Project` (preserving 100% of Unsworn's radix router, auth/JWKS, `require` claims, CORS, rate limits, JSON Schema validation, response caching, MCP, `plan`, and `diff`).
-2. A genuine `dimedb_wasm::dynamic::DynamicSchema` with stable `bebox.lock` wire tags.
+2. A genuine `dimedb_wasm::dynamic::DynamicSchema` with stable `bebox.lock` wire tags (when `[db]` is configured).
+3. A statically verified `rodedb::Catalog` + offline-planned `[store.queries]` (`rodedb::QueryCodegenSpec`, flagging `PlanWarning::UnindexedFullScan` / `UnindexedJoin` at compile time) and cross-validated `[[store.projection]]` / `[[stream]]` definitions (when `[store]` is configured).
+
+---
+
+## 3.5 Dual-Engine Storage & Single-Cluster Mode (`[db]` + `[store]`)
+
+`bebox` pairs two sans-I/O embedded storage engines behind the same `BoxHost` ABI:
+
+- **`[db]` (`dimedb`)** — In-memory transactional state machine for hot ledgers, holds, counters, and deterministic rules where every command validates invariants in microseconds.
+- **`[store]` (`rodedb`)** — CoW-paged B+Tree SQL database backed by a SIEVE buffer pool (datasets larger than RAM), SSI OCC transactions with automatic 8-attempt conflict retry, composite secondary indexes, BM25 full-text indexes, Int8-quantized filtered vector indexes, and discardable CoW write overlays for write-capable shadow testing.
+- **Declarative `[[store.projection]]` (`dimedb` → `rodedb`):** Subscribes to `dimedb`'s live change feed and transactionally projects committed rows into `rodedb` tables alongside monotonic watermarks (`dimedb_applied_seq` and per-table `dimedb_proj_seq:<table>`), automatically reconciling preexisting rows on startup/hot-deploy and recovering cleanly on `RecvError::Lagged`.
+- **Single-Cluster Mode (`BeboxClusterNode`):**
+  - When both `[db]` and `[store]` are present under `[cluster]`, `rodedb` attaches directly to `app_cluster` (`DynamicClusterNode`) via `on_app_blob` (`RODERP01` replication frames) and `on_export_app_snapshot` / `on_install_app_snapshot` (`@app_snapshot` bundled inside Raft `InstallSnapshot`). Both engines share one Raft group, one leader, one linearizable `ReadIndex` barrier, and atomic `ctx.multiCommit(...)` (`RaftPayload::MultiCommit`).
+  - When only `[store]` is configured, `rodedb` replicates over `sys_consensus` with zero extra Raft ports.
+  - On live `CartridgeOp::Deploy`, `BeboxEngine::check_op_safety` enforces both `unsworn plan --diff` and `rodedb::diff_catalogs` (rejecting `DiffSeverity::Breaking` DDL unless explicitly overridden) before applying additive DDL (`schema_epoch` O(1) columns, new tables/indexes) and refreshing `[[store.projection]]` rules live.
 
 ---
 
@@ -119,18 +136,16 @@ Under the hood, `bebox-core` compiles `bebox.toml` into:
 Because all Tier 1 handlers interact with the outside world **exclusively** through `BoxHost`:
 
 ### 4.1 Exact Read-Set HTTP Cache Invalidation
-Every call to `ctx.db.get(table, key)` or `ctx.db.find(table, index, val)` during a cacheable `GET` request records `(table, canonical_key)` in the request's `ReadSet`. When the response is cached in `ReadSetCache`, the cache indexes `cache_key` by every read dependency.
-
-A background subscription to `DynamicEngine::subscribe_changes()` receives every committed `DynamicChangeEvent` directly from `dimedb`'s flusher thread and immediately evicts only the cached HTTP responses whose read-set intersects the committed writes—achieving **zero-stale, zero-TTL-guessing caching**.
+Every call to `ctx.db.get`/`find` or `ctx.store.query`/`tx` during a cacheable `GET` request records exact point keys and index ranges in the request's `ReadSet` alongside the pre-request `(dimedb_seq, store_seq)` watermarks. When the response is cached in `ReadSetCache`, any concurrent commit past either watermark rejects stale puts, and live change feeds from both `dimedb` and `rodedb` immediately evict only cached HTTP responses whose read-set intersects the committed writes—achieving **zero-stale, zero-TTL-guessing caching**.
 
 ### 4.2 Deterministic Simulation (`bebox-sim`)
-Both `unsworn-core` (`pipeline::Host`) and `dimedb` (`disk::Dir` + `consensus::RaftCore`) are already sans-I/O. By placing Tier 1 handlers behind `BoxHost`, `bebox-sim` runs the **entire backend**—HTTP routing, auth, rate limits, JS/Wasm handlers, `dimedb` WAL/snapshots on an in-memory `SimDir`, and mocked `[outbound]` HTTP—under a single deterministic `u64` seed and virtual clock. Every run with the same seed produces a byte-for-byte identical execution transcript.
+`unsworn-core` (`pipeline::Host`), `dimedb` (`disk::Dir` + `consensus::RaftCore`), and `rodedb` (`rodedb::SimDir` with torn-write `crash_snapshot`) are all sans-I/O. By placing Tier 1 handlers behind `BoxHost`, `bebox-sim` runs the **entire backend**—HTTP routing, auth, rate limits, JS/Wasm handlers, `dimedb` + `rodedb` WAL/snapshots on in-memory `SimDir`s, and mocked `[outbound]` HTTP—under a single deterministic `u64` seed and virtual clock. Every run with the same seed produces a byte-for-byte identical execution transcript.
 
-### 4.3 Built-In Durable Execution Journaling
-Multi-step handlers (*"reserve in `dimedb` → call external webhook via `ctx.fetch` → finalize in `dimedb`"*) wrap side effects in `ctx.journal(step_key, fn)`. The host stores completed step results keyed by `(request_id, step_key)`. On retry after a crash or network failure, already-completed steps return their journaled result deterministically without re-firing external side effects.
+### 4.3 Built-In Durable Execution Journaling & Write-Capable Shadow Overlays
+Multi-step handlers (*"reserve in `dimedb` → call external webhook via `ctx.fetch` → finalize in `dimedb`/`rodedb`"*) wrap side effects in `ctx.journal(step_key, fn)`. The host stores completed step results keyed by `(request_id, step_key)`. On retry after a crash or network failure, already-completed steps return their journaled result deterministically without re-firing external side effects. For staged v2 Cartridges, `rodedb` pins a pre-request MVCC CoW overlay shared across `store.query`, `store.exec`, and `store.tx` so shadow traffic can execute full read-modify-write SQL flows without touching live data.
 
 ### 4.4 Zero-Infra Reactive `[[stream]]` SSE
-`[[stream]]` routes subscribe directly to `DynamicEngine::subscribe_changes()` in-process and push committed row deltas to HTTP Server-Sent Events clients (filtered by table/key and gated by `unsworn-core` auth rules) with zero external pub/sub infrastructure.
+`[[stream]]` routes subscribe directly to `dimedb` (`table = "..."`) or `rodedb` (`store_table = "..."`) live change feeds in-process and push column-named JSON row deltas + primary keys to HTTP Server-Sent Events clients (with optional `key_query` filtering and `unsworn-core` auth rules) with zero external pub/sub infrastructure.
 
 ---
 

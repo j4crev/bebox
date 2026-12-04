@@ -75,7 +75,13 @@ typedef struct {
     uint32_t len;
 } bebox_slice_t;
 
-/* Invoke any multiplexed `bebox` capability (`db.get`, `db.call`, `fetch`, `now_ms`, etc.). */
+/* Invoke any multiplexed `bebox` capability:
+ *   - `dimedb`: `db.get`, `db.list`, `db.find`, `db.call`, `db.lookup`
+ *   - `rodedb`: `store.query`, `store.exec`, `store.tx.begin`, `store.tx.query`,
+ *               `store.tx.commit`, `store.tx.rollback`
+ *   - atomic multi-engine: `multi_commit`
+ *   - host/runtime: `fetch`, `call`, `now_ms`, `rand_u64`, `journal.get`, `journal.put`, `log`
+ */
 static inline bebox_slice_t bebox_host_call(
     const char *op,
     uint32_t op_len,
@@ -92,6 +98,37 @@ static inline bebox_slice_t bebox_host_call(
     s.ptr = (const char *)(uintptr_t)bebox_unpack_ptr(packed);
     s.len = bebox_unpack_len(packed);
     return s;
+}
+
+/* Convenience helpers for embedded `rodedb` (`[store]`) and Single-Cluster `multi_commit`.
+ * `arg_json` carries the JSON payload, e.g. `{"sql":"SELECT ...","params":[1]}`.
+ */
+static inline bebox_slice_t bebox_store_query(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("store.query", 11u, arg_json, arg_len);
+}
+
+static inline bebox_slice_t bebox_store_exec(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("store.exec", 10u, arg_json, arg_len);
+}
+
+static inline bebox_slice_t bebox_store_tx_begin(void) {
+    return bebox_host_call("store.tx.begin", 14u, "{}", 2u);
+}
+
+static inline bebox_slice_t bebox_store_tx_query(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("store.tx.query", 14u, arg_json, arg_len);
+}
+
+static inline bebox_slice_t bebox_store_tx_commit(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("store.tx.commit", 15u, arg_json, arg_len);
+}
+
+static inline bebox_slice_t bebox_store_tx_rollback(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("store.tx.rollback", 17u, arg_json, arg_len);
+}
+
+static inline bebox_slice_t bebox_multi_commit(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("multi_commit", 12u, arg_json, arg_len);
 }
 
 #ifdef __cplusplus

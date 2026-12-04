@@ -6,7 +6,7 @@
 //! flusher commits a mutation, [`ReadSetCache::invalidate_change`] surgically
 //! evicts only the cached HTTP responses whose read-set intersects that commit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -21,6 +21,7 @@ use unsworn_core::store::{
 use crate::system_db::SystemDb;
 
 const CACHE_SHARDS: usize = 64;
+const MAX_STORE_HISTORY: usize = 1024;
 
 #[repr(align(64))]
 #[derive(Default)]
@@ -34,14 +35,19 @@ struct DepState {
     row_deps: HashMap<ReadKey, HashSet<String>>,
     /// `table` -> cache keys that performed a `list`/`find` scan on this table.
     scan_deps: HashMap<String, HashSet<String>>,
-    /// Reverse index: `cache_key` -> `(read_seq, ReadSet)`.
-    entry_deps: HashMap<String, (u64, ReadSet)>,
+    /// Reverse index: `cache_key` -> `(db_read_seq, store_read_seq, ReadSet)`.
+    entry_deps: HashMap<String, (u64, u64, ReadSet)>,
     /// Cache keys that depend on `[store]` (`rodedb`) point keys or `StoreRangeDep`s.
     store_dep_entries: HashSet<String>,
     /// Highest committed `dimedb` `seq` observed per `(table, key)` on the change feed.
     row_last_seq: HashMap<ReadKey, u64>,
     /// Highest committed `dimedb` `seq` observed per `table` on the change feed.
     table_last_seq: HashMap<String, u64>,
+    /// Bounded recent committed `rodedb` `(seq, touched_raw_keys)` log used to reject
+    /// stale HTTP cache writes from in-flight reads that started before a concurrent commit.
+    store_history: VecDeque<(u64, Vec<Vec<u8>>)>,
+    /// Highest `rodedb` commit `seq` evicted from `store_history` (conservative floor).
+    store_min_history_seq: u64,
 }
 
 #[inline]
@@ -136,6 +142,7 @@ impl ReadSetCache {
             cache: Arc::clone(self),
             read_set: Some(read_set),
             read_seq: 0,
+            store_read_seq: 0,
         }
     }
 
@@ -146,10 +153,22 @@ impl ReadSetCache {
         read_set: Option<Arc<Mutex<ReadSet>>>,
         read_seq: u64,
     ) -> RequestStore {
+        self.for_request_opt_seqs(read_set, read_seq, 0)
+    }
+
+    /// Creates a lightweight per-request store handle carrying BOTH the `dimedb`
+    /// `read_seq` AND the `rodedb` `store_read_seq` observed before handler execution.
+    pub fn for_request_opt_seqs(
+        self: &Arc<Self>,
+        read_set: Option<Arc<Mutex<ReadSet>>>,
+        read_seq: u64,
+        store_read_seq: u64,
+    ) -> RequestStore {
         RequestStore {
             cache: Arc::clone(self),
             read_set,
             read_seq,
+            store_read_seq,
         }
     }
 
@@ -176,12 +195,24 @@ impl ReadSetCache {
         deps: ReadSet,
         read_seq: u64,
     ) {
+        self.put_entry_at_seqs(key, value, deps, read_seq, 0);
+    }
+
+    pub fn put_entry_at_seqs(
+        &self,
+        key: String,
+        value: CachedResponse,
+        deps: ReadSet,
+        read_seq: u64,
+        store_read_seq: u64,
+    ) {
         let arc_val = Arc::new(value);
         let idx = shard_index(&key);
 
         // Update dependency reverse index first so concurrent invalidations never miss.
-        // If the change feed already observed a commit `seq > read_seq` on any read
-        // dependency while this request was in flight, skip caching the stale value!
+        // If either change feed already observed a newer commit (`seq > read_seq` or
+        // `store_seq > store_read_seq`) on any read dependency while this request was
+        // in flight, skip caching the stale value!
         {
             let mut st = self.deps.lock().unwrap();
             if read_seq > 0 && !deps.is_empty() {
@@ -194,6 +225,19 @@ impl ReadSetCache {
                     .iter()
                     .any(|t| st.table_last_seq.get(t).copied().unwrap_or(0) > read_seq);
                 if stale_row || stale_tbl {
+                    return;
+                }
+            }
+            let has_store_deps = !deps.store_keys.is_empty() || !deps.store_ranges.is_empty();
+            if store_read_seq > 0 && has_store_deps {
+                if store_read_seq < st.store_min_history_seq {
+                    return;
+                }
+                let stale_store = st
+                    .store_history
+                    .iter()
+                    .any(|(cseq, touched)| *cseq > store_read_seq && deps.intersects_store_keys(touched));
+                if stale_store {
                     return;
                 }
             }
@@ -211,10 +255,11 @@ impl ReadSetCache {
                         .or_default()
                         .insert(key.clone());
                 }
-                if !deps.store_keys.is_empty() || !deps.store_ranges.is_empty() {
+                if has_store_deps {
                     st.store_dep_entries.insert(key.clone());
                 }
-                st.entry_deps.insert(key.clone(), (read_seq, deps));
+                st.entry_deps
+                    .insert(key.clone(), (read_seq, store_read_seq, deps));
             }
             self.dep_count.store(st.entry_deps.len(), Ordering::Release);
         }
@@ -263,7 +308,7 @@ impl ReadSetCache {
                 let is_older = st
                     .entry_deps
                     .get(&k)
-                    .map(|(rseq, _)| *rseq == 0 || *rseq < event.seq)
+                    .map(|(rseq, _, _)| *rseq == 0 || *rseq < event.seq)
                     .unwrap_or(true);
                 if is_older {
                     Self::remove_deps_locked(&mut st, &k);
@@ -300,17 +345,35 @@ impl ReadSetCache {
     /// Surgically evicts cached HTTP responses whose `rodedb` `ReadSet` (`store_keys`
     /// or `StoreRangeDep` intervals) intersects `touched_raw_keys`.
     pub fn invalidate_store_change(&self, touched_raw_keys: &[Vec<u8>]) -> usize {
-        if touched_raw_keys.is_empty() || self.dep_count.load(Ordering::Acquire) == 0 {
+        self.invalidate_store_change_at_seq(0, touched_raw_keys)
+    }
+
+    /// Surgically evicts cached HTTP responses whose `rodedb` `ReadSet` intersects
+    /// `touched_raw_keys` (guarding against stale concurrent `put_entry_at_seqs` using `seq`).
+    pub fn invalidate_store_change_at_seq(&self, seq: u64, touched_raw_keys: &[Vec<u8>]) -> usize {
+        if touched_raw_keys.is_empty() {
+            return 0;
+        }
+        if seq == 0 && self.dep_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
         let doomed: Vec<String> = {
             let mut st = self.deps.lock().unwrap();
+            if seq > 0 {
+                st.store_history.push_back((seq, touched_raw_keys.to_vec()));
+                while st.store_history.len() > MAX_STORE_HISTORY {
+                    if let Some((evicted_seq, _)) = st.store_history.pop_front() {
+                        st.store_min_history_seq = st.store_min_history_seq.max(evicted_seq);
+                    }
+                }
+            }
             if st.store_dep_entries.is_empty() {
                 return 0;
             }
             let mut evicted = Vec::new();
             for cache_key in &st.store_dep_entries {
-                if let Some((_, rs)) = st.entry_deps.get(cache_key)
+                if let Some((_, store_rseq, rs)) = st.entry_deps.get(cache_key)
+                    && (seq == 0 || *store_rseq == 0 || *store_rseq < seq)
                     && rs.intersects_store_keys(touched_raw_keys)
                 {
                     evicted.push(cache_key.clone());
@@ -435,7 +498,7 @@ impl ReadSetCache {
     }
 
     fn remove_deps_locked(st: &mut DepState, cache_key: &str) {
-        if let Some((_, old)) = st.entry_deps.remove(cache_key) {
+        if let Some((_, _, old)) = st.entry_deps.remove(cache_key) {
             for row in old.rows {
                 if let Some(set) = st.row_deps.get_mut(&row) {
                     set.remove(cache_key);
@@ -464,6 +527,7 @@ pub struct RequestStore {
     cache: Arc<ReadSetCache>,
     read_set: Option<Arc<Mutex<ReadSet>>>,
     read_seq: u64,
+    store_read_seq: u64,
 }
 
 impl RateLimiter for RequestStore {
@@ -488,8 +552,13 @@ impl ResponseCache for RequestStore {
             .as_ref()
             .map(|rs| rs.lock().unwrap().clone())
             .unwrap_or_default();
-        self.cache
-            .put_entry_at_seq(key.to_string(), value, deps, self.read_seq);
+        self.cache.put_entry_at_seqs(
+            key.to_string(),
+            value,
+            deps,
+            self.read_seq,
+            self.store_read_seq,
+        );
         Ok(())
     }
 }

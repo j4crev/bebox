@@ -237,7 +237,7 @@ async fn durable_journal_and_router_idempotency_survive_hard_crash_and_restart()
     let outbound = Arc::clone(&sim1.outbound);
     drop(sim1);
 
-    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 99, app_dir.clone(), sys_dir.clone(), Arc::clone(&clock), Arc::clone(&outbound))
+    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 99, app_dir.clone(), sys_dir.clone(), None, Arc::clone(&clock), Arc::clone(&outbound))
         .expect("SimBox restart after crash");
 
     // Attempt 2 on the restarted process:
@@ -265,7 +265,7 @@ async fn durable_journal_and_router_idempotency_survive_hard_crash_and_restart()
     // Router-level Idempotency-Key short-circuiting answers directly from SystemDb
     // WITHOUT invoking QuickJS or Wasm at all!
     drop(sim2);
-    let sim3 = SimBox::start_with_state(&src, "bebox.toml", 99, app_dir, sys_dir, clock, Arc::clone(&outbound))
+    let sim3 = SimBox::start_with_state(&src, "bebox.toml", 99, app_dir, sys_dir, None, clock, Arc::clone(&outbound))
         .expect("SimBox second restart");
 
     let short_circuited = sim3
@@ -311,7 +311,7 @@ async fn zero_redis_durable_rate_limit_and_instant_key_revocation() {
     let outbound = Arc::clone(&sim1.outbound);
     drop(sim1);
 
-    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 123, app_dir, sys_dir, clock, outbound)
+    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 123, app_dir, sys_dir, None, clock, outbound)
         .expect("SimBox restart");
 
     assert_eq!(

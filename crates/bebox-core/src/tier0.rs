@@ -837,7 +837,7 @@ fn pascal_case(s: &str) -> String {
 }
 
 fn sanitize_ident(s: &str) -> String {
-    let cleaned: String = s
+    let mut cleaned: String = s
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -847,10 +847,270 @@ fn sanitize_ident(s: &str) -> String {
             }
         })
         .collect();
+    if cleaned.is_empty() || cleaned.as_bytes()[0].is_ascii_digit() {
+        cleaned.insert(0, '_');
+    }
     match cleaned.as_str() {
-        "type" | "match" | "fn" | "mod" | "ref" | "move" | "gen" | "in" | "as" => {
+        "type" | "match" | "fn" | "mod" | "ref" | "move" | "gen" | "in" | "as" | "self"
+        | "Self" | "super" | "crate" | "let" | "pub" | "struct" | "enum" | "impl" | "for"
+        | "loop" | "while" | "if" | "else" | "return" | "break" | "continue" => {
             format!("r#{cleaned}")
         }
         _ => cleaned,
+    }
+}
+
+/// Returns `true` if `queries` contains statically prepared `[store.queries]` suitable
+/// for Tier 0 `boxc` static SQL handler fusion via `rodedb::QueryCodegenSpec`.
+#[cfg(feature = "store")]
+pub fn can_fuse_tier0_store(queries: &[crate::config::CompiledStoreQuery]) -> bool {
+    !queries.is_empty()
+}
+
+/// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_store.rs`)
+/// from statically verified `rodedb::QueryCodegenSpec` descriptors (`[store.queries]`):
+/// - Constant SQL strings (`<NAME>_SQL`) and offline physical plan summaries (`<NAME>_PLAN`).
+/// - Strongly typed `<PascalName>Row` structs derived from `BoundColumn` output metadata.
+/// - Typed `fn <name>(host: &dyn bebox_abi::BoxHost, ...)` wrappers accepting inferred
+///   parameter types (`QueryCodegenSpec::param_types`) and decoding rows directly.
+#[cfg(feature = "store")]
+pub fn generate_tier0_store_module(
+    queries: &[crate::config::CompiledStoreQuery],
+) -> Result<String, String> {
+    if queries.is_empty() {
+        return Err("no `[store.queries]` declared for Tier 0 SQL fusion".into());
+    }
+
+    let mut out = String::with_capacity(8192);
+    writeln!(
+        out,
+        "//! Auto-generated Tier 0 static `rodedb` SQL module synthesized by `boxc` from `rodedb::QueryCodegenSpec`.\n\
+         #![forbid(unsafe_code)]\n\
+         #![allow(dead_code, unused_variables, clippy::all)]\n\n\
+         use bebox_abi::BoxHost;\n\
+         use serde::{{Deserialize, Serialize}};\n\
+         use serde_json::{{Value, json}};\n"
+    )
+    .unwrap();
+
+    // Static catalog of fused query names + SQL lookup.
+    let names_csv = queries
+        .iter()
+        .map(|q| format!("{:?}", q.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        out,
+        "pub const FUSED_QUERY_NAMES: &[&str] = &[{names_csv}];\n"
+    )
+    .unwrap();
+
+    writeln!(
+        out,
+        "pub fn query_sql(name: &str) -> Option<&'static str> {{\n    match name {{"
+    )
+    .unwrap();
+    for q in queries {
+        let upper = sanitize_const_ident(&q.name);
+        writeln!(out, "        {:?} => Some({upper}_SQL),", q.name).unwrap();
+    }
+    writeln!(out, "        _ => None,\n    }}\n}}\n").unwrap();
+
+    for q in queries {
+        let spec = &q.codegen;
+        let upper = sanitize_const_ident(&q.name);
+        let fn_ident = sanitize_ident(&q.name.to_ascii_lowercase());
+        let row_ident = format!("{}Row", pascal_case(&q.name));
+
+        writeln!(
+            out,
+            "/// Offline physical plan: {}\n\
+             pub const {upper}_SQL: &str = {:?};\n\
+             pub const {upper}_PLAN: &str = {:?};\n\
+             pub const {upper}_HAS_UNINDEXED_SCAN: bool = {};\n",
+            spec.plan_summary.replace('\n', " "),
+            spec.sql,
+            spec.plan_summary,
+            spec.has_unindexed_scan,
+        )
+        .unwrap();
+
+        // Build parameter signature and encoding statements from `spec.param_types`.
+        let mut param_sig = String::from("host: &dyn BoxHost");
+        let mut param_exprs = Vec::with_capacity(spec.param_types.len());
+        for (idx, pty) in spec.param_types.iter().enumerate() {
+            let pname = format!("p{}", idx + 1);
+            let (rust_ty, encode_expr) = store_param_type_and_expr(*pty, &pname);
+            write!(param_sig, ", {pname}: {rust_ty}").unwrap();
+            param_exprs.push(encode_expr);
+        }
+        let params_vec_literal = format!("vec![{}]", param_exprs.join(", "));
+
+        if spec.output_columns.is_empty() {
+            // DML statement without RETURNING: emit typed `store_exec` wrapper returning affected rows.
+            writeln!(
+                out,
+                "pub fn {fn_ident}({param_sig}) -> Result<u64, String> {{\n\
+                     let params: Vec<Value> = {params_vec_literal};\n\
+                     let res = host.store_exec({upper}_SQL, &params)?;\n\
+                     Ok(res.get(\"rows_affected\").and_then(Value::as_u64).unwrap_or(0))\n\
+                 }}\n"
+            )
+            .unwrap();
+            continue;
+        }
+
+        // SELECT / DML RETURNING: emit strongly typed Row struct + decoder + query wrapper.
+        let mut used_fields = BTreeSet::new();
+        let mut col_fields: Vec<(String, &rodedb::BoundColumn)> =
+            Vec::with_capacity(spec.output_columns.len());
+        for (idx, col) in spec.output_columns.iter().enumerate() {
+            let mut field = sanitize_ident(&col.name);
+            if field.is_empty() || field == "_" {
+                field = format!("col_{idx}");
+            }
+            if !used_fields.insert(field.clone()) {
+                field = format!("{field}_{idx}");
+                used_fields.insert(field.clone());
+            }
+            col_fields.push((field, col));
+        }
+
+        writeln!(
+            out,
+            "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\n\
+             pub struct {row_ident} {{"
+        )
+        .unwrap();
+        for (field, col) in &col_fields {
+            let base = store_col_rust_type(col.col_type);
+            if col.nullable {
+                writeln!(out, "    pub {field}: Option<{base}>,").unwrap();
+            } else {
+                writeln!(out, "    pub {field}: {base},").unwrap();
+            }
+        }
+        writeln!(out, "}}\n").unwrap();
+
+        writeln!(
+            out,
+            "impl {row_ident} {{\n\
+                 pub fn from_json_row(row: &Value) -> Result<Self, String> {{\n\
+                     let obj = row.as_object().ok_or_else(|| \"expected JSON object row\".to_string())?;\n\
+                     Ok(Self {{"
+        )
+        .unwrap();
+        for (field, col) in &col_fields {
+            let decode_expr = store_col_decode_expr(&col.name, col.col_type, col.nullable);
+            writeln!(out, "            {field}: {decode_expr},").unwrap();
+        }
+        writeln!(out, "        }})\n    }}\n}}\n").unwrap();
+
+        writeln!(
+            out,
+            "pub fn {fn_ident}({param_sig}) -> Result<Vec<{row_ident}>, String> {{\n\
+                 let params: Vec<Value> = {params_vec_literal};\n\
+                 let res = host.store_query({upper}_SQL, &params)?;\n\
+                 let rows = res\n\
+                     .get(\"rows\")\n\
+                     .and_then(Value::as_array)\n\
+                     .ok_or_else(|| \"missing `rows` array in store_query response\".to_string())?;\n\
+                 let mut out = Vec::with_capacity(rows.len());\n\
+                 for r in rows {{\n\
+                     out.push({row_ident}::from_json_row(r)?);\n\
+                 }}\n\
+                 Ok(out)\n\
+             }}\n"
+        )
+        .unwrap();
+    }
+
+    Ok(out)
+}
+
+#[cfg(feature = "store")]
+fn sanitize_const_ident(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        out.insert_str(0, "Q_");
+    }
+    out
+}
+
+#[cfg(feature = "store")]
+fn store_param_type_and_expr(
+    ty: Option<rodedb::ColumnType>,
+    pname: &str,
+) -> (&'static str, String) {
+    match ty {
+        Some(rodedb::ColumnType::Bool) => ("bool", format!("json!({pname})")),
+        Some(rodedb::ColumnType::Int) | Some(rodedb::ColumnType::Timestamp) => {
+            ("i64", format!("json!({pname})"))
+        }
+        Some(rodedb::ColumnType::UInt) => ("u64", format!("json!({pname})")),
+        Some(rodedb::ColumnType::Float) => ("f64", format!("json!({pname})")),
+        Some(rodedb::ColumnType::Text) => ("&str", format!("json!({pname})")),
+        Some(rodedb::ColumnType::Bytes) => ("&[u8]", format!("json!({pname})")),
+        Some(rodedb::ColumnType::Json) | None => ("&Value", format!("{pname}.clone()")),
+    }
+}
+
+#[cfg(feature = "store")]
+fn store_col_rust_type(ty: Option<rodedb::ColumnType>) -> &'static str {
+    match ty {
+        Some(rodedb::ColumnType::Bool) => "bool",
+        Some(rodedb::ColumnType::Int) | Some(rodedb::ColumnType::Timestamp) => "i64",
+        Some(rodedb::ColumnType::UInt) => "u64",
+        Some(rodedb::ColumnType::Float) => "f64",
+        Some(rodedb::ColumnType::Text) => "String",
+        Some(rodedb::ColumnType::Bytes) => "Vec<u8>",
+        Some(rodedb::ColumnType::Json) | None => "Value",
+    }
+}
+
+#[cfg(feature = "store")]
+fn store_col_decode_expr(
+    col_name: &str,
+    ty: Option<rodedb::ColumnType>,
+    nullable: bool,
+) -> String {
+    let parse_non_null = match ty {
+        Some(rodedb::ColumnType::Bool) => {
+            format!("v.as_bool().ok_or_else(|| format!(\"column `{col_name}` expected bool\"))?")
+        }
+        Some(rodedb::ColumnType::Int) | Some(rodedb::ColumnType::Timestamp) => {
+            format!("v.as_i64().ok_or_else(|| format!(\"column `{col_name}` expected i64\"))?")
+        }
+        Some(rodedb::ColumnType::UInt) => {
+            format!("v.as_u64().ok_or_else(|| format!(\"column `{col_name}` expected u64\"))?")
+        }
+        Some(rodedb::ColumnType::Float) => {
+            format!("v.as_f64().ok_or_else(|| format!(\"column `{col_name}` expected f64\"))?")
+        }
+        Some(rodedb::ColumnType::Text) => format!(
+            "v.as_str().map(ToString::to_string).ok_or_else(|| format!(\"column `{col_name}` expected string\"))?"
+        ),
+        Some(rodedb::ColumnType::Bytes) => format!(
+            "v.as_array().and_then(|a| a.iter().map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok())).collect::<Option<Vec<u8>>>()).ok_or_else(|| format!(\"column `{col_name}` expected byte array\"))?"
+        ),
+        Some(rodedb::ColumnType::Json) | None => "v.clone()".to_string(),
+    };
+    if nullable {
+        format!(
+            "match obj.get({col_name:?}) {{ None | Some(Value::Null) => None, Some(v) => Some({parse_non_null}) }}"
+        )
+    } else {
+        format!(
+            "{{ let v = obj.get({col_name:?}).ok_or_else(|| format!(\"missing column `{col_name}`\"))?; {parse_non_null} }}"
+        )
     }
 }

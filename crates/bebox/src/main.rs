@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use bebox_abi::{Cartridge, CartridgeOp};
-use bebox_core::config::{FsSource, compile_project, pack_cartridge};
+use bebox_core::config::{
+    FsSource, compile_project, format_plan_warning, pack_cartridge, render_store_plan,
+};
 use bebox_core::{BuildOptimizers, generate_container_image, generate_native_crate};
 use bebox_runtime::wasm::{WasmHandlerConfig, precompile_wasm};
 use bebox_runtime::{BoxClock, SystemClock, build_https_client, open_and_serve};
@@ -126,8 +128,22 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::Check => match compile_project(&source, &cli.config) {
             Ok(compiled) => {
+                let store_summary = match (&compiled.store_config, &compiled.store_catalog) {
+                    (Some(scfg), Some(cat)) => {
+                        let idx_count: usize =
+                            cat.tables.values().map(|t| t.indexes.len()).sum();
+                        format!(
+                            "{} tables / {} indexes / {} projections / {} queries",
+                            cat.tables.len(),
+                            idx_count,
+                            scfg.projections.len(),
+                            compiled.store_queries.len(),
+                        )
+                    }
+                    _ => "none".to_string(),
+                };
                 println!(
-                    "OK: `{}` v{} — {} routes, {} streams, cluster={}, db={}",
+                    "OK: `{}` v{} — {} routes, {} streams, cluster={}, db={}, store={}",
                     compiled.app.name,
                     compiled.app.version,
                     compiled.unsworn_project.routes.len(),
@@ -145,8 +161,14 @@ async fn main() -> ExitCode {
                             s.tables.len(),
                             s.commands.len()
                         ))
-                        .unwrap_or_else(|| "none".to_string())
+                        .unwrap_or_else(|| "none".to_string()),
+                    store_summary,
                 );
+                for q in &compiled.store_queries {
+                    for w in &q.warnings {
+                        eprintln!("warning: [store.queries.{}]: {}", q.name, format_plan_warning(w));
+                    }
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -171,10 +193,17 @@ async fn main() -> ExitCode {
                         println!("  command {} (tag={})", c.name, c.tag);
                     }
                 }
+                if let Some(store_plan) = render_store_plan(&compiled) {
+                    print!("{store_plan}");
+                }
                 if !compiled.streams.is_empty() {
                     println!("=== reactive [[stream]] SSE ===");
                     for s in &compiled.streams {
-                        println!("  SSE {} -> table `{}`", s.path, s.table);
+                        if let Some(ref stbl) = s.store_table {
+                            println!("  SSE {} -> store_table `{stbl}` (rodedb)", s.path);
+                        } else {
+                            println!("  SSE {} -> table `{}` (dimedb)", s.path, s.table);
+                        }
                     }
                 }
                 ExitCode::SUCCESS
@@ -284,13 +313,15 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 println!(
-                    "Built slim standalone binary `{}` (profile={}, features={:?}, precompiled_ts={}, aot_wasm={}, native_handlers={}, cartridge={} bytes) -> {}",
+                    "Built slim standalone binary `{}` (profile={}, features={:?}, precompiled_ts={}, aot_wasm={}, native_handlers={}, tier0_db={}, tier0_store_queries={}, cartridge={} bytes) -> {}",
                     generated.app_name,
                     profile_dir,
                     generated.enabled_features,
                     generated.precompiled_ts_count,
                     generated.precompiled_wasm_count,
                     generated.native_handlers.len(),
+                    generated.tier0_fused,
+                    generated.tier0_store_queries,
                     generated.embedded_cartridge_bytes,
                     final_out.display()
                 );

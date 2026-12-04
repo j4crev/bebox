@@ -1,0 +1,104 @@
+[app]
+name = "commerce-store"
+version = 1
+
+[server]
+listen = "127.0.0.1:8080"
+
+[auth.api_key]
+type = "api_key"
+header = "x-api-key"
+keys = ["dev-key"]
+
+# Hot in-memory ledger for atomic account balances & deterministic invariants (`dimedb`).
+[db]
+dir = "data/dimedb"
+preset = "ledger"
+
+# Disk-paged relational SQL + BM25 full-text + Int8 vector database (`rodedb`).
+[store]
+dir = "data/rodedb"
+memory_limit_mb = 64
+schema = "schema.sql"
+
+# Live transactional projection: dimedb.accounts -> rodedb.account_views (with backfill & lag recovery).
+[[store.projection]]
+from_db_table = "accounts"
+into_table = "account_views"
+key_column = "id"
+row_column = "data"
+
+# Statically type-checked & index-analyzed offline by `bebox check` / `bebox plan`
+# (and fused into strongly typed Rust by `boxc`!).
+[store.queries]
+get_product = "SELECT id, category, title, description, price_cents FROM products WHERE id = $1"
+orders_for_account = "SELECT id, product_id, total_cents FROM orders WHERE account_id = $1 ORDER BY id"
+search_products_bm25 = "SELECT id, title, price_cents, BM25(description, $1) AS score FROM products WHERE description MATCH $1 ORDER BY score DESC LIMIT 10"
+search_products_vector = "SELECT id, title, price_cents, DISTANCE(embedding, $1) AS dist FROM products WHERE category = $2 AND embedding NEAR $1 LIMIT 5"
+
+# Reactive SSE stream fed directly by rodedb's live change feed (supports `?key=<order_id>`).
+[[stream]]
+path = "/events/orders"
+auth = "api_key"
+store_table = "orders"
+key_query = "key"
+
+[[route]]
+path = "/health"
+method = "GET"
+auth = "none"
+respond = { status = 200, json = { ok = true, engines = ["dimedb", "rodedb"] } }
+
+[[route]]
+path = "/accounts"
+method = "POST"
+auth = "api_key"
+handler = "handlers/shop.ts#createAccount"
+
+[[route]]
+path = "/accounts/{id}/view"
+method = "GET"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+handler = "handlers/shop.ts#getAccountView"
+
+[[route]]
+path = "/products"
+method = "POST"
+auth = "api_key"
+handler = "handlers/shop.ts#createProduct"
+
+[[route]]
+path = "/products/{id}"
+method = "GET"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+# Surgically invalidated by `rodedb`'s ReadSet the instant product `{id}` mutates!
+cache = { ttl = "60s", vary = ["x-api-key"] }
+handler = "handlers/shop.ts#getProduct"
+
+[[route]]
+path = "/products/search/text"
+method = "POST"
+auth = "api_key"
+handler = "handlers/shop.ts#searchBm25"
+
+[[route]]
+path = "/products/search/vector"
+method = "POST"
+auth = "api_key"
+handler = "handlers/shop.ts#searchVector"
+
+[[route]]
+path = "/checkout"
+method = "POST"
+auth = "api_key"
+handler = "handlers/shop.ts#checkout"
+
+[[route]]
+path = "/accounts/{id}/orders"
+method = "GET"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+cache = { ttl = "60s", vary = ["x-api-key"] }
+handler = "handlers/shop.ts#listOrders"

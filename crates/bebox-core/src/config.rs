@@ -95,6 +95,21 @@ pub struct StoreConfig {
     /// Declarative `dimedb` → `rodedb` live projections (`[[store.projection]]`).
     #[serde(default, alias = "projection")]
     pub projections: Vec<StoreProjectionConfig>,
+    /// Optional named static SQL queries (`[store.queries]`) statically bound,
+    /// type-checked, and index-analyzed offline by `bebox check` / `bebox plan`.
+    #[serde(default)]
+    pub queries: BTreeMap<String, String>,
+}
+
+/// Statically verified `[store.queries]` entry prepared offline via `rodedb::prepare_query`.
+#[cfg(feature = "store")]
+#[derive(Debug, Clone)]
+pub struct CompiledStoreQuery {
+    pub name: String,
+    pub sql: String,
+    pub plan_summary: String,
+    pub warnings: Vec<rodedb::PlanWarning>,
+    pub codegen: rodedb::QueryCodegenSpec,
 }
 
 fn default_store_dir() -> String {
@@ -177,6 +192,9 @@ pub struct ClusterConfig {
     /// Automatically forward admin deploys and writes from followers to the Raft leader.
     #[serde(default = "default_true")]
     pub forward_to_leader: bool,
+    /// Optional Raft log compaction threshold (committed entries before compaction; default 1024).
+    #[serde(default)]
+    pub compact_threshold: Option<u64>,
     #[serde(default)]
     pub peers: Vec<ClusterPeer>,
 }
@@ -285,6 +303,10 @@ pub struct CompiledBebox {
     pub db_rules_wasm: Option<Vec<u8>>,
     pub store_config: Option<StoreConfig>,
     pub store_schema_sql: Option<String>,
+    #[cfg(feature = "store")]
+    pub store_catalog: Option<rodedb::Catalog>,
+    #[cfg(feature = "store")]
+    pub store_queries: Vec<CompiledStoreQuery>,
     pub streams: Vec<StreamRoute>,
     pub diagnostics: Vec<unsworn_core::Diagnostic>,
 }
@@ -681,8 +703,11 @@ fn compile_project_inner(
         },
     };
 
-    // 1b. Extract `[store]` (`rodedb` general-purpose store) and validate its SQL schema offline!
-    let (store_config, store_schema_sql) = match table.remove("store") {
+    // 1b. Extract `[store]` (`rodedb` general-purpose store) and validate its SQL schema
+    //     and any declared `[store.queries]` offline!
+    #[cfg(feature = "store")]
+    let (store_config, store_schema_sql, store_catalog, store_queries) = match table.remove("store")
+    {
         Some(v) => {
             let cfg: StoreConfig = v
                 .try_into()
@@ -697,15 +722,46 @@ fn compile_project_inner(
             } else {
                 None
             };
-            if let Some(ref sql) = schema_sql {
-                // Static build-time schema verification via `rodedb::catalog_from_sql`!
-                rodedb::catalog_from_sql(sql)
-                    .map_err(|e| format!("invalid `[store]` SQL schema: {e}"))?;
+            let catalog = match &schema_sql {
+                Some(sql) => Some(
+                    // Static build-time schema verification via `rodedb::catalog_from_sql`!
+                    rodedb::catalog_from_sql(sql)
+                        .map_err(|e| format!("invalid `[store]` SQL schema: {e}"))?,
+                ),
+                None => Some(rodedb::Catalog::new()),
+            };
+            let mut compiled_queries = Vec::with_capacity(cfg.queries.len());
+            if let Some(ref cat) = catalog {
+                for (qname, qsql) in &cfg.queries {
+                    let prepared = rodedb::prepare_query(cat, qsql).map_err(|e| {
+                        format!("invalid `[store.queries.{qname}]`: {e}")
+                    })?;
+                    let codegen = prepared.codegen_spec();
+                    compiled_queries.push(CompiledStoreQuery {
+                        name: qname.clone(),
+                        sql: qsql.clone(),
+                        plan_summary: prepared.plan_summary,
+                        warnings: prepared.warnings,
+                        codegen,
+                    });
+                }
             }
-            (Some(cfg), schema_sql)
+            (Some(cfg), schema_sql, catalog, compiled_queries)
         }
-        None => (None, None),
+        None => (None, None, None, Vec::new()),
     };
+
+    #[cfg(not(feature = "store"))]
+    let (store_config, store_schema_sql): (Option<StoreConfig>, Option<String>) =
+        match table.remove("store") {
+            Some(_) => {
+                return Err(
+                    "project configures `[store]` (`rodedb`), but this binary was compiled without the `store` Cargo feature"
+                        .to_string(),
+                );
+            }
+            None => (None, None),
+        };
 
     // 2. Extract `[[stream]]`, `[admin]`, and `[cluster]`
     let streams: Vec<StreamRoute> = match table.remove("stream") {
@@ -805,6 +861,91 @@ fn compile_project_inner(
         }
         None => (None, None, None, None),
     };
+
+    // 3b. Cross-validate `[[store.projection]]` and `[[stream]]` against `[db]` and `[store]` schemas!
+    if let Some(ref scfg) = store_config {
+        for proj in &scfg.projections {
+            let Some(ref dbs) = db_schema else {
+                return Err(format!(
+                    "`[[store.projection]]` from `{}` requires `[db]` to be configured in bebox.toml",
+                    proj.from_db_table
+                ));
+            };
+            if !dbs
+                .tables
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(&proj.from_db_table))
+            {
+                return Err(format!(
+                    "`[[store.projection]]` references unknown `[db]` table `{}`",
+                    proj.from_db_table
+                ));
+            }
+            #[cfg(feature = "store")]
+            if let Some(ref cat) = store_catalog {
+                let target_tbl = cat.table(&proj.into_table).map_err(|_| {
+                    format!(
+                        "`[[store.projection]]` references unknown `[store]` table `{}`",
+                        proj.into_table
+                    )
+                })?;
+                if target_tbl.column_index(&proj.key_column).is_none() {
+                    return Err(format!(
+                        "`[[store.projection]]` references unknown `key_column` `{}` on `[store]` table `{}`",
+                        proj.key_column, proj.into_table
+                    ));
+                }
+                if target_tbl.column_index(&proj.row_column).is_none() {
+                    return Err(format!(
+                        "`[[store.projection]]` references unknown `row_column` `{}` on `[store]` table `{}`",
+                        proj.row_column, proj.into_table
+                    ));
+                }
+            }
+        }
+    }
+
+    for stream in &streams {
+        if let Some(ref stbl) = stream.store_table {
+            #[cfg(feature = "store")]
+            {
+                let Some(ref cat) = store_catalog else {
+                    return Err(format!(
+                        "`[[stream]]` `{}` sets `store_table = \"{stbl}\"`, but `[store]` is not configured",
+                        stream.path
+                    ));
+                };
+                if stbl != "*" && cat.table(stbl).is_err() {
+                    return Err(format!(
+                        "`[[stream]]` `{}` references unknown `[store]` table `{stbl}`",
+                        stream.path
+                    ));
+                }
+            }
+            #[cfg(not(feature = "store"))]
+            return Err(format!(
+                "`[[stream]]` `{}` sets `store_table = \"{stbl}\"`, but `[store]` is not enabled in this build",
+                stream.path
+            ));
+        } else if !stream.table.is_empty() && stream.table != "*" {
+            let Some(ref dbs) = db_schema else {
+                return Err(format!(
+                    "`[[stream]]` `{}` references `[db]` table `{}`, but `[db]` is not configured",
+                    stream.path, stream.table
+                ));
+            };
+            if !dbs
+                .tables
+                .iter()
+                .any(|t| t.name.eq_ignore_ascii_case(&stream.table))
+            {
+                return Err(format!(
+                    "`[[stream]]` `{}` references unknown `[db]` table `{}`",
+                    stream.path, stream.table
+                ));
+            }
+        }
+    }
 
     // 4. Inject virtual in-process runtimes for `.wasm` and `.js` so `unsworn-core`
     //    accepts in-process polyglot handler references cleanly.
@@ -938,6 +1079,10 @@ fn compile_project_inner(
         db_rules_wasm,
         store_config,
         store_schema_sql,
+        #[cfg(feature = "store")]
+        store_catalog,
+        #[cfg(feature = "store")]
+        store_queries,
         streams,
         diagnostics: compiled.diagnostics,
     })
@@ -964,6 +1109,143 @@ pub fn check_plan_safety(
         ));
     }
     Ok((looser, opened, rendered))
+}
+
+/// Checks `[store]` (`rodedb`) schema evolution safety between `old_catalog` and
+/// `new_catalog` via `rodedb::diff_catalogs`. Rejects any `DiffSeverity::Breaking`
+/// change (dropped table/column, changed primary key, narrowed column type/nullability,
+/// or non-null column without a default) unless `allow_breaking` is true.
+#[cfg(feature = "store")]
+pub fn check_store_schema_safety(
+    old_catalog: Option<&rodedb::Catalog>,
+    new_catalog: Option<&rodedb::Catalog>,
+    allow_breaking: bool,
+) -> Result<Vec<rodedb::SchemaDiffEntry>, String> {
+    let Some(old_cat) = old_catalog else {
+        return Ok(Vec::new());
+    };
+    let diffs = match new_catalog {
+        Some(new_cat) => rodedb::diff_catalogs(old_cat, new_cat),
+        None => old_cat
+            .tables
+            .keys()
+            .map(|t| rodedb::SchemaDiffEntry {
+                severity: rodedb::DiffSeverity::Breaking,
+                table: t.clone(),
+                description: format!("`[store]` removed (drops table `{t}`)"),
+            })
+            .collect(),
+    };
+    let breaking: Vec<&rodedb::SchemaDiffEntry> = diffs
+        .iter()
+        .filter(|d| d.severity == rodedb::DiffSeverity::Breaking)
+        .collect();
+    if !breaking.is_empty() && !allow_breaking {
+        let lines: Vec<String> = breaking
+            .iter()
+            .map(|d| format!("  - [BREAKING] {}: {}", d.table, d.description))
+            .collect();
+        return Err(format!(
+            "deploy rejected by rodedb schema safety gate ({} breaking DDL change(s)); pass --allow-looser to override:\n{}",
+            breaking.len(),
+            lines.join("\n")
+        ));
+    }
+    Ok(diffs)
+}
+
+/// Formats one `rodedb::PlanWarning` into a human-readable diagnostic string.
+#[cfg(feature = "store")]
+pub fn format_plan_warning(w: &rodedb::PlanWarning) -> String {
+    match w {
+        rodedb::PlanWarning::UnindexedFullScan { table, reason } => {
+            format!("unindexed full-table scan on `{table}` ({reason})")
+        }
+        rodedb::PlanWarning::UnindexedJoin { left, right } => {
+            format!("unindexed join between `{left}` and `{right}`")
+        }
+    }
+}
+
+/// Renders the `rodedb` `[store]` section (tables, columns, indexes, projections,
+/// and statically verified `[store.queries]` physical plans & warnings) for `bebox plan`.
+#[cfg(feature = "store")]
+pub fn render_store_plan(compiled: &CompiledBebox) -> Option<String> {
+    let scfg = compiled.store_config.as_ref()?;
+    let mut out = String::new();
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "=== rodedb [store] schema (dir={}, memory_limit={}MiB) ===",
+        scfg.dir, scfg.memory_limit_mb
+    );
+    if let Some(ref cat) = compiled.store_catalog {
+        for table in cat.tables.values() {
+            let pk_cols: Vec<&str> = table
+                .primary_key
+                .iter()
+                .map(|pk| table.columns[pk.col_idx].name.as_str())
+                .collect();
+            let cols: Vec<String> = table
+                .columns
+                .iter()
+                .map(|c| {
+                    let null_str = if c.nullable { "?" } else { "" };
+                    format!("{}:{:?}{null_str}", c.name, c.col_type)
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "  table {} (pk=[{}], epoch={}) [{}]",
+                table.name,
+                pk_cols.join(", "),
+                table.schema_epoch,
+                cols.join(", ")
+            );
+            for idx in &table.indexes {
+                let idx_cols: Vec<String> = idx
+                    .columns
+                    .iter()
+                    .map(|ic| format!("{} {:?}", table.columns[ic.col_idx].name, ic.dir))
+                    .collect();
+                let kind_str = match idx.kind {
+                    rodedb::IndexKind::BTree { unique: true } => "UNIQUE BTREE".to_string(),
+                    rodedb::IndexKind::BTree { unique: false } => "BTREE".to_string(),
+                    rodedb::IndexKind::FullText => "FULLTEXT (BM25)".to_string(),
+                    rodedb::IndexKind::Vector { dim, metric } => {
+                        format!("VECTOR(dim={dim}, metric={metric:?})")
+                    }
+                };
+                let _ = writeln!(
+                    out,
+                    "    index {} [{}] on ({})",
+                    idx.name,
+                    kind_str,
+                    idx_cols.join(", ")
+                );
+            }
+        }
+    }
+    if !scfg.projections.is_empty() {
+        let _ = writeln!(out, "=== [[store.projection]] (dimedb -> rodedb) ===");
+        for p in &scfg.projections {
+            let _ = writeln!(
+                out,
+                "  dimedb.{} -> rodedb.{} (key={}, row={})",
+                p.from_db_table, p.into_table, p.key_column, p.row_column
+            );
+        }
+    }
+    if !compiled.store_queries.is_empty() {
+        let _ = writeln!(out, "=== [store.queries] static plans ===");
+        for q in &compiled.store_queries {
+            let _ = writeln!(out, "  query {} -> {}", q.name, q.plan_summary);
+            for w in &q.warnings {
+                let _ = writeln!(out, "    WARNING: {}", format_plan_warning(w));
+            }
+        }
+    }
+    Some(out)
 }
 
 fn resolve_env_template(

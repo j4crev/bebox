@@ -15,6 +15,8 @@ use unsworn_core::project::Action;
 
 use crate::config::{ProjectSource, compile_project_symbolic, pack_cartridge};
 use crate::tier0::{can_fuse_tier0, generate_tier0_db_module};
+#[cfg(feature = "store")]
+use crate::tier0::{can_fuse_tier0_store, generate_tier0_store_module};
 
 /// Optional build-time asset optimizers supplied by the `bebox` CLI so `boxc`
 /// strips TypeScript (`oxc`) and AOT-compiles Wasm (`cranelift`) at build time
@@ -37,6 +39,7 @@ pub struct GeneratedNativeBuild {
     pub precompiled_ts_count: usize,
     pub precompiled_wasm_count: usize,
     pub tier0_fused: bool,
+    pub tier0_store_queries: usize,
 }
 
 /// Generates a slim, self-contained Rust crate at `build_dir` for `bebox build --target native`.
@@ -144,6 +147,9 @@ pub fn generate_native_crate(
     if compiled.tls.is_some() {
         enabled_features.push("tls".to_string());
     }
+    if compiled.store_config.is_some() {
+        enabled_features.push("store".to_string());
+    }
 
     // Prepare output directories.
     let src_dir = build_dir.join("src");
@@ -202,11 +208,14 @@ pub fn generate_native_crate(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let core_feature_list = if compiled.cluster.is_some() {
-        "\"cluster\""
-    } else {
-        ""
-    };
+    let mut core_features: Vec<&str> = Vec::new();
+    if compiled.cluster.is_some() {
+        core_features.push("\"cluster\"");
+    }
+    if compiled.store_config.is_some() {
+        core_features.push("\"store\"");
+    }
+    let core_feature_list = core_features.join(", ");
 
     // Tier 0 fusion: when `[db]` uses declarative rules/presets, compile the schema
     // straight into native Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>`.
@@ -220,11 +229,27 @@ pub fn generate_native_crate(
         tier0_fused = true;
     }
 
-    let tier0_mod_decl = if tier0_fused {
-        "pub mod tier0_db;\n"
+    // Tier 0 static SQL fusion: when `[store.queries]` is declared, synthesize strongly typed
+    // row structs and parameter-typed query wrappers straight from `rodedb::QueryCodegenSpec`.
+    #[cfg(feature = "store")]
+    let tier0_store_queries = if can_fuse_tier0_store(&compiled.store_queries) {
+        let tier0_store_src = generate_tier0_store_module(&compiled.store_queries)?;
+        std::fs::write(src_dir.join("tier0_store.rs"), tier0_store_src)
+            .map_err(|e| format!("failed to write tier0_store.rs: {e}"))?;
+        compiled.store_queries.len()
     } else {
-        ""
+        0usize
     };
+    #[cfg(not(feature = "store"))]
+    let tier0_store_queries = 0usize;
+
+    let mut tier0_mod_decl = String::new();
+    if tier0_fused {
+        tier0_mod_decl.push_str("pub mod tier0_db;\n");
+    }
+    if tier0_store_queries > 0 {
+        tier0_mod_decl.push_str("pub mod tier0_store;\n");
+    }
     let open_snippet = if compiled.cluster.is_some() {
         r#"    let compiled_cfg = bebox_core::compile_project(&source, "bebox.toml")?;
     let (engine, cluster) = match &compiled_cfg.cluster {
@@ -233,6 +258,7 @@ pub fn generate_native_crate(
                 .db_config
                 .as_ref()
                 .map(|c| c.dir.as_str())
+                .or_else(|| compiled_cfg.store_config.as_ref().map(|c| c.dir.as_str()))
                 .unwrap_or("data");
             let raft_base = std::path::Path::new(base).join("__bebox_cluster");
             let (eng, node) = bebox_runtime::BeboxClusterNode::start_node(
@@ -326,6 +352,10 @@ pub fn generate_native_crate(
              serde = {{ version = \"1.0.229\", features = [\"derive\"] }}\n\
              serde_json = \"1.0.154\"\n"
         )
+    } else if tier0_store_queries > 0 {
+        "serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
+         serde_json = \"1.0.154\"\n"
+            .to_string()
     } else {
         String::new()
     };
@@ -473,6 +503,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
         precompiled_ts_count,
         precompiled_wasm_count,
         tier0_fused,
+        tier0_store_queries,
     })
 }
 

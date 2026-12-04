@@ -289,6 +289,19 @@ pub trait BoxHost: Send + Sync {
     fn store_tx_rollback(&self, _tx_id: u64) -> Result<(), String> {
         Err("no [store] configured in bebox.toml".to_string())
     }
+    /// Single-Cluster Mode atomic multi-engine commit: executes a `dimedb` command
+    /// and, if accepted, commits BOTH the `dimedb` mutation AND a `rodedb` SQL
+    /// mutation atomically inside one Raft log entry (or atomically in single-node mode).
+    fn multi_commit(
+        &self,
+        _db_command: &str,
+        _request_id: u128,
+        _db_args: &Value,
+        _store_sql: &str,
+        _store_params: &[Value],
+    ) -> Result<Value, String> {
+        Err("multi_commit requires both [db] and [store] configured in bebox.toml".to_string())
+    }
 
     fn fetch(&self, req: OutboundRequest) -> Result<OutboundResponse, String>;
     fn call_fn(&self, name: &str, args: &Value) -> Result<Value, String>;
@@ -501,6 +514,30 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
                 .ok_or_else(|| "store.tx.rollback requires integer `tx_id`".to_string())?;
             host.store_tx_rollback(tx_id)?;
             Ok(Value::Bool(true))
+        }
+        "multi_commit" => {
+            let db_command = arg
+                .get("db_command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "multi_commit requires string `db_command`".to_string())?;
+            let request_id = parse_u128_id(
+                arg.get("request_id")
+                    .ok_or_else(|| "multi_commit requires `request_id`".to_string())?,
+            )?;
+            let db_args = arg
+                .get("db_args")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new()));
+            let store_sql = arg
+                .get("store_sql")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "multi_commit requires string `store_sql`".to_string())?;
+            let store_params: Vec<Value> = arg
+                .get("store_params")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            host.multi_commit(db_command, request_id, &db_args, store_sql, &store_params)
         }
         "fetch" => {
             let req: OutboundRequest =

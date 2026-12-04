@@ -7,7 +7,7 @@
 //! - Zero Node/Bun/Wasm external runtimes for in-process Tier 0, Tier 1A (`.wasm`), and Tier 1B (`.ts`/`.js`).
 //! - Automatic `boxc` multi-stage build when Tier 2 native Rust (`.rs`) handlers are present.
 //! - Automatic Python / Bun / Node / Go stages only when Tier 3 `[workers.<name>]` need them.
-//! - Root-owned `/app` + non-root `bebox` user (`uid 10001`) + writable `[db].dir` & `/data` volume.
+//! - Root-owned `/app` + non-root `bebox` user (`uid 10001`) + writable `[db].dir`, `[store].dir` & `/data` volume.
 //! - `BEBOX_CONTAINER=1` for automatic `0.0.0.0:${PORT:-8080}` binding on Railway/Render/Cloud Run.
 
 use std::collections::BTreeSet;
@@ -54,6 +54,7 @@ pub struct GeneratedContainerImage {
     pub unknown_workers: Vec<(String, String)>,
     pub required_env_vars: Vec<String>,
     pub db_dir: String,
+    pub store_dir: Option<String>,
 }
 
 /// Generates `<out_dir>/Dockerfile` and `<out_dir>/Dockerfile.dockerignore` for `source`.
@@ -129,12 +130,13 @@ pub fn generate_container_image(
     // 3. Collect all `{env.NAME}` placeholders referenced in `bebox.toml`.
     let required_env_vars = extract_env_vars(&raw_toml);
 
-    // 4. Determine writable database directory inside `/app` + `/data` volume mount.
+    // 4. Determine writable database/store directories inside `/app` + `/data` volume mount.
     let db_dir = compiled
         .db_config
         .as_ref()
         .map(|d| d.dir.clone())
         .unwrap_or_else(|| "data".to_string());
+    let store_dir = compiled.store_config.as_ref().map(|s| s.dir.clone());
     let bin_name = sanitize_bin_name(&compiled.app.name);
 
     let dockerfile = render_dockerfile(
@@ -148,11 +150,12 @@ pub fn generate_container_image(
         &unknown_workers,
         &required_env_vars,
         &db_dir,
+        store_dir.as_deref(),
         source,
     );
 
     let shown_out = out_dir.to_string_lossy().replace('\\', "/");
-    let dockerignore = render_dockerignore(&shown_out, &db_dir);
+    let dockerignore = render_dockerignore(&shown_out, &db_dir, store_dir.as_deref());
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
@@ -179,6 +182,7 @@ pub fn generate_container_image(
         unknown_workers,
         required_env_vars,
         db_dir,
+        store_dir,
     })
 }
 
@@ -279,6 +283,7 @@ fn render_dockerfile(
     unknown_workers: &[(String, String)],
     required_env_vars: &[String],
     db_dir: &str,
+    store_dir: Option<&str>,
     source: &dyn ProjectSource,
 ) -> String {
     let mut out = format!(
@@ -394,19 +399,38 @@ fn render_dockerfile(
         }
     }
 
-    let app_db_path = if db_dir.starts_with('/') {
-        db_dir.to_string()
-    } else {
-        format!("/app/{}", db_dir.trim_start_matches("./"))
+    let to_app_path = |dir: &str| {
+        if dir.starts_with('/') {
+            dir.to_string()
+        } else {
+            format!("/app/{}", dir.trim_start_matches("./"))
+        }
     };
+    let app_db_path = to_app_path(db_dir);
+    let mut writable_dirs: Vec<String> = vec!["/data".to_string(), "/app/data".to_string()];
+    if !writable_dirs.contains(&app_db_path) {
+        writable_dirs.push(app_db_path.clone());
+    }
+    if let Some(sdir) = store_dir {
+        let app_store_path = to_app_path(sdir);
+        if !writable_dirs.contains(&app_store_path) {
+            writable_dirs.push(app_store_path);
+        }
+    }
+    let writable_args = writable_dirs
+        .iter()
+        .map(|d| format!("\"{d}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let writable_comment = writable_dirs.join(", ");
 
     let _ = write!(
         out,
         "\n# Run as unprivileged `bebox` user; `/app` stays owned by root so handlers\n\
-         # cannot mutate `bebox.toml` or code, while `/data` and `{app_db_path}` are writable.\n\
+         # cannot mutate `bebox.toml` or code, while {writable_comment} are writable.\n\
          RUN useradd --system --uid 10001 --user-group --create-home bebox \\\n\
          && install -d -o root -g root -m 755 /app \\\n\
-         && install -d -o bebox -g bebox -m 750 /data /app/data \"{app_db_path}\"\n\
+         && install -d -o bebox -g bebox -m 750 {writable_args}\n\
          WORKDIR /app\n"
     );
 
@@ -449,7 +473,7 @@ fn render_dockerfile(
     }
 
     // Re-ensure writable data directory ownership after `COPY . .`.
-    let _ = writeln!(out, "RUN chown -R bebox:bebox /data /app/data \"{app_db_path}\"");
+    let _ = writeln!(out, "RUN chown -R bebox:bebox {writable_args}");
 
     out.push_str(
         "\nVOLUME [\"/data\"]\n\
@@ -531,11 +555,17 @@ fn js_deps_stage(
     }
 }
 
-fn render_dockerignore(out_dir: &str, db_dir: &str) -> String {
-    let mut extra_db = String::new();
-    let clean_db = db_dir.trim_start_matches("./").trim_matches('/');
-    if !clean_db.is_empty() && !db_dir.starts_with('/') && clean_db != "data" {
-        let _ = writeln!(extra_db, "{clean_db}");
+fn render_dockerignore(out_dir: &str, db_dir: &str, store_dir: Option<&str>) -> String {
+    let mut extra_dirs = BTreeSet::new();
+    for raw in std::iter::once(db_dir).chain(store_dir) {
+        let clean = raw.trim_start_matches("./").trim_matches('/');
+        if !clean.is_empty() && !raw.starts_with('/') && clean != "data" {
+            extra_dirs.insert(clean.to_string());
+        }
+    }
+    let mut extra_block = String::new();
+    for d in extra_dirs {
+        let _ = writeln!(extra_block, "{d}");
     }
     format!(
         "# Generated by `bebox build --target image` for the sibling `Dockerfile`.\n\
@@ -546,7 +576,7 @@ fn render_dockerignore(out_dir: &str, db_dir: &str) -> String {
          __pycache__\n\
          .bebox\n\
          data\n\
-         {extra_db}\
+         {extra_block}\
          {out_dir}\n\
          *.cartridge\n\
          # Keep local secrets out of the build context; supply `{{env.*}}` at runtime.\n\

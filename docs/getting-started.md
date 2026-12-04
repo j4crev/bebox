@@ -103,9 +103,103 @@ curl -s http://127.0.0.1:8080/accounts/1001 -H "x-api-key: dev-key"
 
 ---
 
-## 3. Adding Polyglot Handlers
+## 3. Choosing `[db]` (`dimedb`) vs. `[store]` (`rodedb`)
 
-All languages share the exact same `BoxHost` capabilities (`db.get`, `db.list`, `db.find`, `db.call`, `fetch`, `call`, `journal`, `now_ms`, `rand_u64`, `log`).
+`bebox` embeds two complementary transactional storage engines—use either one alone or combine both in the same `bebox.toml`:
+
+| Engine | Section | Storage Model | Best For |
+| :--- | :--- | :--- | :--- |
+| **`dimedb`** | `[db]` | In-memory B-Tree state machine + WAL/snapshots + deterministic command rules | Ledgers, balances, holds, counters, state machines requiring microsecond deterministic invariants |
+| **`rodedb`** | `[store]` | CoW-paged B+Tree SQL database (larger-than-RAM SIEVE buffer pool) + SSI OCC + BM25 full-text + Int8 vector indexes | Catalogs, orders, user profiles, multi-table SQL joins, full-text/vector hybrid search, analytics |
+
+### Adding `[store]`, `[[store.projection]]`, BM25/Vector Search & `ctx.multiCommit`
+
+```toml
+[db]
+dir = "data/dimedb"
+preset = "ledger"
+
+[store]
+dir = "data/rodedb"
+memory_limit_mb = 64
+schema_sql = """
+CREATE TABLE products (
+    id INT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    price_cents INT NOT NULL,
+    embedding JSON
+);
+CREATE FULLTEXT INDEX idx_products_fts ON products (description);
+CREATE VECTOR INDEX idx_products_vec ON products (embedding) DIMENSIONS 4 METRIC COSINE;
+
+CREATE TABLE account_views (
+    id INT PRIMARY KEY,
+    data JSON NOT NULL
+);
+
+CREATE TABLE orders (
+    id INT PRIMARY KEY,
+    account_id INT NOT NULL,
+    product_id INT NOT NULL,
+    total_cents INT NOT NULL
+);
+CREATE INDEX idx_orders_account ON orders (account_id);
+"""
+
+# Live transactional projection: dimedb.accounts -> rodedb.account_views (with startup backfill & lag recovery)
+[[store.projection]]
+from_db_table = "accounts"
+into_table = "account_views"
+key_column = "id"
+row_column = "data"
+
+# Statically verified by `bebox check` / `bebox plan` and fused into typed Rust by `boxc`!
+[store.queries]
+get_product = "SELECT id, title, price_cents FROM products WHERE id = $1"
+orders_for_account = "SELECT id, product_id, total_cents FROM orders WHERE account_id = $1 ORDER BY id"
+
+# Reactive SSE stream fed directly by rodedb's live change feed (supports ?key=<pk> filtering!)
+[[stream]]
+path = "/events/orders"
+store_table = "orders"
+key_query = "key"
+```
+
+Handlers in **TypeScript, Rust, Go, Python, C, and Zig** can query `[store]`, run auto-retrying SSI transactions, perform BM25/vector search, and atomically commit across `[db]` + `[store]` in a single Raft entry via `multiCommit`:
+
+```ts
+// BM25 full-text & filtered vector search (with exact ReadSetCache invalidation!)
+export function searchProducts(req, ctx) {
+  const q = req.query.q ?? "";
+  const rows = ctx.store.query(
+    "SELECT id, title, price_cents, BM25(description, $1) AS score FROM products WHERE description MATCH $1 ORDER BY score DESC LIMIT 10",
+    [q]
+  ).rows;
+  return { status: 200, json: { rows } };
+}
+
+// Atomic Single-Cluster commit: debit dimedb ledger AND insert rodedb order in ONE Raft entry!
+export function checkout(req, ctx) {
+  const { account, orderId, productId, amount } = req.body;
+  const res = ctx.multiCommit(
+    "Debit",
+    ctx.requestId,
+    { account, amount },
+    "INSERT INTO orders (id, account_id, product_id, total_cents) VALUES ($1, $2, $3, $4)",
+    [orderId, account, productId, amount]
+  );
+  return { status: 201, json: res };
+}
+```
+
+See [examples/commerce-store](../examples/commerce-store) for a complete runnable project combining `[db]`, `[store]`, `[[store.projection]]`, BM25/vector search, `[store.queries]`, `multiCommit`, and `[[stream]]` SSE.
+
+---
+
+## 4. Adding Polyglot Handlers
+
+All languages share the exact same `BoxHost` capabilities (`db.*`, `store.query`, `store.exec`, `store.tx`, `multi_commit`, `fetch`, `call`, `journal`, `now_ms`, `rand_u64`, `log`).
 
 ### Go (Tier 1A In-Process Wasm Reactor)
 
@@ -193,21 +287,21 @@ Include `sdk/c/bebox.h` (for C/C++) or import `sdk/zig/bebox.zig` (for Zig), exp
 
 ---
 
-## 4. Deterministic Testing (`bebox sim`)
+## 5. Deterministic Testing (`bebox sim`)
 
-Run your entire backend—router, auth, `dimedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP—inside a deterministic single-process simulation:
+Run your entire backend—router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP—inside a deterministic single-process simulation:
 
 ```bash
 cargo run -p bebox -- -C examples/polyglot-wallet sim --seed 42 --req "GET /health"
 ```
 
-In Rust tests, use `bebox_sim::SimBox` and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.
+In Rust tests, use `bebox_sim::SimBox` (including persistent `rodedb::SimDir::crash_snapshot` torn-write testing via `SimBox::start_with_state`) and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.
 
 ---
 
-## 5. Multi-Host Encrypted Raft Clustering (Zero VPN)
+## 6. Multi-Host Encrypted Raft Clustering & Single-Cluster Mode (Zero VPN)
 
-To run a 3-node HA cluster (`RPO = 0` for App `[db]`, `SystemDb`, and Cartridge deploys), add `[cluster]` and `[admin]` to each node's `bebox.toml`:
+To run a 3-node HA cluster (`RPO = 0` for App `[db]`, App `[store]`, `SystemDb`, and Cartridge deploys), add `[cluster]` and `[admin]` to each node's `bebox.toml`:
 
 ```toml
 [admin]
@@ -239,9 +333,11 @@ url = "https://node3.example.com"
 
 Whenever `auth_token` is set, inter-node Raft TCP traffic is **automatically encrypted** using an ephemeral X25519 + PSK + ChaCha20-Poly1305 handshake (mutual authentication + forward secrecy, zero certificates or VPN required).
 
+When both `[db]` and `[store]` are configured, **Single-Cluster Mode** automatically attaches `rodedb` to the `app_cluster` Raft group (`db_listen`) so both databases share one leader, linearizable `ReadIndex` barrier, bundled `InstallSnapshot`, and atomic `ctx.multiCommit(...)`. When only `[store]` is configured, `rodedb` replicates over `sys_consensus` (`listen`) with zero extra Raft ports.
+
 ---
 
-## 6. Native TLS 1.3, ACME & HTTP/3 (QUIC)
+## 7. Native TLS 1.3, ACME & HTTP/3 (QUIC)
 
 Enable HTTPS (HTTP/1.1 + HTTP/2) and HTTP/3 directly in `bebox.toml`:
 
@@ -265,7 +361,7 @@ http3 = true
 
 ---
 
-## 7. Zero-Downtime Deploys & Slim Production Binaries
+## 8. Zero-Downtime Deploys & Slim Production Binaries
 
 ### Hot-Swap a Cartridge Across a Live Cluster
 
@@ -273,9 +369,11 @@ http3 = true
 # Pack config + handlers into an immutable Cartridge
 bebox -C my-app pack --version 2 -o v2.cartridge
 
-# Deploy atomically through Raft (enforces `unsworn plan --diff` security safety gate!)
+# Deploy atomically through Raft (enforces `unsworn plan --diff` AND `rodedb::diff_catalogs` safety gates!)
 bebox deploy v2.cartridge --url https://node1.example.com --token "$BEBOX_ADMIN_TOKEN"
 ```
+
+Additive `[store]` schema changes (new tables, new nullable/defaulted columns, new indexes) and updated `[[store.projection]]` rules apply live during deploy without restarting the node; breaking DDL changes are rejected unless explicitly overridden.
 
 ### Build a Slim Standalone Executable (`boxc`)
 
@@ -286,5 +384,5 @@ bebox -C examples/polyglot-wallet build --target native --dist
 `boxc` automatically:
 1. Transpiles `.ts` → `.js` at build time (drops `oxc` from the runtime binary).
 2. AOT-compiles `.wasm` → native `.cwasm` (drops Cranelift JIT from the runtime binary).
-3. Fuses declarative `[db]` schemas into zero-allocation native Rust **Tier 0** `dimedb` structs (`tier0_db.rs`).
-4. Feature-gates `bebox-core` and `bebox-runtime` to link **only** what your app uses and strips debug symbols (`--profile dist`).
+3. Fuses declarative `[db]` schemas into zero-allocation native Rust **Tier 0** `dimedb` structs (`tier0_db.rs`) and `[store.queries]` into strongly typed Rust query wrappers (`tier0_store.rs`).
+4. Feature-gates `bebox-core` and `bebox-runtime` (including `store`, `js`, `wasm`, `cluster`, `tls`) to link **only** what your app uses and strips debug symbols (`--profile dist`).

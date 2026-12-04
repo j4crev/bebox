@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unsworn_core::pipeline::FetchError;
 pub use cluster::{SimCluster, SimNode};
+pub use rodedb::SimDir as StoreSimDir;
 pub use sim_dir::SimDir;
 
 /// Controllable deterministic virtual clock.
@@ -253,6 +254,7 @@ pub struct SimBox {
     pub outbound: Arc<MockOutbound>,
     pub dir: SimDir,
     pub sys_dir: SimDir,
+    pub store_dir: rodedb::SimDir,
     transcript: Mutex<Vec<FlightRecord>>,
 }
 
@@ -268,26 +270,40 @@ impl SimBox {
         let outbound = Arc::new(MockOutbound::new());
         let dir = SimDir::new(seed);
         let sys_dir = SimDir::new(seed.wrapping_add(0x5157_E110));
-        Self::start_with_state(source, config_file, seed, dir, sys_dir, clock, outbound)
+        let store_dir = rodedb::SimDir::new(seed.wrapping_add(0x5702_E000));
+        Self::start_with_state(
+            source,
+            config_file,
+            seed,
+            dir,
+            sys_dir,
+            Some(store_dir),
+            clock,
+            outbound,
+        )
     }
 
-    /// Boots a `SimBox` against pre-existing simulated disks, clock, and outbound
-    /// recorder—allowing tests to drop a `SimBox` and restart a brand-new process
-    /// against the exact same WAL/snapshots to verify crash-recovery semantics.
+    /// Boots a `SimBox` against pre-existing simulated disks (`dimedb`, `SystemDb`,
+    /// and optional `rodedb::SimDir`), clock, and outbound recorder—allowing tests to
+    /// drop a `SimBox` and restart a brand-new process against the exact same WAL/snapshots
+    /// (or a `rodedb::SimDir::crash_snapshot` with torn writes) to verify crash-recovery semantics.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_with_state(
         source: &dyn ProjectSource,
         config_file: &str,
         seed: u64,
         dir: SimDir,
         sys_dir: SimDir,
+        store_dir: Option<rodedb::SimDir>,
         clock: Arc<SimClock>,
         outbound: Arc<MockOutbound>,
     ) -> Result<Self, String> {
         let rng = Arc::new(SimRng::new(seed));
         let compiled = bebox_core::compile_project(source, config_file)?;
+        let store_dir = store_dir.unwrap_or_else(|| rodedb::SimDir::new(seed.wrapping_add(0x5702_E000)));
         let sim_store = match &compiled.store_config {
-            Some(scfg) => Some(Arc::new(AppStore::open_sim(
-                seed.wrapping_add(0x5702_E000),
+            Some(scfg) => Some(Arc::new(AppStore::open_sim_dir(
+                store_dir.clone(),
                 scfg.memory_limit_mb,
                 compiled.store_schema_sql.as_deref(),
             )?)),
@@ -313,6 +329,7 @@ impl SimBox {
             outbound,
             dir,
             sys_dir,
+            store_dir,
             transcript: Mutex::new(Vec::new()),
         })
     }

@@ -6,15 +6,16 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["cluster"]
+default = ["cluster", "store"]
 cluster = ["dep:dimedb-consensus"]
+store = ["dep:rodedb"]
 
 [dependencies]
 bebox-abi = { workspace = true }
 dimedb = { workspace = true }
 dimedb-consensus = { workspace = true, optional = true }
 dimedb-wasm = { workspace = true }
-rodedb = { workspace = true }
+rodedb = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
