@@ -8,7 +8,7 @@
 #   USER bebox
 #
 # The base images are pinned by digest, which Dependabot keeps current.
-FROM rust:1-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+FROM rust:1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --profile dist --locked -p bebox --bin bebox
