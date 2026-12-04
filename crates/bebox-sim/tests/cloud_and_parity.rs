@@ -216,7 +216,7 @@ name = "cloud-https-app"
 [server]
 trusted_proxies = ["10.0.0.0/8"]
 
-[db]
+[state]
 dir = "{}/data"
 preset = "ledger"
 
@@ -385,7 +385,7 @@ async fn static_assets_spa_etag_range_and_cartridge_bundling() {
 [app]
 name = "spa-test"
 
-[db]
+[state]
 dir = "{}/data"
 preset = "ledger"
 
@@ -488,7 +488,7 @@ methods = ["POST"]
 paths = ["/emails"]
 headers = { Authorization = "Bearer {env.RESEND_API_KEY}" }
 
-[db]
+[state]
 dir = "/data/saas"
 preset = "ledger"
 
@@ -632,7 +632,7 @@ async fn unified_server_parity_health_sse_https_admin_deploy_and_boxc_check() {
         tmp.join("handlers/wallet.ts"),
         r#"
 export function create(req, ctx) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, {
+  const res = ctx.state.call("CreateAccount", ctx.requestId, {
     account: Number(req.body.account),
     balance: Number(req.body.balance),
   });
@@ -659,13 +659,13 @@ enabled = true
 self_signed = true
 http3 = false
 
-[db]
+[state]
 dir = "{}/data"
 preset = "ledger"
 
 [[stream]]
 path = "/events/accounts"
-table = "accounts"
+state_table = "accounts"
 
 [[route]]
 path = "/accounts"

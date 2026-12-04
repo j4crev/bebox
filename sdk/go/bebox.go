@@ -93,30 +93,30 @@ func lookupHandler(name string) (HandlerFunc, bool) {
 
 type hostCaller func(op string, arg any) (json.RawMessage, error)
 
-// Context exposes `bebox` capabilities (`DB`, `Store`, `MultiCommit`, `Fetch`, `Call`, `Journal`, `NowMs`, `RandU64`, `Log`).
+// Context exposes `bebox` capabilities (`State`, `SQL`, `MultiCommit`, `Fetch`, `Call`, `Journal`, `NowMs`, `RandU64`, `Log`).
 type Context struct {
 	RequestID string
-	DB        DBClient
-	Store     StoreClient
+	State     StateClient
+	SQL       SQLClient
 	caller    hostCaller
 }
 
 func newContext(requestID string, caller hostCaller) *Context {
 	return &Context{
 		RequestID: requestID,
-		DB:        DBClient{caller: caller},
-		Store:     StoreClient{caller: caller},
+		State:     StateClient{caller: caller},
+		SQL:       SQLClient{caller: caller},
 		caller:    caller,
 	}
 }
 
-// DBClient provides typed access to embedded/clustered `dimedb`.
-type DBClient struct {
+// StateClient provides typed access to embedded/clustered `[state]` (`dimedb`).
+type StateClient struct {
 	caller hostCaller
 }
 
-func (d DBClient) Get(table string, key any, dst any) (bool, error) {
-	raw, err := d.caller("db.get", map[string]any{"table": table, "key": key})
+func (s StateClient) Get(table string, key any, dst any) (bool, error) {
+	raw, err := s.caller("state.get", map[string]any{"table": table, "key": key})
 	if err != nil {
 		return false, err
 	}
@@ -131,103 +131,103 @@ func (d DBClient) Get(table string, key any, dst any) (bool, error) {
 	return true, nil
 }
 
-func (d DBClient) List(table string, after any, limit int) (json.RawMessage, error) {
-	return d.caller("db.list", map[string]any{"table": table, "after": after, "limit": limit})
+func (s StateClient) List(table string, after any, limit int) (json.RawMessage, error) {
+	return s.caller("state.list", map[string]any{"table": table, "after": after, "limit": limit})
 }
 
-func (d DBClient) Find(table, index string, value any, limit int) (json.RawMessage, error) {
-	return d.caller("db.find", map[string]any{"table": table, "index": index, "value": value, "limit": limit})
+func (s StateClient) Find(table, index string, value any, limit int) (json.RawMessage, error) {
+	return s.caller("state.find", map[string]any{"table": table, "index": index, "value": value, "limit": limit})
 }
 
-func (d DBClient) Call(command string, requestID any, args any) (json.RawMessage, error) {
-	return d.caller("db.call", map[string]any{
+func (s StateClient) Call(command string, requestID any, args any) (json.RawMessage, error) {
+	return s.caller("state.call", map[string]any{
 		"command":    command,
 		"request_id": requestID,
 		"args":       args,
 	})
 }
 
-func (d DBClient) Lookup(requestID any) (json.RawMessage, error) {
-	return d.caller("db.lookup", map[string]any{"request_id": requestID})
+func (s StateClient) Lookup(requestID any) (json.RawMessage, error) {
+	return s.caller("state.lookup", map[string]any{"request_id": requestID})
 }
 
-// StoreQueryResult holds the rows, columns, and physical plan returned by embedded `rodedb`.
-type StoreQueryResult struct {
+// SQLQueryResult holds the rows, columns, and physical plan returned by embedded `[sql]` (`rodedb`).
+type SQLQueryResult struct {
 	Columns      []string          `json:"columns"`
 	Rows         []json.RawMessage `json:"rows"`
 	RowsAffected uint64            `json:"rows_affected"`
 	Plan         string            `json:"plan"`
 }
 
-// StoreClient provides access to embedded/clustered `rodedb` (`[store]`) SQL, JSONB,
+// SQLClient provides access to embedded/clustered `[sql]` (`rodedb`) SQL, JSONB,
 // BM25 full-text, and vector search with automatic surgical ReadSet tracking.
-type StoreClient struct {
+type SQLClient struct {
 	caller hostCaller
 }
 
-func (s StoreClient) Query(sql string, params ...any) (StoreQueryResult, error) {
+func (s SQLClient) Query(sql string, params ...any) (SQLQueryResult, error) {
 	if params == nil {
 		params = []any{}
 	}
-	raw, err := s.caller("store.query", map[string]any{"sql": sql, "params": params})
+	raw, err := s.caller("sql.query", map[string]any{"sql": sql, "params": params})
 	if err != nil {
-		return StoreQueryResult{}, err
+		return SQLQueryResult{}, err
 	}
-	var res StoreQueryResult
+	var res SQLQueryResult
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return StoreQueryResult{}, err
+		return SQLQueryResult{}, err
 	}
 	return res, nil
 }
 
-func (s StoreClient) Exec(sql string, params ...any) (StoreQueryResult, error) {
+func (s SQLClient) Exec(sql string, params ...any) (SQLQueryResult, error) {
 	if params == nil {
 		params = []any{}
 	}
-	raw, err := s.caller("store.exec", map[string]any{"sql": sql, "params": params})
+	raw, err := s.caller("sql.exec", map[string]any{"sql": sql, "params": params})
 	if err != nil {
-		return StoreQueryResult{}, err
+		return SQLQueryResult{}, err
 	}
-	var res StoreQueryResult
+	var res SQLQueryResult
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return StoreQueryResult{}, err
+		return SQLQueryResult{}, err
 	}
 	return res, nil
 }
 
-// StoreTx is an open interactive `rodedb` SSI transaction created by StoreClient.Tx.
-type StoreTx struct {
+// SQLTx is an open interactive `rodedb` SSI transaction created by SQLClient.Tx.
+type SQLTx struct {
 	txID   uint64
 	caller hostCaller
 }
 
-func (t StoreTx) Query(sql string, params ...any) (StoreQueryResult, error) {
+func (t SQLTx) Query(sql string, params ...any) (SQLQueryResult, error) {
 	if params == nil {
 		params = []any{}
 	}
-	raw, err := t.caller("store.tx.query", map[string]any{
+	raw, err := t.caller("sql.tx.query", map[string]any{
 		"tx_id":  t.txID,
 		"sql":    sql,
 		"params": params,
 	})
 	if err != nil {
-		return StoreQueryResult{}, err
+		return SQLQueryResult{}, err
 	}
-	var res StoreQueryResult
+	var res SQLQueryResult
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return StoreQueryResult{}, err
+		return SQLQueryResult{}, err
 	}
 	return res, nil
 }
 
-func (t StoreTx) Exec(sql string, params ...any) (StoreQueryResult, error) {
+func (t SQLTx) Exec(sql string, params ...any) (SQLQueryResult, error) {
 	return t.Query(sql, params...)
 }
 
 // Tx runs fn inside an interactive SSI transaction (or write-capable CoW shadow overlay),
 // automatically retrying up to 8 times on SSI OCC conflicts, committing on nil error,
 // and rolling back on error or panic.
-func (s StoreClient) Tx(fn func(tx StoreTx) error) error {
+func (s SQLClient) Tx(fn func(tx SQLTx) error) error {
 	for attempt := 0; attempt < 8; attempt++ {
 		err := s.txOnce(fn)
 		if err == nil {
@@ -241,8 +241,8 @@ func (s StoreClient) Tx(fn func(tx StoreTx) error) error {
 	return nil
 }
 
-func (s StoreClient) txOnce(fn func(tx StoreTx) error) (err error) {
-	raw, err := s.caller("store.tx.begin", map[string]any{})
+func (s SQLClient) txOnce(fn func(tx SQLTx) error) (err error) {
+	raw, err := s.caller("sql.tx.begin", map[string]any{})
 	if err != nil {
 		return err
 	}
@@ -253,37 +253,37 @@ func (s StoreClient) txOnce(fn func(tx StoreTx) error) (err error) {
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = s.caller("store.tx.rollback", map[string]any{"tx_id": txID})
+			_, _ = s.caller("sql.tx.rollback", map[string]any{"tx_id": txID})
 		}
 	}()
-	if err := fn(StoreTx{txID: txID, caller: s.caller}); err != nil {
+	if err := fn(SQLTx{txID: txID, caller: s.caller}); err != nil {
 		return err
 	}
-	if _, err := s.caller("store.tx.commit", map[string]any{"tx_id": txID}); err != nil {
+	if _, err := s.caller("sql.tx.commit", map[string]any{"tx_id": txID}); err != nil {
 		return err
 	}
 	committed = true
 	return nil
 }
 
-// MultiCommit atomically executes a `dimedb` command and, if accepted, commits BOTH
-// the `[db]` mutation and `storeSQL` in `[store]` inside a single Raft log entry.
+// MultiCommit atomically executes a `[state]` (`dimedb`) command and, if accepted, commits BOTH
+// the `[state]` mutation and `sql` in `[sql]` (`rodedb`) inside a single Raft log entry.
 func (c *Context) MultiCommit(
-	dbCommand string,
+	stateCommand string,
 	requestID any,
-	dbArgs any,
-	storeSQL string,
-	storeParams ...any,
+	stateArgs any,
+	sql string,
+	sqlParams ...any,
 ) (json.RawMessage, error) {
-	if storeParams == nil {
-		storeParams = []any{}
+	if sqlParams == nil {
+		sqlParams = []any{}
 	}
 	return c.caller("multi_commit", map[string]any{
-		"db_command":   dbCommand,
-		"request_id":   requestID,
-		"db_args":      dbArgs,
-		"store_sql":    storeSQL,
-		"store_params": storeParams,
+		"state_command": stateCommand,
+		"request_id":    requestID,
+		"state_args":    stateArgs,
+		"sql":           sql,
+		"sql_params":    sqlParams,
 	})
 }
 

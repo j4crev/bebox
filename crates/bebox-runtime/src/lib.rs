@@ -12,8 +12,8 @@ pub mod native;
 pub mod outbound;
 pub mod pku;
 pub mod server;
+pub mod sql_bridge;
 pub mod static_files;
-pub mod store_bridge;
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "ts-compiler")]
@@ -25,7 +25,7 @@ pub mod worker;
 pub use cluster::BeboxClusterNode;
 pub use dev::{DevReloader, ReloadOutcome};
 pub use engine::{
-    AppDb, BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, FusedDbBackend,
+    AppState, BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, FusedStateBackend,
     HandledResponse, OutboundExecutor, SystemClock, SystemRng,
 };
 pub use js::JsHandlerRuntime;
@@ -33,8 +33,8 @@ pub use native::{NativeHandlerFn, NativeHandlerRuntime};
 pub use outbound::{HttpsClient, HyperOutbound, build_https_client};
 pub use pku::{PkuStatus, PkuVault};
 pub use server::{open_and_serve, resolve_listen_addr, serve_engine};
+pub use sql_bridge::{AppSql, AppTx, SqlReplicator, SqlStreamEvent};
 pub use static_files::{StaticAssetSource, serve_static_asset};
-pub use store_bridge::{AppStore, AppTx, StoreReplicator, StoreStreamEvent};
 #[cfg(feature = "tls")]
 pub use tls::{AcmeChallengeStore, DynamicCertResolver, TlsRuntime};
 pub use wasm::{WasmHandlerConfig, WasmHandlerRuntime};

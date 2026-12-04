@@ -35,8 +35,8 @@ cargo run --release -p bebox-bench -- --json /tmp/bebox-bench-results.json
 | `tier1b_ts_quickjs_read_c16` | Tier 1B JS/TS | 16 | 32,000 | **90,397** | 39.4 | 58.2 | 77.9 | TypeScript QuickJS-NG warm isolate pool + `dimedb` @ 16 tasks |
 | `tier1a_go_wasip1_read_c1` | Tier 1A Go Wasm | 1 | 5,000 | **14,675** | 60.3 | 117.6 | 143.8 | Go `wasip1` reactor pool (`_initialize` once per instance) + `dimedb` |
 | `tier1a_go_wasip1_read_c16` | Tier 1A Go Wasm | 16 | 16,000 | **42,717** | 79.5 | 134.7 | 172.8 | Go `wasip1` warm reactor pool + `dimedb` @ 16 tasks |
-| `tier3_python_worker_read_c1` | Tier 3 Python | 1 | 2,000 | **5,105** | 168.0 | 383.4 | 646.0 | Supervised `python3` stdio RPC → `ctx.db.get` (`c=1`) |
-| `tier3_python_worker_read_c16` | Tier 3 Python | 16 | 6,400 | **20,279** | 595.5 | 1,926.7 | 3,572.2 | Supervised `python3` worker pool (`4` processes) → `ctx.db.get` @ 16 tasks |
+| `tier3_python_worker_read_c1` | Tier 3 Python | 1 | 2,000 | **5,105** | 168.0 | 383.4 | 646.0 | Supervised `python3` stdio RPC → `ctx.state.get` (`c=1`) |
+| `tier3_python_worker_read_c16` | Tier 3 Python | 16 | 6,400 | **20,279** | 595.5 | 1,926.7 | 3,572.2 | Supervised `python3` worker pool (`4` processes) → `ctx.state.get` @ 16 tasks |
 | `durable_ts_write_c1` | Durable Write | 1 | 400 | **2,125** | 442.9 | 664.9 | 933.7 | `POST /accounts` (pooled QuickJS → `dimedb` fsync WAL) |
 | `durable_ts_write_c16` | Durable Write | 16 | 1,600 | **13,816** | 1,006.9 | 1,694.1 | 2,543.9 | `POST /accounts` @ 16 tasks (group-commit WAL) |
 | `encrypted_raft3_write_c1` | 3-Node Raft (AEAD) | 1 | 150 | **483** | 1,958.4 | 3,123.4 | 3,512.9 | 3-node X25519+PSK+ChaCha20-Poly1305 RPO=0 quorum write |

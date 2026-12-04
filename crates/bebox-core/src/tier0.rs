@@ -1,9 +1,9 @@
 //! Tier 0 zero-allocation `dimedb` Rust code generator for `boxc`.
 //!
 //! Compiles a declarative `DynamicSchema` (e.g. `preset = "ledger"`, `preset = "holds"`,
-//! or custom `[[db.tables]]` + `[[db.commands]]`) straight into strongly typed native
+//! or custom `[[state.tables]]` + `[[state.commands]]`) straight into strongly typed native
 //! Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>` code with zero Wasm
-//! boundary or `DynamicProgram` `OrderedKey` overhead, plus a [`bebox_runtime::FusedDbBackend`]
+//! boundary or `DynamicProgram` `OrderedKey` overhead, plus a [`bebox_runtime::FusedStateBackend`]
 //! adapter so `BeboxEngine` executes directly against native `Tier0State` B-trees.
 
 use std::collections::BTreeSet;
@@ -107,11 +107,11 @@ pub fn can_fuse_tier0(schema: &DynamicSchema) -> bool {
     true
 }
 
-/// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_db.rs`)
+/// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_state.rs`)
 /// implementing `Tier0State`, `Tier0Command`, `Tier0Reply`, `Tier0Program`,
-/// `Tier0Engine`, and `Tier0FusedDb` (`impl bebox_runtime::FusedDbBackend`) directly
+/// `Tier0Engine`, and `Tier0FusedState` (`impl bebox_runtime::FusedStateBackend`) directly
 /// over `dimedb::Engine<Tier0Program>`.
-pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String> {
+pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, String> {
     if !can_fuse_tier0(schema) {
         return Err(
             "schema contains non-declarative or unsupported types for Tier 0 fusion".into(),
@@ -127,7 +127,7 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
          use std::path::Path;\n\
          use std::sync::Arc;\n\
          use bebox_core::ReadSetCache;\n\
-         use bebox_runtime::FusedDbBackend;\n\
+         use bebox_runtime::FusedStateBackend;\n\
          use dimedb::disk::Dir;\n\
          use dimedb::program::{{Program, Verdict}};\n\
          use dimedb::table::{{Row, Table}};\n\
@@ -490,7 +490,7 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
     }
     writeln!(out, "}}\n").unwrap();
 
-    // 6. JSON parsing helpers + `Tier0FusedDb` (`impl FusedDbBackend`) so `BeboxEngine`
+    // 6. JSON parsing helpers + `Tier0FusedState` (`impl FusedStateBackend`) so `BeboxEngine`
     //    executes directly against native `Tier0Engine` in `boxc` builds!
     writeln!(
         out,
@@ -516,11 +516,11 @@ pub fn generate_tier0_db_module(schema: &DynamicSchema) -> Result<String, String
                  .or_else(|| v.as_str().and_then(|s| s.parse().ok()))\n\
                  .ok_or_else(|| format!(\"expected i128, got {{v}}\"))\n\
          }}\n\n\
-         pub struct Tier0FusedDb {{\n\
+         pub struct Tier0FusedState {{\n\
              pub tier0: Tier0Engine,\n\
              pub schema: Arc<DynamicSchema>,\n\
          }}\n\n\
-         impl FusedDbBackend for Tier0FusedDb {{\n\
+         impl FusedStateBackend for Tier0FusedState {{\n\
              fn schema(&self) -> &DynamicSchema {{\n\
                  &self.schema\n\
              }}\n\n\
@@ -1069,25 +1069,25 @@ fn sanitize_ident(s: &str) -> String {
     }
 }
 
-/// Returns `true` if `queries` contains statically prepared `[store.queries]` suitable
+/// Returns `true` if `queries` contains statically prepared `[sql.queries]` suitable
 /// for Tier 0 `boxc` static SQL handler fusion via `rodedb::QueryCodegenSpec`.
-#[cfg(feature = "store")]
-pub fn can_fuse_tier0_store(queries: &[crate::config::CompiledStoreQuery]) -> bool {
+#[cfg(feature = "sql")]
+pub fn can_fuse_tier0_sql(queries: &[crate::config::CompiledSqlQuery]) -> bool {
     !queries.is_empty()
 }
 
-/// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_store.rs`)
-/// from statically verified `rodedb::QueryCodegenSpec` descriptors (`[store.queries]`):
+/// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_sql.rs`)
+/// from statically verified `rodedb::QueryCodegenSpec` descriptors (`[sql.queries]`):
 /// - Constant SQL strings (`<NAME>_SQL`) and offline physical plan summaries (`<NAME>_PLAN`).
 /// - Strongly typed `<PascalName>Row` structs derived from `BoundColumn` output metadata.
 /// - Typed `fn <name>(host: &dyn bebox_abi::BoxHost, ...)` wrappers accepting inferred
 ///   parameter types (`QueryCodegenSpec::param_types`) and decoding rows directly.
-#[cfg(feature = "store")]
-pub fn generate_tier0_store_module(
-    queries: &[crate::config::CompiledStoreQuery],
+#[cfg(feature = "sql")]
+pub fn generate_tier0_sql_module(
+    queries: &[crate::config::CompiledSqlQuery],
 ) -> Result<String, String> {
     if queries.is_empty() {
-        return Err("no `[store.queries]` declared for Tier 0 SQL fusion".into());
+        return Err("no `[sql.queries]` declared for Tier 0 SQL fusion".into());
     }
 
     let mut out = String::with_capacity(8192);
@@ -1149,19 +1149,19 @@ pub fn generate_tier0_store_module(
         let mut param_exprs = Vec::with_capacity(spec.param_types.len());
         for (idx, pty) in spec.param_types.iter().enumerate() {
             let pname = format!("p{}", idx + 1);
-            let (rust_ty, encode_expr) = store_param_type_and_expr(*pty, &pname);
+            let (rust_ty, encode_expr) = sql_param_type_and_expr(*pty, &pname);
             write!(param_sig, ", {pname}: {rust_ty}").unwrap();
             param_exprs.push(encode_expr);
         }
         let params_vec_literal = format!("vec![{}]", param_exprs.join(", "));
 
         if spec.output_columns.is_empty() {
-            // DML statement without RETURNING: emit typed `store_exec` wrapper returning affected rows.
+            // DML statement without RETURNING: emit typed `sql_exec` wrapper returning affected rows.
             writeln!(
                 out,
                 "pub fn {fn_ident}({param_sig}) -> Result<u64, String> {{\n\
                      let params: Vec<Value> = {params_vec_literal};\n\
-                     let res = host.store_exec({upper}_SQL, &params)?;\n\
+                     let res = host.sql_exec({upper}_SQL, &params)?;\n\
                      Ok(res.get(\"rows_affected\").and_then(Value::as_u64).unwrap_or(0))\n\
                  }}\n"
             )
@@ -1192,7 +1192,7 @@ pub fn generate_tier0_store_module(
         )
         .unwrap();
         for (field, col) in &col_fields {
-            let base = store_col_rust_type(col.col_type);
+            let base = sql_col_rust_type(col.col_type);
             if col.nullable {
                 writeln!(out, "    pub {field}: Option<{base}>,").unwrap();
             } else {
@@ -1210,7 +1210,7 @@ pub fn generate_tier0_store_module(
         )
         .unwrap();
         for (field, col) in &col_fields {
-            let decode_expr = store_col_decode_expr(&col.name, col.col_type, col.nullable);
+            let decode_expr = sql_col_decode_expr(&col.name, col.col_type, col.nullable);
             writeln!(out, "            {field}: {decode_expr},").unwrap();
         }
         writeln!(out, "        }})\n    }}\n}}\n").unwrap();
@@ -1219,11 +1219,11 @@ pub fn generate_tier0_store_module(
             out,
             "pub fn {fn_ident}({param_sig}) -> Result<Vec<{row_ident}>, String> {{\n\
                  let params: Vec<Value> = {params_vec_literal};\n\
-                 let res = host.store_query({upper}_SQL, &params)?;\n\
+                 let res = host.sql_query({upper}_SQL, &params)?;\n\
                  let rows = res\n\
                      .get(\"rows\")\n\
                      .and_then(Value::as_array)\n\
-                     .ok_or_else(|| \"missing `rows` array in store_query response\".to_string())?;\n\
+                     .ok_or_else(|| \"missing `rows` array in sql_query response\".to_string())?;\n\
                  let mut out = Vec::with_capacity(rows.len());\n\
                  for r in rows {{\n\
                      out.push({row_ident}::from_json_row(r)?);\n\
@@ -1237,7 +1237,7 @@ pub fn generate_tier0_store_module(
     Ok(out)
 }
 
-#[cfg(feature = "store")]
+#[cfg(feature = "sql")]
 fn sanitize_const_ident(s: &str) -> String {
     let mut out: String = s
         .chars()
@@ -1255,11 +1255,8 @@ fn sanitize_const_ident(s: &str) -> String {
     out
 }
 
-#[cfg(feature = "store")]
-fn store_param_type_and_expr(
-    ty: Option<rodedb::ColumnType>,
-    pname: &str,
-) -> (&'static str, String) {
+#[cfg(feature = "sql")]
+fn sql_param_type_and_expr(ty: Option<rodedb::ColumnType>, pname: &str) -> (&'static str, String) {
     match ty {
         Some(rodedb::ColumnType::Bool) => ("bool", format!("json!({pname})")),
         Some(rodedb::ColumnType::Int) | Some(rodedb::ColumnType::Timestamp) => {
@@ -1273,8 +1270,8 @@ fn store_param_type_and_expr(
     }
 }
 
-#[cfg(feature = "store")]
-fn store_col_rust_type(ty: Option<rodedb::ColumnType>) -> &'static str {
+#[cfg(feature = "sql")]
+fn sql_col_rust_type(ty: Option<rodedb::ColumnType>) -> &'static str {
     match ty {
         Some(rodedb::ColumnType::Bool) => "bool",
         Some(rodedb::ColumnType::Int) | Some(rodedb::ColumnType::Timestamp) => "i64",
@@ -1286,8 +1283,8 @@ fn store_col_rust_type(ty: Option<rodedb::ColumnType>) -> &'static str {
     }
 }
 
-#[cfg(feature = "store")]
-fn store_col_decode_expr(col_name: &str, ty: Option<rodedb::ColumnType>, nullable: bool) -> String {
+#[cfg(feature = "sql")]
+fn sql_col_decode_expr(col_name: &str, ty: Option<rodedb::ColumnType>, nullable: bool) -> String {
     let parse_non_null = match ty {
         Some(rodedb::ColumnType::Bool) => {
             format!(

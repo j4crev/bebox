@@ -11,26 +11,26 @@ header = "x-api-key"
 keys = ["dev-key"]
 
 # Hot in-memory ledger for atomic account balances & deterministic invariants (`dimedb`).
-[db]
-dir = "data/dimedb"
+[state]
+dir = "data/state"
 preset = "ledger"
 
 # Disk-paged relational SQL + BM25 full-text + Int8 vector database (`rodedb`).
-[store]
-dir = "data/rodedb"
+[sql]
+dir = "data/sql"
 memory_limit_mb = 64
 schema = "schema.sql"
 
-# Live transactional projection: dimedb.accounts -> rodedb.account_views (with backfill & lag recovery).
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "account_views"
+# Live transactional mirror: [state].accounts -> [sql].account_views (with backfill & lag recovery).
+[[sql.mirror]]
+from = "accounts"
+to = "account_views"
 key_column = "id"
 row_column = "data"
 
 # Statically type-checked & index-analyzed offline by `bebox check` / `bebox plan`
 # (and fused into strongly typed Rust by `boxc`!).
-[store.queries]
+[sql.queries]
 get_product = "SELECT id, category, title, description, price_cents FROM products WHERE id = $1"
 orders_for_account = "SELECT id, product_id, total_cents FROM orders WHERE account_id = $1 ORDER BY id"
 search_products_bm25 = "SELECT id, title, price_cents, BM25(description, $1) AS score FROM products WHERE description MATCH $1 ORDER BY score DESC LIMIT 10"
@@ -40,7 +40,7 @@ search_products_vector = "SELECT id, title, price_cents, DISTANCE(embedding, $1)
 [[stream]]
 path = "/events/orders"
 auth = "api_key"
-store_table = "orders"
+sql_table = "orders"
 key_query = "key"
 
 [[route]]

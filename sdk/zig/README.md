@@ -30,7 +30,7 @@ pub export fn bebox_handle(h_ptr: u32, h_len: u32, r_ptr: u32, r_len: u32) u64 {
     _ = h_len;
     _ = r_ptr;
     _ = r_len;
-    const res = bebox.storeQuery("{\"sql\":\"SELECT 1\",\"params\":[]}");
+    const res = bebox.sqlQuery("{\"sql\":\"SELECT 1\",\"params\":[]}");
     return bebox.packSlice(res);
 }
 ```

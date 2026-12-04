@@ -7,7 +7,7 @@
 //! - Zero Node/Bun/Wasm external runtimes for in-process Tier 0, Tier 1A (`.wasm`), and Tier 1B (`.ts`/`.js`).
 //! - Automatic `boxc` multi-stage build when Tier 2 native Rust (`.rs`) handlers are present.
 //! - Automatic Python / Bun / Node / Go stages only when Tier 3 `[workers.<name>]` need them.
-//! - Root-owned `/app` + non-root `bebox` user (`uid 10001`) + writable `[db].dir`, `[store].dir` & `/data` volume.
+//! - Root-owned `/app` + non-root `bebox` user (`uid 10001`) + writable `[state].dir`, `[sql].dir` & `/data` volume.
 //! - `BEBOX_CONTAINER=1` for automatic `0.0.0.0:${PORT:-8080}` binding on Railway/Render/Cloud Run.
 
 use std::collections::BTreeSet;
@@ -53,8 +53,8 @@ pub struct GeneratedContainerImage {
     pub worker_tools: Vec<(WorkerTool, String)>,
     pub unknown_workers: Vec<(String, String)>,
     pub required_env_vars: Vec<String>,
-    pub db_dir: String,
-    pub store_dir: Option<String>,
+    pub state_dir: String,
+    pub sql_dir: Option<String>,
 }
 
 /// Generates `<out_dir>/Dockerfile` and `<out_dir>/Dockerfile.dockerignore` for `source`.
@@ -132,16 +132,16 @@ pub fn generate_container_image(
     // 3. Collect all `{env.NAME}` placeholders referenced in `bebox.toml`.
     let required_env_vars = extract_env_vars(&raw_toml);
 
-    // 4. Determine writable database/store directories inside `/app` + `/data` volume mount.
-    let db_dir = compiled
-        .db_config
+    // 4. Determine writable `[state]`/`[sql]` directories inside `/app` + `/data` volume mount.
+    let state_dir = compiled
+        .state_config
         .as_ref()
         .map(|d| d.dir.clone())
         .unwrap_or_else(|| "data".to_string());
-    let store_dir = compiled.store_config.as_ref().map(|s| s.dir.clone());
-    validate_safe_dockerfile_path("[db].dir", &db_dir)?;
-    if let Some(ref sdir) = store_dir {
-        validate_safe_dockerfile_path("[store].dir", sdir)?;
+    let sql_dir = compiled.sql_config.as_ref().map(|s| s.dir.clone());
+    validate_safe_dockerfile_path("[state].dir", &state_dir)?;
+    if let Some(ref sdir) = sql_dir {
+        validate_safe_dockerfile_path("[sql].dir", sdir)?;
     }
     let bin_name = sanitize_bin_name(&compiled.app.name);
 
@@ -155,13 +155,13 @@ pub fn generate_container_image(
         &go_workers,
         &unknown_workers,
         &required_env_vars,
-        &db_dir,
-        store_dir.as_deref(),
+        &state_dir,
+        sql_dir.as_deref(),
         source,
     );
 
     let shown_out = out_dir.to_string_lossy().replace('\\', "/");
-    let dockerignore = render_dockerignore(&shown_out, &db_dir, store_dir.as_deref());
+    let dockerignore = render_dockerignore(&shown_out, &state_dir, sql_dir.as_deref());
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
@@ -187,8 +187,8 @@ pub fn generate_container_image(
         worker_tools,
         unknown_workers,
         required_env_vars,
-        db_dir,
-        store_dir,
+        state_dir,
+        sql_dir,
     })
 }
 
@@ -286,8 +286,8 @@ fn render_dockerfile(
     go_workers: &[(String, String)],
     unknown_workers: &[(String, String)],
     required_env_vars: &[String],
-    db_dir: &str,
-    store_dir: Option<&str>,
+    state_dir: &str,
+    sql_dir: Option<&str>,
     source: &dyn ProjectSource,
 ) -> String {
     let mut out = format!(
@@ -410,15 +410,15 @@ fn render_dockerfile(
             format!("/app/{}", dir.trim_start_matches("./"))
         }
     };
-    let app_db_path = to_app_path(db_dir);
+    let app_state_path = to_app_path(state_dir);
     let mut writable_dirs: Vec<String> = vec!["/data".to_string(), "/app/data".to_string()];
-    if !writable_dirs.contains(&app_db_path) {
-        writable_dirs.push(app_db_path.clone());
+    if !writable_dirs.contains(&app_state_path) {
+        writable_dirs.push(app_state_path.clone());
     }
-    if let Some(sdir) = store_dir {
-        let app_store_path = to_app_path(sdir);
-        if !writable_dirs.contains(&app_store_path) {
-            writable_dirs.push(app_store_path);
+    if let Some(sdir) = sql_dir {
+        let app_sql_path = to_app_path(sdir);
+        if !writable_dirs.contains(&app_sql_path) {
+            writable_dirs.push(app_sql_path);
         }
     }
     let writable_args = writable_dirs
@@ -559,9 +559,9 @@ fn js_deps_stage(
     }
 }
 
-fn render_dockerignore(out_dir: &str, db_dir: &str, store_dir: Option<&str>) -> String {
+fn render_dockerignore(out_dir: &str, state_dir: &str, sql_dir: Option<&str>) -> String {
     let mut extra_dirs = BTreeSet::new();
-    for raw in std::iter::once(db_dir).chain(store_dir) {
+    for raw in std::iter::once(state_dir).chain(sql_dir) {
         let clean = raw.trim_start_matches("./").trim_matches('/');
         if !clean.is_empty() && !raw.starts_with('/') && clean != "data" {
             extra_dirs.insert(clean.to_string());

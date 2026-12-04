@@ -231,19 +231,19 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
         ClusterPeer {
             id: 1,
             addr: sys_addrs[0].clone(),
-            db_addr: Some(db_addrs[0].clone()),
+            state_addr: Some(db_addrs[0].clone()),
             url: "http://127.0.0.1:18081".to_string(),
         },
         ClusterPeer {
             id: 2,
             addr: sys_addrs[1].clone(),
-            db_addr: Some(db_addrs[1].clone()),
+            state_addr: Some(db_addrs[1].clone()),
             url: "http://127.0.0.1:18082".to_string(),
         },
         ClusterPeer {
             id: 3,
             addr: sys_addrs[2].clone(),
-            db_addr: Some(db_addrs[2].clone()),
+            state_addr: Some(db_addrs[2].clone()),
             url: "http://127.0.0.1:18083".to_string(),
         },
     ];
@@ -257,7 +257,7 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
         let cfg = ClusterConfig {
             node_id,
             listen: sys_addrs[i].clone(),
-            db_listen: Some(db_addrs[i].clone()),
+            state_listen: Some(db_addrs[i].clone()),
             auth_token: Some("cluster-secret-token".to_string()),
             // Use local reads so we can directly query followers' Raft-replicated state!
             read_consistency: "local".to_string(),
@@ -282,11 +282,11 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
         nodes.push(cluster_node);
     }
 
-    // 1. Wait for BOTH the System/Cartridge Raft leader AND the App `[db]` Raft leader.
+    // 1. Wait for BOTH the System/Cartridge Raft leader AND the App `[state]` Raft leader.
     let deadline = Instant::now() + Duration::from_secs(10);
     let (sys_leader_idx, db_leader_idx) = loop {
         let sys_pos = nodes.iter().position(|n| n.role() == Role::Leader);
-        let db_pos = nodes.iter().position(|n| n.db_role() == Some(Role::Leader));
+        let db_pos = nodes.iter().position(|n| n.state_role() == Some(Role::Leader));
         if let (Some(s), Some(d)) = (sys_pos, db_pos) {
             break (s, d);
         }
@@ -294,14 +294,14 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
             Instant::now() < deadline,
             "3-node TCP Raft cluster failed to elect both leaders within 10s (sys={:?}, db={:?})",
             nodes.iter().map(|n| n.role()).collect::<Vec<_>>(),
-            nodes.iter().map(|n| n.db_role()).collect::<Vec<_>>(),
+            nodes.iter().map(|n| n.state_role()).collect::<Vec<_>>(),
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
 
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-    // 2. Verify App `[db]` (`DynamicClusterNode`) RPO=0 replication across all 3 TCP nodes!
+    // 2. Verify App `[state]` (`DynamicClusterNode`) RPO=0 replication across all 3 TCP nodes!
     let create_req = http::Request::builder()
         .method("POST")
         .uri("/accounts")
@@ -356,7 +356,7 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
         }
         assert!(
             Instant::now() < db_sync_deadline,
-            "App [db] followers did not replicate balance=380 over TCP Raft in time"
+            "App [state] followers did not replicate balance=380 over TCP Raft in time"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

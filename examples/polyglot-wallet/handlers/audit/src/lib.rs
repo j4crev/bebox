@@ -4,7 +4,7 @@ use bebox_sdk::{BeboxContext, HandlerRequest, HandlerResponse, Value, export_han
 
 fn audit_account(req: &HandlerRequest, ctx: &BeboxContext) -> HandlerResponse {
     let id = req.params.get("id").cloned().unwrap_or(Value::Null);
-    let account = match ctx.db().get("accounts", &id) {
+    let account = match ctx.state().get("accounts", &id) {
         Ok(Some(v)) => v,
         Ok(None) => return HandlerResponse::json(404, json!({ "error": "account not found", "id": id })),
         Err(e) => return HandlerResponse::json(500, json!({ "error": e })),
@@ -34,7 +34,7 @@ fn audit_risk(req: &HandlerRequest, ctx: &BeboxContext) -> HandlerResponse {
     let amount = req.body.get("amount").and_then(Value::as_u64).unwrap_or(0);
 
     let balance = ctx
-        .db()
+        .state()
         .get("accounts", &account_id)
         .ok()
         .flatten()

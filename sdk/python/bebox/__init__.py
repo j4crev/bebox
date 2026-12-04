@@ -72,30 +72,30 @@ class BeboxHostError(RuntimeError):
     """Raised when a `bebox` host capability call returns an error."""
 
 
-class DBClient:
-    """Typed client for embedded / Raft-replicated `dimedb`."""
+class StateClient:
+    """Typed client for embedded / Raft-replicated `[state]` (`dimedb`)."""
 
     def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
         self._caller = caller
 
     def get(self, table: str, key: Any) -> Optional[Dict[str, Any]]:
-        return self._caller("db.get", {"table": table, "key": key})
+        return self._caller("state.get", {"table": table, "key": key})
 
     def list(self, table: str, after: Any = None, limit: int = 100) -> Dict[str, Any]:
-        return self._caller("db.list", {"table": table, "after": after, "limit": limit})
+        return self._caller("state.list", {"table": table, "after": after, "limit": limit})
 
     def find(self, table: str, index: str, value: Any, limit: int = 100) -> Dict[str, Any]:
-        return self._caller("db.find", {"table": table, "index": index, "value": value, "limit": limit})
+        return self._caller("state.find", {"table": table, "index": index, "value": value, "limit": limit})
 
     def call(self, command: str, request_id: Any, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        return self._caller("db.call", {"command": command, "request_id": request_id, "args": args or {}})
+        return self._caller("state.call", {"command": command, "request_id": request_id, "args": args or {}})
 
     def lookup(self, request_id: Any) -> Dict[str, Any]:
-        return self._caller("db.lookup", {"request_id": request_id})
+        return self._caller("state.lookup", {"request_id": request_id})
 
 
-class StoreTx:
-    """Open interactive `rodedb` SSI transaction (supports context-manager `with ctx.store.tx() as tx:`)."""
+class SqlTx:
+    """Open interactive `rodedb` SSI transaction (supports context-manager `with ctx.sql.tx() as tx:`)."""
 
     def __init__(self, tx_id: int, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
         self._tx_id = int(tx_id)
@@ -104,7 +104,7 @@ class StoreTx:
 
     def query(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
         return self._caller(
-            "store.tx.query",
+            "sql.tx.query",
             {"tx_id": self._tx_id, "sql": str(sql), "params": list(params or [])},
         )
 
@@ -113,14 +113,14 @@ class StoreTx:
 
     def commit(self) -> Dict[str, Any]:
         self._closed = True
-        return self._caller("store.tx.commit", {"tx_id": self._tx_id})
+        return self._caller("sql.tx.commit", {"tx_id": self._tx_id})
 
     def rollback(self) -> None:
         if not self._closed:
             self._closed = True
-            self._caller("store.tx.rollback", {"tx_id": self._tx_id})
+            self._caller("sql.tx.rollback", {"tx_id": self._tx_id})
 
-    def __enter__(self) -> "StoreTx":
+    def __enter__(self) -> "SqlTx":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
@@ -135,32 +135,32 @@ class StoreTx:
         return False
 
 
-class StoreClient:
-    """Client for embedded / Raft-replicated `rodedb` (`[store]`) relational, JSONB, BM25, and vector SQL."""
+class SqlClient:
+    """Client for embedded / Raft-replicated `[sql]` (`rodedb`) relational, JSONB, BM25, and vector SQL."""
 
     def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
         self._caller = caller
 
     def query(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
-        return self._caller("store.query", {"sql": str(sql), "params": list(params or [])})
+        return self._caller("sql.query", {"sql": str(sql), "params": list(params or [])})
 
     def exec(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
-        return self._caller("store.exec", {"sql": str(sql), "params": list(params or [])})
+        return self._caller("sql.exec", {"sql": str(sql), "params": list(params or [])})
 
-    def tx(self, fn: Optional[Callable[[StoreTx], T]] = None) -> Any:
+    def tx(self, fn: Optional[Callable[[SqlTx], T]] = None) -> Any:
         """Runs an interactive SSI transaction.
 
-        - Callback style (`ctx.store.tx(lambda tx: ...)`): automatically retries up to 8 times
+        - Callback style (`ctx.sql.tx(lambda tx: ...)`): automatically retries up to 8 times
           on SSI OCC conflicts.
-        - Context-manager style (`with ctx.store.tx() as tx:`): commits on clean exit and rolls
+        - Context-manager style (`with ctx.sql.tx() as tx:`): commits on clean exit and rolls
           back automatically on exception.
         """
         if fn is None:
-            tx_id = int(self._caller("store.tx.begin", {}))
-            return StoreTx(tx_id, self._caller)
+            tx_id = int(self._caller("sql.tx.begin", {}))
+            return SqlTx(tx_id, self._caller)
         for attempt in range(8):
-            tx_id = int(self._caller("store.tx.begin", {}))
-            handle = StoreTx(tx_id, self._caller)
+            tx_id = int(self._caller("sql.tx.begin", {}))
+            handle = SqlTx(tx_id, self._caller)
             try:
                 with handle:
                     return fn(handle)
@@ -177,26 +177,26 @@ class BeboxContext:
     def __init__(self, request_id: str, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
         self.request_id = request_id
         self._caller = caller
-        self.db = DBClient(caller)
-        self.store = StoreClient(caller)
+        self.state = StateClient(caller)
+        self.sql = SqlClient(caller)
 
     def multi_commit(
         self,
-        db_command: str,
+        state_command: str,
         request_id: Any,
-        db_args: Optional[Dict[str, Any]],
-        store_sql: str,
-        store_params: Optional[list[Any]] = None,
+        state_args: Optional[Dict[str, Any]],
+        sql: str,
+        sql_params: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
-        """Single-Cluster Mode atomic commit across BOTH `[db]` and `[store]` in one Raft entry."""
+        """Single-Cluster Mode atomic commit across BOTH `[state]` and `[sql]` in one Raft entry."""
         return self._caller(
             "multi_commit",
             {
-                "db_command": str(db_command),
+                "state_command": str(state_command),
                 "request_id": request_id,
-                "db_args": db_args or {},
-                "store_sql": str(store_sql),
-                "store_params": list(store_params or []),
+                "state_args": state_args or {},
+                "sql": str(sql),
+                "sql_params": list(sql_params or []),
             },
         )
 
@@ -318,11 +318,11 @@ def serve_worker() -> None:
 __all__ = [
     "BeboxContext",
     "BeboxHostError",
-    "DBClient",
     "HandlerRequest",
     "HandlerResponse",
-    "StoreClient",
-    "StoreTx",
+    "SqlClient",
+    "SqlTx",
+    "StateClient",
     "dispatch",
     "handler",
     "json_response",

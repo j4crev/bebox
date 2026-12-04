@@ -1,13 +1,13 @@
-//! Bridge wiring `rodedb` (`[store]`) into `BeboxEngine`, `BoxHost`, `ReadSetCache`,
-//! reactive `[[stream]]` SSE, declarative `[[store.projection]]` (`dimedb` → `rodedb`),
+//! Bridge wiring `rodedb` (`[sql]`) into `BeboxEngine`, `BoxHost`, `ReadSetCache`,
+//! reactive `[[stream]]` SSE, declarative `[[sql.mirror]]` (`[state]` → `[sql]`),
 //! and Single-Cluster Raft replication.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonVal;
 
-/// Live committed `[store]` (`rodedb`) change notification emitted to `[[stream]]` SSE.
+/// Live committed `[sql]` (`rodedb`) change notification emitted to `[[stream]]` SSE.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoreStreamEvent {
+pub struct SqlStreamEvent {
     pub seq: u64,
     pub table: String,
     pub kind: String,
@@ -18,41 +18,41 @@ pub struct StoreStreamEvent {
     pub row: Option<JsonVal>,
 }
 
-/// Pluggable Raft replication bridge for `[store]` (`rodedb`) in clustered mode.
+/// Pluggable Raft replication bridge for `[sql]` (`rodedb`) in clustered mode.
 ///
-/// Implemented by `BeboxClusterNode` so live `store_query`, `store_exec`,
-/// `store_tx_commit`, and `multi_commit` replicate deterministically through
-/// the owning Raft group (`app_cluster` when `[db]` is configured, or
-/// `sys_consensus` when only `[store]` is configured).
-pub trait StoreReplicator: Send + Sync {
+/// Implemented by `BeboxClusterNode` so live `sql_query`, `sql_exec`,
+/// `sql_tx_commit`, and `multi_commit` replicate deterministically through
+/// the owning Raft group (`app_cluster` when `[state]` is configured, or
+/// `sys_consensus` when only `[sql]` is configured).
+pub trait SqlReplicator: Send + Sync {
     /// Runs a Raft `ReadIndex` barrier when `read_consistency == Linearizable`.
     fn read_barrier(&self) -> Result<(), String>;
     /// Proposes a deterministic `RODERP01` `ReplicationFrame` through Raft, blocking
     /// until quorum commits and local `on_app_blob` has applied it.
-    fn propose_store_frame(&self, frame: Vec<u8>) -> Result<u64, String>;
-    /// Single-Cluster Mode: commits a `dimedb` command AND a `rodedb` `ReplicationFrame`
-    /// atomically inside one `RaftPayload::MultiCommit` entry.
-    /// Returns `(raft_index, dimedb_outcome_json)`.
+    fn propose_sql_frame(&self, frame: Vec<u8>) -> Result<u64, String>;
+    /// Single-Cluster Mode: commits a `[state]` (`dimedb`) command AND a `[sql]` (`rodedb`)
+    /// `ReplicationFrame` atomically inside one `RaftPayload::MultiCommit` entry.
+    /// Returns `(raft_index, state_outcome_json)`.
     fn propose_multi_commit(
         &self,
         command: &str,
         request_id: u128,
         args: &JsonVal,
-        store_frame: Vec<u8>,
+        sql_frame: Vec<u8>,
     ) -> Result<(u64, JsonVal), String>;
 }
 
-#[cfg(feature = "store")]
+#[cfg(feature = "sql")]
 mod imp {
-    use super::{StoreReplicator, StoreStreamEvent};
+    use super::{SqlReplicator, SqlStreamEvent};
     use std::collections::BTreeMap;
     use std::ops::Bound;
     use std::path::Path;
     use std::sync::Arc;
 
-    use bebox_abi::{KeyBound, ReadSet as AbiReadSet, StoreRangeDep};
+    use bebox_abi::{KeyBound, ReadSet as AbiReadSet, SqlRangeDep};
     use bebox_core::ReadSetCache;
-    use bebox_core::config::StoreProjectionConfig;
+    use bebox_core::config::SqlMirrorConfig;
     use dimedb_wasm::dynamic::DynamicChangeEvent;
     use rodedb::{
         EngineOptions, FileDir, JsonValue as RodeJson, QueryResult, ReadSet as RodeReadSet,
@@ -61,9 +61,9 @@ mod imp {
     use serde_json::{Map as JsonMap, Value as JsonVal, json};
     use tokio::sync::broadcast;
 
-    /// Embedded `rodedb` store backing `[store]` in `bebox.toml` (real NVMe `FileDir` or
+    /// Embedded `rodedb` database backing `[sql]` in `bebox.toml` (real NVMe `FileDir` or
     /// deterministic `SimDir` in `bebox-sim`).
-    pub enum AppStore {
+    pub enum AppSql {
         File(Store<FileDir>),
         Sim(Store<SimDir>),
     }
@@ -74,7 +74,7 @@ mod imp {
         Sim(Tx<SimDir>),
     }
 
-    impl AppStore {
+    impl AppSql {
         /// Opens a filesystem-backed `rodedb` store and applies any declarative `schema_sql`.
         pub fn open_file(
             dir: impl AsRef<Path>,
@@ -124,16 +124,16 @@ mod imp {
         #[inline]
         pub fn published_seq(&self) -> u64 {
             match self {
-                AppStore::File(s) => s.engine().snapshot().seq(),
-                AppStore::Sim(s) => s.engine().snapshot().seq(),
+                AppSql::File(s) => s.engine().snapshot().seq(),
+                AppSql::Sim(s) => s.engine().snapshot().seq(),
             }
         }
 
         /// Returns a snapshot of the current `rodedb` schema `Catalog`.
         pub fn catalog(&self) -> rodedb::Catalog {
             match self {
-                AppStore::File(s) => s.catalog(),
-                AppStore::Sim(s) => s.catalog(),
+                AppSql::File(s) => s.catalog(),
+                AppSql::Sim(s) => s.catalog(),
             }
         }
 
@@ -157,7 +157,7 @@ mod imp {
             sql: &str,
             params: &[JsonVal],
             shadow_mode: bool,
-            replicator: Option<&dyn StoreReplicator>,
+            replicator: Option<&dyn SqlReplicator>,
         ) -> Result<(JsonVal, RodeReadSet, Vec<Vec<u8>>), String> {
             let rode_params: Vec<RodeValue> = params.iter().map(json_to_rode_value).collect();
             if shadow_mode {
@@ -182,7 +182,7 @@ mod imp {
                     match tx.prepare_replication_frame() {
                         Ok((frame, rs)) => {
                             if !frame.is_empty() {
-                                rep.propose_store_frame(frame)?;
+                                rep.propose_sql_frame(frame)?;
                             }
                             return Ok((query_result_to_json(&res), rs, touched));
                         }
@@ -204,10 +204,10 @@ mod imp {
         /// Starts an interactive `Tx` (or shadow overlay `Tx` when `shadow_mode == true`).
         pub fn begin_tx(&self, shadow_mode: bool) -> AppTx {
             match (self, shadow_mode) {
-                (AppStore::File(s), false) => AppTx::File(s.begin()),
-                (AppStore::File(s), true) => AppTx::File(s.begin_shadow()),
-                (AppStore::Sim(s), false) => AppTx::Sim(s.begin()),
-                (AppStore::Sim(s), true) => AppTx::Sim(s.begin_shadow()),
+                (AppSql::File(s), false) => AppTx::File(s.begin()),
+                (AppSql::File(s), true) => AppTx::File(s.begin_shadow()),
+                (AppSql::Sim(s), false) => AppTx::Sim(s.begin()),
+                (AppSql::Sim(s), true) => AppTx::Sim(s.begin_shadow()),
             }
         }
 
@@ -219,7 +219,7 @@ mod imp {
         ) -> Result<(JsonVal, Vec<u8>), String> {
             let rode_params: Vec<RodeValue> = params.iter().map(json_to_rode_value).collect();
             match self {
-                AppStore::File(s) => {
+                AppSql::File(s) => {
                     let mut tx = s.begin();
                     let res = tx
                         .query_sql(sql, &rode_params)
@@ -229,7 +229,7 @@ mod imp {
                         .map_err(|e| format!("rodedb prepare frame error: {e}"))?;
                     Ok((query_result_to_json(&res), frame))
                 }
-                AppStore::Sim(s) => {
+                AppSql::Sim(s) => {
                     let mut tx = s.begin();
                     let res = tx
                         .query_sql(sql, &rode_params)
@@ -249,10 +249,10 @@ mod imp {
             frame: &[u8],
         ) -> Result<u64, String> {
             match self {
-                AppStore::File(s) => s
+                AppSql::File(s) => s
                     .apply_replication_frame(raft_index, frame)
                     .map_err(|e| format!("rodedb apply frame error: {e}")),
-                AppStore::Sim(s) => s
+                AppSql::Sim(s) => s
                     .apply_replication_frame(raft_index, frame)
                     .map_err(|e| format!("rodedb apply frame error: {e}")),
             }
@@ -261,16 +261,16 @@ mod imp {
         /// Exports a full CoW snapshot for Raft `InstallSnapshot`.
         pub fn export_snapshot_bytes(&self) -> Result<Vec<u8>, String> {
             match self {
-                AppStore::File(s) => s.export_snapshot_bytes().map_err(|e| e.to_string()),
-                AppStore::Sim(s) => s.export_snapshot_bytes().map_err(|e| e.to_string()),
+                AppSql::File(s) => s.export_snapshot_bytes().map_err(|e| e.to_string()),
+                AppSql::Sim(s) => s.export_snapshot_bytes().map_err(|e| e.to_string()),
             }
         }
 
         /// Installs a full CoW snapshot received from a Raft leader.
         pub fn install_snapshot_bytes(&self, bytes: &[u8]) -> Result<u64, String> {
             match self {
-                AppStore::File(s) => s.install_snapshot_bytes(bytes).map_err(|e| e.to_string()),
-                AppStore::Sim(s) => s.install_snapshot_bytes(bytes).map_err(|e| e.to_string()),
+                AppSql::File(s) => s.install_snapshot_bytes(bytes).map_err(|e| e.to_string()),
+                AppSql::Sim(s) => s.install_snapshot_bytes(bytes).map_err(|e| e.to_string()),
             }
         }
 
@@ -280,16 +280,16 @@ mod imp {
         /// Returns `true` if any new table, column, or index was added.
         pub fn apply_schema_sql(&self, sql: &str) -> Result<bool, String> {
             match self {
-                AppStore::File(s) => apply_idempotent_schema(s, sql),
-                AppStore::Sim(s) => apply_idempotent_schema(s, sql),
+                AppSql::File(s) => apply_idempotent_schema(s, sql),
+                AppSql::Sim(s) => apply_idempotent_schema(s, sql),
             }
         }
 
         /// Reads a named durable watermark (e.g. `"dimedb_applied_seq"`).
         pub fn get_watermark(&self, name: &str) -> Result<u64, String> {
             match self {
-                AppStore::File(s) => s.get_watermark(name).map_err(|e| e.to_string()),
-                AppStore::Sim(s) => s.get_watermark(name).map_err(|e| e.to_string()),
+                AppSql::File(s) => s.get_watermark(name).map_err(|e| e.to_string()),
+                AppSql::Sim(s) => s.get_watermark(name).map_err(|e| e.to_string()),
             }
         }
 
@@ -299,19 +299,19 @@ mod imp {
         pub fn start_change_feed(
             self: &Arc<Self>,
             cache: Arc<ReadSetCache>,
-            tx: broadcast::Sender<StoreStreamEvent>,
+            tx: broadcast::Sender<SqlStreamEvent>,
         ) -> Result<(), String> {
             let sub = match self.as_ref() {
-                AppStore::File(s) => s.subscribe_changes(),
-                AppStore::Sim(s) => s.subscribe_changes(),
+                AppSql::File(s) => s.subscribe_changes(),
+                AppSql::Sim(s) => s.subscribe_changes(),
             };
-            let store_weak = Arc::downgrade(self);
+            let sql_weak = Arc::downgrade(self);
             std::thread::Builder::new()
-                .name("bebox-store-feed".into())
+                .name("bebox-sql-feed".into())
                 .spawn(move || {
                     while let Some(ev) = sub.recv() {
-                        cache.invalidate_store_change_at_seq(ev.seq, &ev.touched_raw_keys);
-                        let cat_opt = store_weak.upgrade().map(|s| s.catalog());
+                        cache.invalidate_sql_change_at_seq(ev.seq, &ev.touched_raw_keys);
+                        let cat_opt = sql_weak.upgrade().map(|s| s.catalog());
                         for ch in &ev.changes {
                             let kind = match ch.kind {
                                 RowChangeKind::Put => "put",
@@ -331,7 +331,7 @@ mod imp {
                                     r.values.iter().map(rode_value_to_json).collect(),
                                 ),
                             });
-                            let _ = tx.send(StoreStreamEvent {
+                            let _ = tx.send(SqlStreamEvent {
                                 seq: ev.seq,
                                 table: ch.table.clone(),
                                 kind: kind.to_string(),
@@ -345,21 +345,21 @@ mod imp {
                 .map_err(|e| format!("failed to spawn rodedb change-feed thread: {e}"))
         }
 
-        /// Reconciles one declarative `[[store.projection]]` target table against a full
-        /// snapshot of live `(key, row)` pairs from `dimedb` (used for startup backfill,
-        /// newly hot-deployed projections, and `RecvError::Lagged` recovery).
+        /// Reconciles one declarative `[[sql.mirror]]` target table against a full
+        /// snapshot of live `(key, row)` pairs from `[state]` (`dimedb`) (used for startup
+        /// backfill, newly hot-deployed mirrors, and `RecvError::Lagged` recovery).
         ///
-        /// Atomically upserts all live rows, deletes stale rows no longer present in `dimedb`,
-        /// and advances both `"dimedb_applied_seq"` and the per-projection watermark inside
+        /// Atomically upserts all live rows, deletes stale rows no longer present in `[state]`,
+        /// and advances both `"dimedb_applied_seq"` and the per-mirror watermark inside
         /// one auto-retrying SSI transaction.
-        pub fn reconcile_projection_table(
+        pub fn reconcile_mirror_table(
             &self,
-            proj: &StoreProjectionConfig,
+            mirror: &SqlMirrorConfig,
             live_rows: &[(JsonVal, JsonVal)],
             target_seq: u64,
         ) -> Result<usize, String> {
             let global_wm = "dimedb_applied_seq";
-            let proj_wm = format!("dimedb_proj_seq:{}", proj.into_table);
+            let mirror_wm = format!("dimedb_mirror_seq:{}", mirror.to);
 
             let live_key_canon: std::collections::HashSet<String> = live_rows
                 .iter()
@@ -369,22 +369,19 @@ mod imp {
             let upsert_sql = format!(
                 "INSERT INTO {} ({}, {}) VALUES ($1, $2) \
              ON CONFLICT ({}) DO UPDATE SET {} = excluded.{}",
-                proj.into_table,
-                proj.key_column,
-                proj.row_column,
-                proj.key_column,
-                proj.row_column,
-                proj.row_column
+                mirror.to,
+                mirror.key_column,
+                mirror.row_column,
+                mirror.key_column,
+                mirror.row_column,
+                mirror.row_column
             );
-            let select_keys_sql = format!("SELECT {} FROM {}", proj.key_column, proj.into_table);
-            let delete_sql = format!(
-                "DELETE FROM {} WHERE {} = $1",
-                proj.into_table, proj.key_column
-            );
+            let select_keys_sql = format!("SELECT {} FROM {}", mirror.key_column, mirror.to);
+            let delete_sql = format!("DELETE FROM {} WHERE {} = $1", mirror.to, mirror.key_column);
 
             for attempt in 0..8 {
                 let mut tx = self.begin_tx(false);
-                // Delete any projected rows that no longer exist in `dimedb`.
+                // Delete any mirrored rows that no longer exist in `[state]`.
                 let existing = tx.query_sql(&select_keys_sql, &[])?;
                 for row in &existing.rows {
                     if let Some(k_rode) = row.first() {
@@ -400,12 +397,12 @@ mod imp {
                     tx.query_sql(&upsert_sql, &[k_val, r_val])?;
                 }
                 let cur_global = tx.get_watermark(global_wm)?;
-                let cur_proj = tx.get_watermark(&proj_wm)?;
+                let cur_mirror = tx.get_watermark(&mirror_wm)?;
                 if target_seq > cur_global {
                     tx.set_watermark(global_wm, target_seq);
                 }
-                if target_seq > cur_proj {
-                    tx.set_watermark(&proj_wm, target_seq);
+                if target_seq > cur_mirror {
+                    tx.set_watermark(&mirror_wm, target_seq);
                 }
                 match tx.commit() {
                     Ok(_) => return Ok(live_rows.len()),
@@ -416,15 +413,15 @@ mod imp {
             Ok(live_rows.len())
         }
 
-        /// Applies one committed `dimedb` `DynamicChangeEvent` to all matching
-        /// declarative `[[store.projection]]` tables in ONE atomic `rodedb` transaction
+        /// Applies one committed `[state]` (`dimedb`) `DynamicChangeEvent` to all matching
+        /// declarative `[[sql.mirror]]` tables in ONE atomic `rodedb` transaction
         /// alongside updating the `"dimedb_applied_seq"` watermark.
-        pub fn apply_dimedb_projection(
+        pub fn apply_state_mirror(
             &self,
-            projections: &[StoreProjectionConfig],
+            mirrors: &[SqlMirrorConfig],
             ev: &DynamicChangeEvent,
         ) -> Result<(), String> {
-            if projections.is_empty() {
+            if mirrors.is_empty() {
                 return Ok(());
             }
             let wm_name = "dimedb_applied_seq";
@@ -434,9 +431,9 @@ mod imp {
 
             let mut matching = Vec::new();
             for ch in &ev.changes {
-                for proj in projections {
-                    if proj.from_db_table == ch.table {
-                        matching.push((proj, ch));
+                for mirror in mirrors {
+                    if mirror.from == ch.table {
+                        matching.push((mirror, ch));
                     }
                 }
             }
@@ -449,7 +446,7 @@ mod imp {
                 if cur_wm >= ev.seq {
                     return Ok(());
                 }
-                for (proj, ch) in &matching {
+                for (mirror, ch) in &matching {
                     let key_val = json_to_rode_value(&ch.key);
                     match &ch.row {
                         Some(row_json) => {
@@ -457,19 +454,19 @@ mod imp {
                             let sql = format!(
                                 "INSERT INTO {} ({}, {}) VALUES ($1, $2) \
                              ON CONFLICT ({}) DO UPDATE SET {} = excluded.{}",
-                                proj.into_table,
-                                proj.key_column,
-                                proj.row_column,
-                                proj.key_column,
-                                proj.row_column,
-                                proj.row_column
+                                mirror.to,
+                                mirror.key_column,
+                                mirror.row_column,
+                                mirror.key_column,
+                                mirror.row_column,
+                                mirror.row_column
                             );
                             tx.query_sql(&sql, &[key_val, row_val])?;
                         }
                         None => {
                             let sql = format!(
                                 "DELETE FROM {} WHERE {} = $1",
-                                proj.into_table, proj.key_column
+                                mirror.to, mirror.key_column
                             );
                             tx.query_sql(&sql, &[key_val])?;
                         }
@@ -687,7 +684,7 @@ mod imp {
                     changed = true;
                 }
                 other => {
-                    return Err(format!("non-DDL statement in [store].schema: {other:?}"));
+                    return Err(format!("non-DDL statement in [sql].schema: {other:?}"));
                 }
             }
         }
@@ -697,10 +694,10 @@ mod imp {
     /// Merges a `rodedb::ReadSet` into `bebox_abi::ReadSet` for surgical HTTP cache invalidation.
     pub fn merge_rode_read_set(target: &mut AbiReadSet, src: &RodeReadSet) {
         for k in &src.keys {
-            target.record_store_key(k.clone());
+            target.record_sql_key(k.clone());
         }
         for r in &src.ranges {
-            target.record_store_range(StoreRangeDep {
+            target.record_sql_range(SqlRangeDep {
                 table: r.table.clone(),
                 index: r.index.clone(),
                 start: match &r.start {
@@ -808,38 +805,38 @@ mod imp {
     }
 }
 
-#[cfg(feature = "store")]
-pub use imp::{AppStore, AppTx, merge_rode_read_set, rode_value_to_json};
+#[cfg(feature = "sql")]
+pub use imp::{AppSql, AppTx, merge_rode_read_set, rode_value_to_json};
 
-#[cfg(not(feature = "store"))]
+#[cfg(not(feature = "sql"))]
 mod stub {
-    use super::{StoreReplicator, StoreStreamEvent};
+    use super::{SqlReplicator, SqlStreamEvent};
     use std::path::Path;
     use std::sync::Arc;
 
     use bebox_abi::ReadSet as AbiReadSet;
     use bebox_core::ReadSetCache;
-    use bebox_core::config::StoreProjectionConfig;
+    use bebox_core::config::SqlMirrorConfig;
     use dimedb_wasm::dynamic::DynamicChangeEvent;
     use serde_json::Value as JsonVal;
     use tokio::sync::broadcast;
 
-    const STORE_DISABLED_ERR: &str =
-        "rodedb `[store]` is disabled in this slim build (compile with feature `store`)";
+    const SQL_DISABLED_ERR: &str =
+        "rodedb `[sql]` is disabled in this slim build (compile with feature `sql`)";
 
-    /// Zero-sized stub used when `bebox-runtime` is compiled without the `store` feature.
-    pub struct AppStore;
+    /// Zero-sized stub used when `bebox-runtime` is compiled without the `sql` feature.
+    pub struct AppSql;
 
-    /// Zero-sized stub transaction used when `bebox-runtime` is compiled without the `store` feature.
+    /// Zero-sized stub transaction used when `bebox-runtime` is compiled without the `sql` feature.
     pub struct AppTx;
 
-    impl AppStore {
+    impl AppSql {
         pub fn open_file(
             _dir: impl AsRef<Path>,
             _memory_limit_mb: usize,
             _schema_sql: Option<&str>,
         ) -> Result<Self, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         #[inline]
@@ -857,7 +854,7 @@ mod stub {
             _params: &[JsonVal],
             _shadow_mode: bool,
         ) -> Result<(JsonVal, (), Vec<Vec<u8>>), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn run_sql_json_replicated(
@@ -865,9 +862,9 @@ mod stub {
             _sql: &str,
             _params: &[JsonVal],
             _shadow_mode: bool,
-            _replicator: Option<&dyn StoreReplicator>,
+            _replicator: Option<&dyn SqlReplicator>,
         ) -> Result<(JsonVal, (), Vec<Vec<u8>>), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn prepare_sql_frame(
@@ -875,7 +872,7 @@ mod stub {
             _sql: &str,
             _params: &[JsonVal],
         ) -> Result<(JsonVal, Vec<u8>), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn apply_replication_frame(
@@ -883,48 +880,48 @@ mod stub {
             _raft_index: u64,
             _frame: &[u8],
         ) -> Result<u64, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn export_snapshot_bytes(&self) -> Result<Vec<u8>, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn install_snapshot_bytes(&self, _bytes: &[u8]) -> Result<(), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn apply_schema_sql(&self, _sql: &str) -> Result<bool, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn get_watermark(&self, _name: &str) -> Result<u64, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn start_change_feed(
             self: &Arc<Self>,
             _cache: Arc<ReadSetCache>,
-            _tx: broadcast::Sender<StoreStreamEvent>,
+            _tx: broadcast::Sender<SqlStreamEvent>,
         ) -> Result<std::thread::JoinHandle<()>, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
-        pub fn apply_dimedb_projection(
+        pub fn apply_state_mirror(
             &self,
-            _projections: &[StoreProjectionConfig],
+            _mirrors: &[SqlMirrorConfig],
             _ev: &DynamicChangeEvent,
         ) -> Result<(), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
-        pub fn reconcile_projection_table(
+        pub fn reconcile_mirror_table(
             &self,
-            _proj: &StoreProjectionConfig,
+            _mirror: &SqlMirrorConfig,
             _rows: &[(JsonVal, JsonVal)],
             _dimedb_seq: u64,
         ) -> Result<usize, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
     }
 
@@ -934,7 +931,7 @@ mod stub {
             _sql: &str,
             _params: &[JsonVal],
         ) -> Result<JsonVal, String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn pending_write_keys(&self) -> Vec<Vec<u8>> {
@@ -944,11 +941,11 @@ mod stub {
         pub fn read_set(&self) {}
 
         pub fn commit(self) -> Result<(u64, ()), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn prepare_replication_frame(self) -> Result<(Vec<u8>, ()), String> {
-            Err(STORE_DISABLED_ERR.to_string())
+            Err(SQL_DISABLED_ERR.to_string())
         }
 
         pub fn finish_shadow(self) -> () {}
@@ -959,5 +956,5 @@ mod stub {
     pub fn merge_rode_read_set(_dst: &mut AbiReadSet, _src: &()) {}
 }
 
-#[cfg(not(feature = "store"))]
-pub use stub::{AppStore, AppTx, merge_rode_read_set};
+#[cfg(not(feature = "sql"))]
+pub use stub::{AppSql, AppTx, merge_rode_read_set};

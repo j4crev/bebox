@@ -6,21 +6,21 @@ import (
 	"testing"
 )
 
-func TestStoreClientAndMultiCommit(t *testing.T) {
+func TestSQLClientAndMultiCommit(t *testing.T) {
 	var ops []string
 	caller := func(op string, arg any) (json.RawMessage, error) {
 		ops = append(ops, op)
 		switch op {
-		case "store.query", "store.exec", "store.tx.query":
+		case "sql.query", "sql.exec", "sql.tx.query":
 			return json.RawMessage(`{"columns":["id","name"],"rows":[{"id":1,"name":"bolt"}],"rows_affected":1,"plan":"PrimaryPointLookup"}`), nil
-		case "store.tx.begin":
+		case "sql.tx.begin":
 			return json.RawMessage(`42`), nil
-		case "store.tx.commit":
+		case "sql.tx.commit":
 			return json.RawMessage(`{"committed":true,"seq":7}`), nil
-		case "store.tx.rollback":
+		case "sql.tx.rollback":
 			return json.RawMessage(`true`), nil
 		case "multi_commit":
-			return json.RawMessage(`{"committed":true,"raft_index":9,"db":{"outcome":"done"},"store":{"rows_affected":1}}`), nil
+			return json.RawMessage(`{"committed":true,"raft_index":9,"state":{"outcome":"done"},"sql":{"rows_affected":1}}`), nil
 		default:
 			return nil, errors.New("unexpected op: " + op)
 		}
@@ -28,31 +28,31 @@ func TestStoreClientAndMultiCommit(t *testing.T) {
 
 	ctx := newContext("req-1", caller)
 
-	qres, err := ctx.Store.Query("SELECT id, name FROM items WHERE id = $1", 1)
+	qres, err := ctx.SQL.Query("SELECT id, name FROM items WHERE id = $1", 1)
 	if err != nil {
-		t.Fatalf("Store.Query failed: %v", err)
+		t.Fatalf("SQL.Query failed: %v", err)
 	}
 	if len(qres.Rows) != 1 || qres.Plan != "PrimaryPointLookup" {
 		t.Fatalf("unexpected query result: %+v", qres)
 	}
 
-	if _, err := ctx.Store.Exec("INSERT INTO items (id, name) VALUES ($1, $2)", 2, "nut"); err != nil {
-		t.Fatalf("Store.Exec failed: %v", err)
+	if _, err := ctx.SQL.Exec("INSERT INTO items (id, name) VALUES ($1, $2)", 2, "nut"); err != nil {
+		t.Fatalf("SQL.Exec failed: %v", err)
 	}
 
 	// Commit path
-	if err := ctx.Store.Tx(func(tx StoreTx) error {
+	if err := ctx.SQL.Tx(func(tx SQLTx) error {
 		if _, err := tx.Exec("INSERT INTO items (id, name) VALUES ($1, $2)", 3, "washer"); err != nil {
 			return err
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("Store.Tx commit path failed: %v", err)
+		t.Fatalf("SQL.Tx commit path failed: %v", err)
 	}
 
 	// Rollback-on-error path
 	wantErr := errors.New("abort tx")
-	if err := ctx.Store.Tx(func(tx StoreTx) error {
+	if err := ctx.SQL.Tx(func(tx SQLTx) error {
 		_, _ = tx.Exec("INSERT INTO items (id, name) VALUES ($1, $2)", 4, "never")
 		return wantErr
 	}); !errors.Is(err, wantErr) {
@@ -69,14 +69,14 @@ func TestStoreClientAndMultiCommit(t *testing.T) {
 	}
 
 	expectedOps := []string{
-		"store.query",
-		"store.exec",
-		"store.tx.begin",
-		"store.tx.query",
-		"store.tx.commit",
-		"store.tx.begin",
-		"store.tx.query",
-		"store.tx.rollback",
+		"sql.query",
+		"sql.exec",
+		"sql.tx.begin",
+		"sql.tx.query",
+		"sql.tx.commit",
+		"sql.tx.begin",
+		"sql.tx.query",
+		"sql.tx.rollback",
 		"multi_commit",
 	}
 	if len(ops) != len(expectedOps) {

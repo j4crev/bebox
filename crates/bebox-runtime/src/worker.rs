@@ -490,15 +490,36 @@ pub struct WorkerRuntime {
 
 impl WorkerRuntime {
     pub fn from_configs(configs: &BTreeMap<String, WorkerConfig>) -> Self {
+        Self::from_configs_with_root(configs, None)
+    }
+
+    pub fn from_configs_with_root(
+        configs: &BTreeMap<String, WorkerConfig>,
+        project_root: Option<&std::path::Path>,
+    ) -> Self {
         let mut workers = BTreeMap::new();
         let mut ext_map = BTreeMap::new();
         for (name, cfg) in configs {
             for ext in &cfg.extensions {
                 ext_map.insert(ext.clone(), name.clone());
             }
+            let mut resolved_cfg = cfg.clone();
+            if let Some(root) = project_root {
+                resolved_cfg.cwd = Some(match &cfg.cwd {
+                    Some(raw) => {
+                        let p = std::path::Path::new(raw);
+                        if p.is_absolute() {
+                            raw.clone()
+                        } else {
+                            root.join(p).to_string_lossy().into_owned()
+                        }
+                    }
+                    None => root.to_string_lossy().into_owned(),
+                });
+            }
             workers.insert(
                 name.clone(),
-                Arc::new(SupervisedWorker::new(name.clone(), cfg.clone())),
+                Arc::new(SupervisedWorker::new(name.clone(), resolved_cfg)),
             );
         }
         Self { workers, ext_map }

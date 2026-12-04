@@ -1,6 +1,6 @@
 # Deploying `bebox` in the Cloud
 
-`bebox` collapses your API gateway, auth, rate limiting, exact read-set HTTP cache, durable workflows, SSE streams, transactional `dimedb` (`[db]`) ledger state, and CoW-paged `rodedb` (`[store]`) SQL + BM25 + vector database into **one stateful binary** — eliminating external Redis, Postgres, search clusters, NGINX, and microservice glue.
+`bebox` collapses your API gateway, auth, rate limiting, exact read-set HTTP cache, durable workflows, SSE streams, transactional `dimedb` (`[state]`) ledger state, and CoW-paged `rodedb` (`[sql]`) SQL + BM25 + vector database into **one stateful binary** — eliminating external Redis, Postgres, search clusters, NGINX, and microservice glue.
 
 ---
 
@@ -8,8 +8,8 @@
 
 | Platform | Fit | Recommended Setup |
 | :--- | :--- | :--- |
-| **Railway, Fly.io, Render, DigitalOcean, VPS, K8s** | **First-class** | `bebox build --target image` + one persistent volume at `/data` (`[db] dir = "/data/db"` and/or `[store] dir = "/data/store"`). Zero Redis or external DB add-ons required. |
-| **Multi-Node Cloud HA** (Fly.io `6pn`, Railway private networking) | **First-class (`RPO = 0`)** | 3–5 `bebox` instances with `[cluster]` and `auth_token = "{env.BEBOX_CLUSTER_TOKEN}"` (automatic X25519 + PSK + ChaCha20-Poly1305 encryption, Single-Cluster Mode replicating both `[db]` and `[store]` atomically with `InstallSnapshot`, plus follower-to-leader HTTP/HTTPS forwarding). |
+| **Railway, Fly.io, Render, DigitalOcean, VPS, K8s** | **First-class** | `bebox build --target image` + one persistent volume at `/data` (`[state] dir = "/data/state"` and/or `[sql] dir = "/data/sql"`). Zero Redis or external DB add-ons required. |
+| **Multi-Node Cloud HA** (Fly.io `6pn`, Railway private networking) | **First-class (`RPO = 0`)** | 3–5 `bebox` instances with `[cluster]` and `auth_token = "{env.BEBOX_CLUSTER_TOKEN}"` (automatic X25519 + PSK + ChaCha20-Poly1305 encryption, Single-Cluster Mode replicating both `[state]` and `[sql]` atomically with `InstallSnapshot`, plus follower-to-leader HTTP/HTTPS forwarding). |
 | **Cloudflare** (Pages / Workers / CDN / Containers) | **Hybrid or Containers** | Deploy frontend/edge logic on Cloudflare Pages/Workers talking to `bebox`, place Cloudflare CDN/WAF in front of `bebox`, or run the container on **Cloudflare Containers**. |
 | **Vercel / Netlify** (Next.js, Astro, SvelteKit, SPAs) | **Frontend / SSR Tier** | Deploy SSR/static frontends on Vercel/Netlify (or bundle static SPAs directly inside `bebox` via `static` routes!) and point API/SSE/MCP calls at `bebox`. |
 
@@ -29,10 +29,10 @@ bebox build --target image
 This writes `dist/image/Dockerfile` and `dist/image/Dockerfile.dockerignore` tailored to your `bebox.toml`:
 
 - **In-process Tier 0 / Tier 1A (`.wasm`) / Tier 1B (`.ts`, `.js`)**: ships only the `bebox` binary on `debian:bookworm-slim` with `ca-certificates` — zero Node/Bun bloat.
-- **Tier 2 Native Rust (`.rs`)**: automatically adds a multi-stage `boxc` build (`bebox build --target native --dist`) fusing `#![forbid(unsafe_code)]` Rust handlers, Tier 0 `dimedb` structs, and typed `[store.queries]` wrappers into a single stripped executable (linking `rodedb` only when `[store]` is configured).
+- **Tier 2 Native Rust (`.rs`)**: automatically adds a multi-stage `boxc` build (`bebox build --target native --dist`) fusing `#![forbid(unsafe_code)]` Rust handlers, Tier 0 `dimedb` structs, and typed `[sql.queries]` wrappers into a single stripped executable (linking `rodedb` only when `[sql]` is configured).
 - **Tier 3 Workers (`[workers.*]`)**: automatically adds Python (`requirements.txt` / `uv.lock`), Bun, Node, or Go stages **only** when configured.
 - **Cloud `PORT` & Healthchecks**: sets `BEBOX_CONTAINER=1` so `bebox` binds `0.0.0.0:${PORT:-8080}` automatically on Railway, Render, Cloud Run, and Fly.io, and exposes `GET /_bebox/health` (`200 OK`) for platform health checks.
-- **Hardened Permissions**: `/app` is owned by `root` while the server runs as unprivileged user `bebox` (`uid 10001`), with `/data`, `[db].dir`, and `[store].dir` automatically created, `chown bebox:bebox`'d, and excluded from `Dockerfile.dockerignore`.
+- **Hardened Permissions**: `/app` is owned by `root` while the server runs as unprivileged user `bebox` (`uid 10001`), with `/data`, `[state].dir`, and `[sql].dir` automatically created, `chown bebox:bebox`'d, and excluded from `Dockerfile.dockerignore`.
 
 Build and run locally with Docker:
 

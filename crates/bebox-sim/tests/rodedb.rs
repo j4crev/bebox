@@ -6,10 +6,10 @@
 //!    Raft log entry, network partition, leader failover, heal & catch-up convergence.
 //! 2. **Surgical `ReadSetCache` HTTP Invalidation + Tier 1B TypeScript `ctx.store` +
 //!    BM25 Full-Text & Int8-Quantized Filtered Vector Search** over HTTP routes.
-//! 3. **Declarative `[[store.projection]]` (`dimedb` → `rodedb`)** with transactional
+//! 3. **Declarative `[[sql.mirror]]` (`dimedb` → `rodedb`)** with transactional
 //!    `"dimedb_applied_seq"` watermark.
 //! 4. **Write-Capable `rodedb` Shadow Execution** — staged v2 Cartridge mutates a CoW
-//!    shadow overlay (`ctx.store.exec` + `ctx.store.query` + `ctx.store.tx`) while
+//!    shadow overlay (`ctx.sql.exec` + `ctx.sql.query` + `ctx.sql.tx`) while
 //!    leaving live `rodedb` 100% untouched.
 
 use std::collections::BTreeMap;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use bebox_abi::{Cartridge, CartridgeOp};
 use bebox_core::config::{
-    ClusterConfig, ClusterPeer, ProjectSource, compile_project, pack_cartridge, render_store_plan,
+    ClusterConfig, ClusterPeer, ProjectSource, compile_project, pack_cartridge, render_sql_plan,
 };
 use bebox_runtime::{BeboxClusterNode, SystemClock, SystemRng};
 use bebox_sim::{MockOutbound, SimBox, SimCluster};
@@ -96,11 +96,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -122,8 +122,8 @@ handler = "handlers/shop.ts#getState"
 
     let ts = r#"
 export function getState(req: any, ctx: any) {
-  const acct = ctx.db.get("accounts", Number(req.params.account));
-  const orders = ctx.store.query(
+  const acct = ctx.state.get("accounts", Number(req.params.account));
+  const orders = ctx.sql.query(
     "SELECT id, org_id, amount, note FROM orders ORDER BY id ASC",
     []
   );
@@ -218,7 +218,7 @@ export function getState(req: any, ctx: any) {
         .expect("MultiCommit #3 on new leader");
 
     cluster
-        .propose_store_sql(
+        .propose_sql(
             "INSERT INTO orders (id, org_id, amount, note) VALUES ($1, $2, $3, $4)",
             &[json!(4), json!(99), json!(50), json!("store-only-order")],
         )
@@ -266,7 +266,7 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -323,7 +323,7 @@ handler = "handlers/app.ts#searchVector"
     let ts = r#"
 export function listOrgOrders(req: any, ctx: any) {
   const org = Number(req.params.org);
-  const res = ctx.store.query(
+  const res = ctx.sql.query(
     "SELECT id, total FROM orders WHERE org_id = $1 ORDER BY id ASC",
     [org]
   );
@@ -339,7 +339,7 @@ export function listOrgOrders(req: any, ctx: any) {
 
 export function createOrder(req: any, ctx: any) {
   const { id, org_id, total } = req.body;
-  const txRes = ctx.store.tx((tx: any) => {
+  const txRes = ctx.sql.tx((tx: any) => {
     tx.query(
       "INSERT INTO orders (id, org_id, total) VALUES ($1, $2, $3)",
       [id, org_id, total]
@@ -351,7 +351,7 @@ export function createOrder(req: any, ctx: any) {
 
 export function createDoc(req: any, ctx: any) {
   const { id, org_id, body, embedding } = req.body;
-  ctx.store.exec(
+  ctx.sql.exec(
     "INSERT INTO docs (id, org_id, body, embedding) VALUES ($1, $2, $3, $4)",
     [id, org_id, body, embedding]
   );
@@ -359,7 +359,7 @@ export function createDoc(req: any, ctx: any) {
 }
 
 export function searchBm25(req: any, ctx: any) {
-  const res = ctx.store.query(
+  const res = ctx.sql.query(
     "SELECT id, BM25(body, $1) AS score FROM docs WHERE body MATCH $1 ORDER BY score DESC LIMIT 5",
     [req.body.q]
   );
@@ -367,7 +367,7 @@ export function searchBm25(req: any, ctx: any) {
 }
 
 export function searchVector(req: any, ctx: any) {
-  const res = ctx.store.query(
+  const res = ctx.sql.query(
     "SELECT id, DISTANCE(embedding, $1) AS dist FROM docs WHERE org_id = $2 AND embedding NEAR $1 LIMIT 2",
     [req.body.vec, req.body.org_id]
   );
@@ -378,7 +378,7 @@ export function searchVector(req: any, ctx: any) {
     let src = MemSource::new(&[("bebox.toml", config), ("handlers/app.ts", ts)]);
     let sim = SimBox::start(&src, "bebox.toml", 4242).expect("SimBox start");
 
-    // Seed org 42 and org 99 orders via HTTP + ctx.store.tx().
+    // Seed org 42 and org 99 orders via HTTP + ctx.sql.tx().
     for (id, org_id, total) in [(1, 42, 100), (2, 99, 250)] {
         let r = sim
             .send(
@@ -533,7 +533,7 @@ export function searchVector(req: any, ctx: any) {
     assert_eq!(vec_rows[1]["id"], 2);
 }
 
-/// 3. Declarative `[[store.projection]]` (`dimedb` → `rodedb`) with atomic watermark.
+/// 3. Declarative `[[sql.mirror]]` (`dimedb` → `rodedb`) with atomic watermark.
 #[tokio::test]
 async fn declarative_dimedb_to_rodedb_projection_with_atomic_watermark() {
     let config = r#"
@@ -544,11 +544,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE accounts_proj (
@@ -557,9 +557,9 @@ CREATE TABLE accounts_proj (
 );
 """
 
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "accounts_proj"
+[[sql.mirror]]
+from = "accounts"
+to = "accounts_proj"
 key_column = "id"
 row_column = "data"
 
@@ -586,12 +586,12 @@ handler = "handlers/proj.ts#getProjected"
 
     let ts = r#"
 export function createAccount(req: any, ctx: any) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, req.body);
+  const res = ctx.state.call("CreateAccount", ctx.requestId, req.body);
   return { status: 201, json: res };
 }
 
 export function debitAccount(req: any, ctx: any) {
-  const res = ctx.db.call("Debit", ctx.requestId, {
+  const res = ctx.state.call("Debit", ctx.requestId, {
     account: Number(req.params.id),
     amount: req.body.amount,
   });
@@ -599,7 +599,7 @@ export function debitAccount(req: any, ctx: any) {
 }
 
 export function getProjected(req: any, ctx: any) {
-  const res = ctx.store.query(
+  const res = ctx.sql.query(
     "SELECT id, data FROM accounts_proj WHERE id = $1",
     [Number(req.params.id)]
   );
@@ -664,7 +664,7 @@ export function getProjected(req: any, ctx: any) {
 
     let wm = sim
         .engine
-        .store
+        .sql
         .as_ref()
         .unwrap()
         .get_watermark("dimedb_applied_seq")
@@ -677,7 +677,7 @@ export function getProjected(req: any, ctx: any) {
 
 /// 4. Write-Capable `rodedb` Shadow Execution:
 ///    A staged v2 Cartridge in shadow mode mutates a discardable CoW write-overlay
-///    (`ctx.store.exec` + `ctx.store.query` + `ctx.store.tx`) and observes its own
+///    (`ctx.sql.exec` + `ctx.sql.query` + `ctx.sql.tx`) and observes its own
 ///    writes while leaving the live `rodedb` store 100% untouched.
 #[tokio::test]
 async fn write_capable_rodedb_shadow_execution_leaves_live_store_untouched() {
@@ -689,7 +689,7 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE items (
@@ -713,13 +713,13 @@ handler = "handlers/items.ts#listItems"
 
     let ts_v1 = r#"
 export function addItem(req: any, ctx: any) {
-  ctx.store.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [req.body.id, req.body.label]);
-  const all = ctx.store.query("SELECT id, label FROM items ORDER BY id ASC", []);
+  ctx.sql.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [req.body.id, req.body.label]);
+  const all = ctx.sql.query("SELECT id, label FROM items ORDER BY id ASC", []);
   return { status: 201, json: { version: "v1", count: all.rows.length } };
 }
 
 export function listItems(_req: any, ctx: any) {
-  const all = ctx.store.query("SELECT id, label FROM items ORDER BY id ASC", []);
+  const all = ctx.sql.query("SELECT id, label FROM items ORDER BY id ASC", []);
   return { status: 200, json: { rows: all.rows } };
 }
 "#;
@@ -727,12 +727,12 @@ export function listItems(_req: any, ctx: any) {
     let ts_v2_shadow = r#"
 export function addItem(req: any, ctx: any) {
   // Shadow v2 performs real SQL mutations on the CoW overlay and reads them back!
-  ctx.store.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [999, "shadow-only"]);
-  ctx.store.tx((tx: any) => {
+  ctx.sql.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [999, "shadow-only"]);
+  ctx.sql.tx((tx: any) => {
     tx.query("INSERT INTO items (id, label) VALUES ($1, $2)", [1000, "shadow-tx-only"]);
     return true;
   });
-  const seen = ctx.store.query("SELECT id, label FROM items WHERE id = 999", []);
+  const seen = ctx.sql.query("SELECT id, label FROM items WHERE id = 999", []);
   const saw = seen.rows.length === 1 && seen.rows[0].label === "shadow-only";
   if (!saw) {
     return { status: 500, json: { error: "shadow overlay did not see own write", seen } };
@@ -748,7 +748,7 @@ export function addItem(req: any, ctx: any) {
 }
 
 export function listItems(_req: any, ctx: any) {
-  const all = ctx.store.query("SELECT id, label FROM items ORDER BY id ASC", []);
+  const all = ctx.sql.query("SELECT id, label FROM items ORDER BY id ASC", []);
   return { status: 200, json: { rows: all.rows } };
 }
 "#;
@@ -825,9 +825,9 @@ fn unique_tmp_dir(prefix: &str) -> std::path::PathBuf {
     dir
 }
 
-/// 5. Live 3-node TCP Raft Single-Cluster Mode (`[db]` + `[store]` sharing ONE Raft group):
-///    Verifies `ctx.multiCommit` (accepted AND rejected atomicity), standalone `ctx.store.exec`
-///    and `ctx.store.tx` Raft replication, and full convergence across all 3 TCP nodes.
+/// 5. Live 3-node TCP Raft Single-Cluster Mode (`[state]` + `[sql]` sharing ONE Raft group):
+///    Verifies `ctx.multiCommit` (accepted AND rejected atomicity), standalone `ctx.sql.exec`
+///    and `ctx.sql.tx` Raft replication, and full convergence across all 3 TCP nodes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_tcp_raft_single_cluster_db_and_store_multicommit_and_standalone_writes() {
     let config = r#"
@@ -838,11 +838,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -883,7 +883,7 @@ handler = "handlers/app.ts#getState"
 
     let ts = r#"
 export function createAccount(req: any, ctx: any) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, req.body);
+  const res = ctx.state.call("CreateAccount", ctx.requestId, req.body);
   return { status: 201, json: res };
 }
 
@@ -901,7 +901,7 @@ export function checkout(req: any, ctx: any) {
 
 export function createOrderTx(req: any, ctx: any) {
   const { id, account, amount, note } = req.body;
-  const out = ctx.store.tx((tx: any) => {
+  const out = ctx.sql.tx((tx: any) => {
     tx.exec(
       "INSERT INTO orders (id, account_id, amount, note) VALUES ($1, $2, $3, $4)",
       [id, account, amount, note]
@@ -913,12 +913,12 @@ export function createOrderTx(req: any, ctx: any) {
 
 export function getState(req: any, ctx: any) {
   const account = Number(req.params.account);
-  const acct = ctx.db.get("accounts", account);
-  const orders = ctx.store.query(
+  const acct = ctx.state.get("accounts", account);
+  const orders = ctx.sql.query(
     "SELECT id, account_id, amount, note FROM orders WHERE account_id = $1 ORDER BY id ASC",
     [account]
   );
-  const fts = ctx.store.query(
+  const fts = ctx.sql.query(
     "SELECT id FROM orders WHERE note MATCH $1 ORDER BY id ASC",
     ["priority"]
   );
@@ -942,7 +942,7 @@ export function getState(req: any, ctx: any) {
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,
             addr: format!("127.0.0.1:{}", sys_ports[i]),
-            db_addr: Some(format!("127.0.0.1:{}", db_ports[i])),
+            state_addr: Some(format!("127.0.0.1:{}", db_ports[i])),
             url: format!("http://127.0.0.1:{}", 19100 + i),
         })
         .collect();
@@ -954,7 +954,7 @@ export function getState(req: any, ctx: any) {
         let cfg = ClusterConfig {
             node_id,
             listen: format!("127.0.0.1:{}", sys_ports[i]),
-            db_listen: Some(format!("127.0.0.1:{}", db_ports[i])),
+            state_listen: Some(format!("127.0.0.1:{}", db_ports[i])),
             auth_token: Some("single-cluster-psk".into()),
             read_consistency: "local".into(),
             forward_to_leader: true,
@@ -976,12 +976,12 @@ export function getState(req: any, ctx: any) {
         nodes.push(node);
     }
 
-    // Wait for the shared App (`[db]` + `[store]`) Raft leader.
+    // Wait for the shared App (`[state]` + `[sql]`) Raft leader.
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader_idx = loop {
         if let Some(pos) = nodes
             .iter()
-            .position(|n| n.db_role() == Some(Role::Leader) && n.store_role() == Some(Role::Leader))
+            .position(|n| n.state_role() == Some(Role::Leader) && n.sql_role() == Some(Role::Leader))
         {
             break pos;
         }
@@ -992,9 +992,9 @@ export function getState(req: any, ctx: any) {
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
     assert_eq!(
-        nodes[leader_idx].db_leader_id(),
-        nodes[leader_idx].store_leader_id(),
-        "[db] and [store] must share the exact same Raft group & leader"
+        nodes[leader_idx].state_leader_id(),
+        nodes[leader_idx].sql_leader_id(),
+        "[state] and [sql] must share the exact same Raft group & leader"
     );
 
     let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1049,7 +1049,7 @@ export function getState(req: any, ctx: any) {
     );
     assert_eq!(parse_json(&rej_resp.body)["committed"], false);
 
-    // 4. Standalone `ctx.store.tx` write on leader -> replicates through the same Raft group!
+    // 4. Standalone `ctx.sql.tx` write on leader -> replicates through the same Raft group!
     let tx_req = http::Request::builder()
         .method("POST")
         .uri("/orders")
@@ -1109,8 +1109,8 @@ export function getState(req: any, ctx: any) {
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
 
-/// 6. Live 3-node TCP Raft `[store]`-only cluster (no `[db]` configured):
-///    Verifies `sys_consensus` replicates `ctx.store.exec` and `ctx.store.tx` across
+/// 6. Live 3-node TCP Raft `[sql]`-only cluster (no `[state]` configured):
+///    Verifies `sys_consensus` replicates `ctx.sql.exec` and `ctx.sql.tx` across
 ///    all 3 nodes, and enforces `ReadIndex` when `read_consistency = "linearizable"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_tcp_raft_store_only_cluster_replicates_writes_and_enforces_read_index() {
@@ -1122,7 +1122,7 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE notes (
@@ -1146,12 +1146,12 @@ handler = "handlers/notes.ts#listNotes"
 
     let ts = r#"
 export function addNote(req: any, ctx: any) {
-  ctx.store.exec("INSERT INTO notes (id, body) VALUES ($1, $2)", [req.body.id, req.body.body]);
+  ctx.sql.exec("INSERT INTO notes (id, body) VALUES ($1, $2)", [req.body.id, req.body.body]);
   return { status: 201, json: { id: req.body.id } };
 }
 
 export function listNotes(_req: any, ctx: any) {
-  const res = ctx.store.query("SELECT id, body FROM notes ORDER BY id ASC", []);
+  const res = ctx.sql.query("SELECT id, body FROM notes ORDER BY id ASC", []);
   return { status: 200, json: { rows: res.rows } };
 }
 "#;
@@ -1164,7 +1164,7 @@ export function listNotes(_req: any, ctx: any) {
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,
             addr: format!("127.0.0.1:{}", sys_ports[i]),
-            db_addr: None,
+            state_addr: None,
             url: format!("http://127.0.0.1:{}", 19200 + i),
         })
         .collect();
@@ -1183,7 +1183,7 @@ export function listNotes(_req: any, ctx: any) {
         let cfg = ClusterConfig {
             node_id,
             listen: format!("127.0.0.1:{port}"),
-            db_listen: None,
+            state_listen: None,
             auth_token: Some("store-only-psk".into()),
             read_consistency: rc.into(),
             forward_to_leader: true,
@@ -1201,8 +1201,8 @@ export function listNotes(_req: any, ctx: any) {
             true,
         )
         .expect("start store-only cluster node");
-        assert!(node.db_role().is_none());
-        assert!(node.store_role().is_some());
+        assert!(node.state_role().is_none());
+        assert!(node.sql_role().is_some());
         engines.push(eng);
         nodes.push(node);
     }
@@ -1211,7 +1211,7 @@ export function listNotes(_req: any, ctx: any) {
     let leader_idx = loop {
         if let Some(pos) = nodes
             .iter()
-            .position(|n| n.store_role() == Some(Role::Leader))
+            .position(|n| n.sql_role() == Some(Role::Leader))
         {
             break pos;
         }
@@ -1301,7 +1301,7 @@ export function listNotes(_req: any, ctx: any) {
 }
 
 /// 7. Lagging follower `InstallSnapshot` catch-up in Single-Cluster Mode:
-///    Nodes 1 & 2 form a quorum and commit enough `MultiCommit` + `[store]` entries to
+///    Nodes 1 & 2 form a quorum and commit enough `MultiCommit` + `[sql]` entries to
 ///    compact the Raft log (`compact_threshold = 4`). Node 3 then starts fresh from empty
 ///    disk, receives a bundled `InstallSnapshot` (`dimedb` + `@app_snapshot` `rodedb` CoW
 ///    snapshot), converges completely on both engines, and applies subsequent live commits!
@@ -1315,11 +1315,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE ledger_log (
@@ -1351,7 +1351,7 @@ handler = "handlers/snap.ts#getState"
 
     let ts = r#"
 export function createAccount(req: any, ctx: any) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, req.body);
+  const res = ctx.state.call("CreateAccount", ctx.requestId, req.body);
   return { status: 201, json: res };
 }
 
@@ -1369,8 +1369,8 @@ export function addEntry(req: any, ctx: any) {
 
 export function getState(req: any, ctx: any) {
   const account = Number(req.params.account);
-  const acct = ctx.db.get("accounts", account);
-  const rows = ctx.store.query(
+  const acct = ctx.state.get("accounts", account);
+  const rows = ctx.sql.query(
     "SELECT id, delta FROM ledger_log WHERE account_id = $1 ORDER BY id ASC",
     [account]
   );
@@ -1387,7 +1387,7 @@ export function getState(req: any, ctx: any) {
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,
             addr: format!("127.0.0.1:{}", sys_ports[i]),
-            db_addr: Some(format!("127.0.0.1:{}", db_ports[i])),
+            state_addr: Some(format!("127.0.0.1:{}", db_ports[i])),
             url: format!("http://127.0.0.1:{}", 19300 + i),
         })
         .collect();
@@ -1397,7 +1397,7 @@ export function getState(req: any, ctx: any) {
         let cfg = ClusterConfig {
             node_id,
             listen: format!("127.0.0.1:{}", sys_ports[idx]),
-            db_listen: Some(format!("127.0.0.1:{}", db_ports[idx])),
+            state_listen: Some(format!("127.0.0.1:{}", db_ports[idx])),
             auth_token: Some("snap-cluster-psk".into()),
             read_consistency: "local".into(),
             forward_to_leader: true,
@@ -1425,7 +1425,7 @@ export function getState(req: any, ctx: any) {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader_idx = loop {
-        if let Some(pos) = nodes.iter().position(|n| n.db_role() == Some(Role::Leader)) {
+        if let Some(pos) = nodes.iter().position(|n| n.state_role() == Some(Role::Leader)) {
             break pos;
         }
         assert!(
@@ -1562,7 +1562,7 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -1586,12 +1586,12 @@ handler = "handlers/orders.ts#listOrders"
 
     let ts_v1 = r#"
 export function createOrder(req: any, ctx: any) {
-  ctx.store.exec("INSERT INTO orders (id, total) VALUES ($1, $2)", [req.body.id, req.body.total]);
+  ctx.sql.exec("INSERT INTO orders (id, total) VALUES ($1, $2)", [req.body.id, req.body.total]);
   return { status: 201, json: { id: req.body.id } };
 }
 
 export function listOrders(_req: any, ctx: any) {
-  const res = ctx.store.query("SELECT id, total FROM orders ORDER BY id ASC", []);
+  const res = ctx.sql.query("SELECT id, total FROM orders ORDER BY id ASC", []);
   return { status: 200, json: { rows: res.rows } };
 }
 "#;
@@ -1619,7 +1619,7 @@ version = 2
 [server]
 listen = "127.0.0.1:8080"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -1658,7 +1658,7 @@ version = 2
 [server]
 listen = "127.0.0.1:8080"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -1688,11 +1688,11 @@ handler = "handlers/orders.ts#listOrders"
 
     let ts_v2 = r#"
 export function createOrder(req: any, ctx: any) {
-  ctx.store.exec(
+  ctx.sql.exec(
     "INSERT INTO orders (id, total, status) VALUES ($1, $2, $3)",
     [req.body.id, req.body.total, req.body.status]
   );
-  ctx.store.exec(
+  ctx.sql.exec(
     "INSERT INTO audit_logs (id, msg) VALUES ($1, $2)",
     [req.body.id, "created-" + req.body.status]
   );
@@ -1700,11 +1700,11 @@ export function createOrder(req: any, ctx: any) {
 }
 
 export function listOrders(_req: any, ctx: any) {
-  const orders = ctx.store.query(
+  const orders = ctx.sql.query(
     "SELECT id, total, status FROM orders WHERE status = $1 ORDER BY id ASC",
     ["open"]
   );
-  const audits = ctx.store.query("SELECT id, msg FROM audit_logs ORDER BY id ASC", []);
+  const audits = ctx.sql.query("SELECT id, msg FROM audit_logs ORDER BY id ASC", []);
   return { status: 200, json: { open_orders: orders.rows, audits: audits.rows } };
 }
 "#;
@@ -1750,7 +1750,7 @@ export function listOrders(_req: any, ctx: any) {
     assert_eq!(body["audits"], json!([{ "id": 2, "msg": "created-open" }]));
 }
 
-/// 9. Phase 2: Hot-deploying a v2 Cartridge that adds a brand-new `[[store.projection]]`
+/// 9. Phase 2: Hot-deploying a v2 Cartridge that adds a brand-new `[[sql.mirror]]`
 ///    and target `rodedb` table dynamically starts projecting `dimedb` commits live!
 #[tokio::test]
 async fn hot_deploy_dynamically_adds_and_starts_store_projection() {
@@ -1762,11 +1762,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE meta (id UINT PRIMARY KEY);
@@ -1788,12 +1788,12 @@ handler = "handlers/app.ts#getProjected"
 
     let ts = r#"
 export function createAccount(req: any, ctx: any) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, req.body);
+  const res = ctx.state.call("CreateAccount", ctx.requestId, req.body);
   return { status: 201, json: res };
 }
 
 export function getProjected(req: any, ctx: any) {
-  const res = ctx.store.query(
+  const res = ctx.sql.query(
     "SELECT id, data FROM accounts_proj WHERE id = $1",
     [Number(req.params.id)]
   );
@@ -1804,7 +1804,7 @@ export function getProjected(req: any, ctx: any) {
     let src_v1 = MemSource::new(&[("bebox.toml", config_v1), ("handlers/app.ts", ts)]);
     let sim = SimBox::start(&src_v1, "bebox.toml", 6260).expect("SimBox start");
 
-    // Deploy v2 adding `accounts_proj` table + `[[store.projection]]` live!
+    // Deploy v2 adding `accounts_proj` table + `[[sql.mirror]]` live!
     let config_v2 = r#"
 [app]
 name = "dyn-proj"
@@ -1813,11 +1813,11 @@ version = 2
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE meta (id UINT PRIMARY KEY);
@@ -1827,9 +1827,9 @@ CREATE TABLE accounts_proj (
 );
 """
 
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "accounts_proj"
+[[sql.mirror]]
+from = "accounts"
+to = "accounts_proj"
 key_column = "id"
 row_column = "data"
 
@@ -1873,64 +1873,64 @@ handler = "handlers/app.ts#getProjected"
         }
         assert!(
             Instant::now() < deadline,
-            "hot-deployed [[store.projection]] did not project dimedb commit"
+            "hot-deployed [[sql.mirror]] did not project dimedb commit"
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
 }
 
-/// 10. Phase 2: Offline `compile_project` cross-validation (`[[store.projection]]`,
-///     `[[stream]].store_table`, `[store.queries]` static SQL binding + `UnindexedFullScan`
-///     warnings) and `render_store_plan` formatting for `bebox check` / `bebox plan`.
+/// 10. Phase 2: Offline `compile_project` cross-validation (`[[sql.mirror]]`,
+///     `[[stream]].sql_table`, `[sql.queries]` static SQL binding + `UnindexedFullScan`
+///     warnings) and `render_sql_plan` formatting for `bebox check` / `bebox plan`.
 #[test]
 fn compile_project_cross_validates_store_projections_streams_and_static_queries() {
-    // 1. Unknown `[store]` table in `[[store.projection]]` -> rejected!
+    // 1. Unknown `[sql]` table in `[[sql.mirror]]` -> rejected!
     let bad_proj = r#"
 [app]
 name = "bad-proj"
 version = 1
-[db]
+[state]
 preset = "ledger"
-[store]
+[sql]
 schema_sql = "CREATE TABLE other (id UINT PRIMARY KEY);"
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "missing_table"
+[[sql.mirror]]
+from = "accounts"
+to = "missing_table"
 "#;
     let err = compile_project(&MemSource::new(&[("bebox.toml", bad_proj)]), "bebox.toml")
         .err()
         .expect("unknown projection target table must fail");
     assert!(err.contains("missing_table"), "got: {err}");
 
-    // 2. Unknown `store_table` in `[[stream]]` -> rejected!
+    // 2. Unknown `sql_table` in `[[stream]]` -> rejected!
     let bad_stream = r#"
 [app]
 name = "bad-stream"
 version = 1
-[store]
+[sql]
 schema_sql = "CREATE TABLE orders (id UINT PRIMARY KEY);"
 [[stream]]
 path = "/events"
-store_table = "nonexistent"
+sql_table = "nonexistent"
 "#;
     let err = compile_project(&MemSource::new(&[("bebox.toml", bad_stream)]), "bebox.toml")
         .err()
-        .expect("unknown stream store_table must fail");
+        .expect("unknown stream sql_table must fail");
     assert!(err.contains("nonexistent"), "got: {err}");
 
-    // 3. Invalid SQL column in `[store.queries]` -> rejected offline!
+    // 3. Invalid SQL column in `[sql.queries]` -> rejected offline!
     let bad_query = r#"
 [app]
 name = "bad-query"
 version = 1
-[store]
+[sql]
 schema_sql = "CREATE TABLE orders (id UINT PRIMARY KEY, total INT NOT NULL);"
-[store.queries]
+[sql.queries]
 broken = "SELECT bogus_col FROM orders WHERE id = $1"
 "#;
     let err = compile_project(&MemSource::new(&[("bebox.toml", bad_query)]), "bebox.toml")
         .err()
-        .expect("invalid column in [store.queries] must fail offline");
+        .expect("invalid column in [sql.queries] must fail offline");
     assert!(err.contains("broken"), "got: {err}");
 
     // 4. Valid project with indexed + unindexed static queries, projections, and BM25/vector indexes!
@@ -1939,10 +1939,10 @@ broken = "SELECT bogus_col FROM orders WHERE id = $1"
 name = "good-plan"
 version = 1
 
-[db]
+[state]
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 memory_limit_mb = 128
 schema_sql = """
@@ -1962,23 +1962,23 @@ CREATE TABLE accounts_proj (
 );
 """
 
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "accounts_proj"
+[[sql.mirror]]
+from = "accounts"
+to = "accounts_proj"
 
 [[stream]]
 path = "/events/orders"
-store_table = "orders"
+sql_table = "orders"
 
-[store.queries]
+[sql.queries]
 by_org = "SELECT id, note FROM orders WHERE org_id = $1"
 full_scan = "SELECT id FROM orders WHERE note = $1"
 "#;
     let compiled = compile_project(&MemSource::new(&[("bebox.toml", good)]), "bebox.toml")
         .expect("valid project compiles");
-    assert_eq!(compiled.store_queries.len(), 2);
+    assert_eq!(compiled.sql_queries.len(), 2);
     let by_org = compiled
-        .store_queries
+        .sql_queries
         .iter()
         .find(|q| q.name == "by_org")
         .unwrap();
@@ -1988,7 +1988,7 @@ full_scan = "SELECT id FROM orders WHERE note = $1"
         by_org.warnings
     );
     let full_scan = compiled
-        .store_queries
+        .sql_queries
         .iter()
         .find(|q| q.name == "full_scan")
         .unwrap();
@@ -1997,12 +1997,12 @@ full_scan = "SELECT id FROM orders WHERE note = $1"
         "unindexed query should emit UnindexedFullScan warning"
     );
 
-    let plan_txt = render_store_plan(&compiled).expect("render_store_plan");
+    let plan_txt = render_sql_plan(&compiled).expect("render_sql_plan");
     assert!(plan_txt.contains("table orders"), "plan:\n{plan_txt}");
     assert!(plan_txt.contains("FULLTEXT (BM25)"), "plan:\n{plan_txt}");
     assert!(plan_txt.contains("VECTOR(dim=4"), "plan:\n{plan_txt}");
     assert!(
-        plan_txt.contains("dimedb.accounts -> rodedb.accounts_proj"),
+        plan_txt.contains("state.accounts -> sql.accounts_proj"),
         "plan:\n{plan_txt}"
     );
     assert!(
@@ -2011,9 +2011,9 @@ full_scan = "SELECT id FROM orders WHERE note = $1"
     );
 }
 
-/// 11. Phase 3: Polyglot SDK end-to-end test — Tier 3 Python SDK (`ctx.store.exec`,
-///     `with ctx.store.tx() as tx:` commit + rollback, `ctx.store.query`, `ctx.multi_commit`)
-///     AND Tier 2 Native Rust (`BoxHost::store_query`, `store_tx_*`, `multi_commit`) sharing
+/// 11. Phase 3: Polyglot SDK end-to-end test — Tier 3 Python SDK (`ctx.sql.exec`,
+///     `with ctx.sql.tx() as tx:` commit + rollback, `ctx.sql.query`, `ctx.multi_commit`)
+///     AND Tier 2 Native Rust (`BoxHost::sql_query`, `sql_tx_*`, `multi_commit`) sharing
 ///     the same embedded `dimedb` + `rodedb` inside one `BeboxEngine`.
 #[tokio::test]
 async fn polyglot_python_sdk_and_native_rust_handlers_share_store_and_multi_commit() {
@@ -2029,19 +2029,19 @@ async fn polyglot_python_sdk_and_native_rust_handlers_share_store_and_multi_comm
 
 @bebox.handler("py_write")
 def py_write(req, ctx):
-    ctx.store.exec(
+    ctx.sql.exec(
         "INSERT INTO notes (id, body) VALUES ($1, $2)",
         [req.body["id"], req.body["body"]],
     )
     # Context-manager tx commit
-    with ctx.store.tx() as tx:
+    with ctx.sql.tx() as tx:
         tx.exec(
             "INSERT INTO notes (id, body) VALUES ($1, $2)",
             [req.body["id"] + 100, "tx-committed"],
         )
     # Context-manager tx rollback on exception
     try:
-        with ctx.store.tx() as tx:
+        with ctx.sql.tx() as tx:
             tx.exec(
                 "INSERT INTO notes (id, body) VALUES ($1, $2)",
                 [req.body["id"] + 200, "tx-rolled-back"],
@@ -2049,7 +2049,7 @@ def py_write(req, ctx):
             raise RuntimeError("force rollback")
     except RuntimeError:
         pass
-    res = ctx.store.query("SELECT id, body FROM notes ORDER BY id ASC", [])
+    res = ctx.sql.query("SELECT id, body FROM notes ORDER BY id ASC", [])
     return bebox.json_response(201, {"rows": res["rows"]})
 
 @bebox.handler("py_multicommit")
@@ -2079,11 +2079,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE notes (
@@ -2127,13 +2127,13 @@ handler = "handlers/native.rs#summary"
     ]);
     let sim = SimBox::start(&src, "bebox.toml", 9191).expect("SimBox start");
 
-    // Register Tier 2 Native Rust handler exercising `BoxHost::db_get` + `BoxHost::store_query`.
+    // Register Tier 2 Native Rust handler exercising `BoxHost::state_get` + `BoxHost::sql_query`.
     sim.engine
         .native
         .register("handlers/native.rs#summary", |_req, host| {
-            let acct = host.db_get("accounts", &json!(1)).ok().flatten();
+            let acct = host.state_get("accounts", &json!(1)).ok().flatten();
             let notes = host
-                .store_query("SELECT id, body FROM notes ORDER BY id ASC", &[])
+                .sql_query("SELECT id, body FROM notes ORDER BY id ASC", &[])
                 .unwrap_or_else(|e| json!({ "error": e }));
             bebox_abi::HandlerResponse::json(
                 200,
@@ -2143,13 +2143,13 @@ handler = "handlers/native.rs#summary"
 
     // Seed dimedb account 1 with balance 300 via native db handle.
     sim.engine
-        .db
+        .state
         .as_ref()
         .unwrap()
         .call_json("CreateAccount", 1, &json!({ "account": 1, "balance": 300 }))
         .expect("create account");
 
-    // 1. Python worker exercises `ctx.store.exec`, `with ctx.store.tx()` commit + rollback, `ctx.store.query`.
+    // 1. Python worker exercises `ctx.sql.exec`, `with ctx.sql.tx()` commit + rollback, `ctx.sql.query`.
     let r1 = sim
         .send(
             "POST",
@@ -2222,18 +2222,18 @@ handler = "handlers/native.rs#summary"
     let _ = std::fs::remove_dir_all(&worker_dir);
 }
 
-/// 12. Phase 4: `ReadSetCache` rejects stale `[store]` HTTP cache writes when a
+/// 12. Phase 4: `ReadSetCache` rejects stale `[sql]` HTTP cache writes when a
 ///     concurrent `rodedb` commit at `seq > store_read_seq` already touched an
 ///     intersecting key or index range.
 #[test]
 fn phase4_readset_cache_rejects_stale_store_put_after_concurrent_commit() {
-    use bebox_abi::{KeyBound, ReadSet, StoreRangeDep};
+    use bebox_abi::{KeyBound, ReadSet, SqlRangeDep};
     use bebox_core::ReadSetCache;
     use unsworn_core::store::CachedResponse;
 
     let cache = ReadSetCache::new_system();
     let mut rs = ReadSet::default();
-    rs.record_store_range(StoreRangeDep {
+    rs.record_sql_range(SqlRangeDep {
         table: "orders".into(),
         index: "idx_orders_org".into(),
         start: KeyBound::Included(b"org:42:".to_vec()),
@@ -2241,7 +2241,7 @@ fn phase4_readset_cache_rejects_stale_store_put_after_concurrent_commit() {
     });
 
     // Concurrent commit at seq=6 touches a key inside org:42's range.
-    cache.invalidate_store_change_at_seq(6, &[b"org:42:order1".to_vec()]);
+    cache.invalidate_sql_change_at_seq(6, &[b"org:42:order1".to_vec()]);
 
     let resp_stale = CachedResponse {
         status: 200,
@@ -2272,7 +2272,7 @@ fn phase4_readset_cache_rejects_stale_store_put_after_concurrent_commit() {
     );
 }
 
-/// 13. Phase 4: `[[store.projection]]` backfills pre-existing `dimedb` rows immediately
+/// 13. Phase 4: `[[sql.mirror]]` backfills pre-existing `dimedb` rows immediately
 ///     when added via hot-deploy (no new `dimedb` writes required!).
 #[tokio::test]
 async fn phase4_projection_backfills_preexisting_dimedb_rows_on_startup_and_deploy() {
@@ -2282,10 +2282,10 @@ name = "backfill-proj"
 version = 1
 [server]
 listen = "127.0.0.1:8080"
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
-[store]
+[sql]
 dir = "data/store"
 schema_sql = "CREATE TABLE placeholder (id UINT PRIMARY KEY);"
 
@@ -2304,17 +2304,17 @@ handler = "handlers/app.ts#listProjected"
 
     let ts = r#"
 export function createAccount(req: any, ctx: any) {
-  return { status: 201, json: ctx.db.call("CreateAccount", ctx.requestId, req.body) };
+  return { status: 201, json: ctx.state.call("CreateAccount", ctx.requestId, req.body) };
 }
 export function listProjected(_req: any, ctx: any) {
-  return { status: 200, json: { rows: ctx.store.query("SELECT id, data FROM accounts_proj ORDER BY id ASC", []).rows } };
+  return { status: 200, json: { rows: ctx.sql.query("SELECT id, data FROM accounts_proj ORDER BY id ASC", []).rows } };
 }
 "#;
 
     let src_v1 = MemSource::new(&[("bebox.toml", config_v1), ("handlers/app.ts", ts)]);
     let sim = SimBox::start(&src_v1, "bebox.toml", 4411).expect("SimBox start");
 
-    // Seed two dimedb accounts BEFORE any [[store.projection]] exists!
+    // Seed two dimedb accounts BEFORE any [[sql.mirror]] exists!
     for (acct, bal) in [(10, 100), (20, 250)] {
         let r = sim
             .send(
@@ -2327,25 +2327,25 @@ export function listProjected(_req: any, ctx: any) {
         assert_eq!(r.status.as_u16(), 201);
     }
 
-    // Hot-deploy v2 adding `accounts_proj` + `[[store.projection]]` -> immediate backfill!
+    // Hot-deploy v2 adding `accounts_proj` + `[[sql.mirror]]` -> immediate backfill!
     let config_v2 = r#"
 [app]
 name = "backfill-proj"
 version = 2
 [server]
 listen = "127.0.0.1:8080"
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE placeholder (id UINT PRIMARY KEY);
 CREATE TABLE accounts_proj (id UINT PRIMARY KEY, data JSONB NOT NULL);
 """
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "accounts_proj"
+[[sql.mirror]]
+from = "accounts"
+to = "accounts_proj"
 
 [[route]]
 path = "/accounts"
@@ -2381,9 +2381,9 @@ handler = "handlers/app.ts#listProjected"
     assert_eq!(rows[1]["data"]["balance"], 250);
 }
 
-/// 14. Phase 4: Shadow overlay shares writes between `ctx.store.tx(...)` and subsequent
-///     `ctx.store.query(...)` within the same shadow request, and cleanly skips recording
-///     spurious 500 shadow reports when a mutating route touches `[db]` (`dimedb`).
+/// 14. Phase 4: Shadow overlay shares writes between `ctx.sql.tx(...)` and subsequent
+///     `ctx.sql.query(...)` within the same shadow request, and cleanly skips recording
+///     spurious 500 shadow reports when a mutating route touches `[state]` (`dimedb`).
 #[tokio::test]
 async fn phase4_shadow_overlay_shares_tx_writes_and_skips_db_mutating_routes() {
     let config = r#"
@@ -2392,10 +2392,10 @@ name = "shadow-consistent"
 version = 1
 [server]
 listen = "127.0.0.1:8080"
-[db]
+[state]
 dir = "data/ledger"
 preset = "ledger"
-[store]
+[sql]
 dir = "data/store"
 schema_sql = "CREATE TABLE items (id UINT PRIMARY KEY, label TEXT NOT NULL);"
 
@@ -2414,14 +2414,14 @@ handler = "handlers/app.ts#createAccount"
 
     let ts_v1 = r#"
 export function addItem(req: any, ctx: any) {
-  ctx.store.tx((tx: any) => {
+  ctx.sql.tx((tx: any) => {
     tx.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [req.body.id, req.body.label]);
   });
-  const seen = ctx.store.query("SELECT id, label FROM items WHERE id = $1", [req.body.id]);
+  const seen = ctx.sql.query("SELECT id, label FROM items WHERE id = $1", [req.body.id]);
   return { status: 201, json: { saw_tx_row: seen.rows.length === 1, row: seen.rows[0] || null } };
 }
 export function createAccount(req: any, ctx: any) {
-  return { status: 201, json: ctx.db.call("CreateAccount", ctx.requestId, req.body) };
+  return { status: 201, json: ctx.state.call("CreateAccount", ctx.requestId, req.body) };
 }
 "#;
 
@@ -2436,7 +2436,7 @@ export function createAccount(req: any, ctx: any) {
         .apply_cartridge_op(2, CartridgeOp::SetShadow { version: Some(2) })
         .expect("enable shadow v2");
 
-    // 1. Mutating `[store]` route using `ctx.store.tx` followed by `ctx.store.query`:
+    // 1. Mutating `[sql]` route using `ctx.sql.tx` followed by `ctx.sql.query`:
     //    shadow MUST see its own `tx` write and match live v1's response body!
     let r_item = sim
         .send(
@@ -2454,10 +2454,10 @@ export function createAccount(req: any, ctx: any) {
     assert_eq!(reports[0].shadow_status, 201);
     assert!(
         reports[0].body_match,
-        "shadow v2 must see its own ctx.store.tx() write in subsequent ctx.store.query()"
+        "shadow v2 must see its own ctx.sql.tx() write in subsequent ctx.sql.query()"
     );
 
-    // 2. Mutating `[db]` route: shadow is intentionally blocked from mutating dimedb, so
+    // 2. Mutating `[state]` route: shadow is intentionally blocked from mutating dimedb, so
     //    it MUST NOT pollute `shadow_reports` with a spurious 500 mismatch!
     let r_acct = sim
         .send(
@@ -2485,13 +2485,13 @@ name = "store-sse"
 version = 1
 [server]
 listen = "127.0.0.1:8080"
-[store]
+[sql]
 dir = "data/store"
 schema_sql = "CREATE TABLE items (id UINT PRIMARY KEY, label TEXT NOT NULL);"
 
 [[stream]]
 path = "/events/items"
-store_table = "items"
+sql_table = "items"
 key_query = "id"
 
 [[route]]
@@ -2510,18 +2510,18 @@ handler = "handlers/app.ts#delItem"
 
     let ts = r#"
 export function putItem(req: any, ctx: any) {
-  ctx.store.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [req.body.id, req.body.label]);
+  ctx.sql.exec("INSERT INTO items (id, label) VALUES ($1, $2)", [req.body.id, req.body.label]);
   return { status: 201, json: { ok: true } };
 }
 export function delItem(req: any, ctx: any) {
-  ctx.store.exec("DELETE FROM items WHERE id = $1", [Number(req.params.id)]);
+  ctx.sql.exec("DELETE FROM items WHERE id = $1", [Number(req.params.id)]);
   return { status: 200, json: { ok: true } };
 }
 "#;
 
     let src = MemSource::new(&[("bebox.toml", config), ("handlers/app.ts", ts)]);
     let sim = SimBox::start(&src, "bebox.toml", 4433).expect("SimBox start");
-    let mut rx = sim.engine.subscribe_store_changes();
+    let mut rx = sim.engine.subscribe_sql_changes();
 
     let r1 = sim
         .send(
@@ -2554,7 +2554,7 @@ export function delItem(req: any, ctx: any) {
     assert_eq!(ev_del.row, None);
 }
 
-/// 16. Phase 4: Automatic SSI OCC conflict retry in `ctx.store.tx(...)` under
+/// 16. Phase 4: Automatic SSI OCC conflict retry in `ctx.sql.tx(...)` under
 ///     concurrent hot-row updates (16 concurrent increments -> exact count 16, zero errors).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase4_ssi_conflict_auto_retry_converges_under_concurrent_increments() {
@@ -2564,7 +2564,7 @@ name = "ssi-retry"
 version = 1
 [server]
 listen = "127.0.0.1:8080"
-[store]
+[sql]
 dir = "data/store"
 schema_sql = "CREATE TABLE counters (id UINT PRIMARY KEY, val INT NOT NULL);"
 
@@ -2589,11 +2589,11 @@ handler = "handlers/app.ts#getCounter"
 
     let ts = r#"
 export function initCounter(_req: any, ctx: any) {
-  ctx.store.exec("INSERT INTO counters (id, val) VALUES (1, 0)", []);
+  ctx.sql.exec("INSERT INTO counters (id, val) VALUES (1, 0)", []);
   return { status: 201, json: { ok: true } };
 }
 export function incCounter(_req: any, ctx: any) {
-  const next = ctx.store.tx((tx: any) => {
+  const next = ctx.sql.tx((tx: any) => {
     const cur = tx.query("SELECT val FROM counters WHERE id = 1", []).rows[0].val;
     const updated = cur + 1;
     tx.exec("UPDATE counters SET val = $1 WHERE id = 1", [updated]);
@@ -2602,7 +2602,7 @@ export function incCounter(_req: any, ctx: any) {
   return { status: 200, json: { val: next } };
 }
 export function getCounter(_req: any, ctx: any) {
-  const val = ctx.store.query("SELECT val FROM counters WHERE id = 1", []).rows[0].val;
+  const val = ctx.sql.query("SELECT val FROM counters WHERE id = 1", []).rows[0].val;
   return { status: 200, json: { val } };
 }
 "#;
@@ -2641,25 +2641,25 @@ export function getCounter(_req: any, ctx: any) {
     );
 }
 
-/// 17. Phase 5 — Container image (`bebox build --target image`) `[store].dir` support:
-///     Creates, `chown bebox:bebox`s, and `.dockerignore`s relative `[store].dir` paths outside
-///     `/app/data`, and creates + `chown`s absolute `[store].dir` mount paths without emitting
+/// 17. Phase 5 — Container image (`bebox build --target image`) `[sql].dir` support:
+///     Creates, `chown bebox:bebox`s, and `.dockerignore`s relative `[sql].dir` paths outside
+///     `/app/data`, and creates + `chown`s absolute `[sql].dir` mount paths without emitting
 ///     absolute paths into `.dockerignore`.
 #[test]
 fn phase5_container_image_creates_chowns_and_ignores_store_dir() {
     let ts_handler = r#"export function ok() { return { status: 200, json: { ok: true } }; }"#;
 
-    // Case A: relative `[store].dir` outside `/app/data`.
+    // Case A: relative `[sql].dir` outside `/app/data`.
     let rel_cfg = r#"
 [app]
 name = "store-rel-img"
 version = 1
 
-[db]
+[state]
 dir = "state/dimedb"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "var/rodedb-store"
 schema_sql = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);"
 
@@ -2679,11 +2679,11 @@ handler = "handlers/app.ts#ok"
     ));
     let gen_rel = bebox_core::generate_container_image(&rel_src, "bebox.toml", &out_rel, None)
         .expect("generate relative store image");
-    assert_eq!(gen_rel.store_dir.as_deref(), Some("var/rodedb-store"));
+    assert_eq!(gen_rel.sql_dir.as_deref(), Some("var/rodedb-store"));
     let df_rel = std::fs::read_to_string(&gen_rel.dockerfile_path).unwrap();
     assert!(
         df_rel.contains("\"/app/state/dimedb\"") && df_rel.contains("\"/app/var/rodedb-store\""),
-        "Dockerfile must install -d and chown both [db].dir and [store].dir:\n{df_rel}"
+        "Dockerfile must install -d and chown both [state].dir and [sql].dir:\n{df_rel}"
     );
     assert!(
         df_rel.contains("chown -R bebox:bebox")
@@ -2692,25 +2692,25 @@ handler = "handlers/app.ts#ok"
                 .find(|l| l.starts_with("RUN chown -R bebox:bebox"))
                 .unwrap()
                 .contains("\"/app/var/rodedb-store\""),
-        "chown line must include [store].dir:\n{df_rel}"
+        "chown line must include [sql].dir:\n{df_rel}"
     );
     let ign_rel = std::fs::read_to_string(&gen_rel.dockerignore_path).unwrap();
     assert!(
         ign_rel.lines().any(|l| l == "var/rodedb-store"),
-        ".dockerignore must ignore relative [store].dir:\n{ign_rel}"
+        ".dockerignore must ignore relative [sql].dir:\n{ign_rel}"
     );
     assert!(
         ign_rel.lines().any(|l| l == "state/dimedb"),
-        ".dockerignore must ignore relative [db].dir:\n{ign_rel}"
+        ".dockerignore must ignore relative [state].dir:\n{ign_rel}"
     );
 
-    // Case B: absolute `[store].dir` (e.g. Railway/Fly mounted volume outside `/data`).
+    // Case B: absolute `[sql].dir` (e.g. Railway/Fly mounted volume outside `/data`).
     let abs_cfg = r#"
 [app]
 name = "store-abs-img"
 version = 1
 
-[store]
+[sql]
 dir = "/mnt/nvme/rodedb"
 schema_sql = "CREATE TABLE notes (id INT PRIMARY KEY, body TEXT NOT NULL);"
 
@@ -2730,11 +2730,11 @@ handler = "handlers/app.ts#ok"
     ));
     let gen_abs = bebox_core::generate_container_image(&abs_src, "bebox.toml", &out_abs, None)
         .expect("generate absolute store image");
-    assert_eq!(gen_abs.store_dir.as_deref(), Some("/mnt/nvme/rodedb"));
+    assert_eq!(gen_abs.sql_dir.as_deref(), Some("/mnt/nvme/rodedb"));
     let df_abs = std::fs::read_to_string(&gen_abs.dockerfile_path).unwrap();
     assert!(
         df_abs.contains("\"/mnt/nvme/rodedb\""),
-        "Dockerfile must install -d and chown absolute [store].dir:\n{df_abs}"
+        "Dockerfile must install -d and chown absolute [sql].dir:\n{df_abs}"
     );
     let ign_abs = std::fs::read_to_string(&gen_abs.dockerignore_path).unwrap();
     assert!(
@@ -2746,11 +2746,11 @@ handler = "handlers/app.ts#ok"
     let _ = std::fs::remove_dir_all(&out_abs);
 }
 
-/// 18. Phase 5 — `boxc` slim feature gating (`store` omitted when `[store]` absent) &
-///     Tier 0 static SQL fusion via `rodedb::QueryCodegenSpec` (synthesized `tier0_store.rs`
+/// 18. Phase 5 — `boxc` slim feature gating (`sql` omitted when `[sql]` absent) &
+///     Tier 0 static SQL fusion via `rodedb::QueryCodegenSpec` (synthesized `tier0_sql.rs`
 ///     with typed rows & params actually compiles with `cargo check`!).
 #[test]
-fn phase5_boxc_slim_store_feature_and_tier0_sql_fusion() {
+fn phase5_boxc_slim_sql_feature_and_tier0_sql_fusion() {
     let ws_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -2760,10 +2760,10 @@ fn phase5_boxc_slim_store_feature_and_tier0_sql_fusion() {
         .unwrap()
         .as_nanos();
 
-    // Part A: Slim app WITHOUT `[store]` -> `boxc` MUST omit `"store"` feature completely!
+    // Part A: Slim app WITHOUT `[sql]` -> `boxc` MUST omit `"sql"` feature completely!
     let slim_cfg = r#"
 [app]
-name = "slim-no-store"
+name = "slim-no-sql"
 version = 1
 
 [[route]]
@@ -2781,29 +2781,29 @@ respond = { status = 200, json = { ok = true } }
         &ws_root,
         bebox_core::BuildOptimizers::default(),
     )
-    .expect("generate slim crate without store");
+    .expect("generate slim crate without sql");
     assert!(
-        !slim_gen.enabled_features.iter().any(|f| f == "store"),
-        "slim crate without [store] must not enable `store` feature: {:?}",
+        !slim_gen.enabled_features.iter().any(|f| f == "sql"),
+        "slim crate without [sql] must not enable `sql` feature: {:?}",
         slim_gen.enabled_features
     );
-    assert_eq!(slim_gen.tier0_store_queries, 0);
-    assert!(!slim_dir.join("src/tier0_store.rs").exists());
+    assert_eq!(slim_gen.tier0_sql_queries, 0);
+    assert!(!slim_dir.join("src/tier0_sql.rs").exists());
     let slim_cargo = std::fs::read_to_string(slim_dir.join("Cargo.toml")).unwrap();
     assert!(
-        !slim_cargo.contains("\"store\""),
-        "slim Cargo.toml must not enable `store`: {slim_cargo}"
+        !slim_cargo.contains("\"sql\""),
+        "slim Cargo.toml must not enable `sql`: {slim_cargo}"
     );
 
-    // Part B: Store-enabled app with `[store.queries]` + Tier 2 native Rust handler calling
-    //         `crate::tier0_store::*` -> generates typed `tier0_store.rs` and compiles cleanly!
+    // Part B: SQL-enabled app with `[sql.queries]` + Tier 2 native Rust handler calling
+    //         `crate::tier0_sql::*` -> generates typed `tier0_sql.rs` and compiles cleanly!
     let fused_cfg = r#"
 [app]
-name = "fused-store-app"
+name = "fused-sql-app"
 version = 1
 
-[store]
-dir = "data/store"
+[sql]
+dir = "data/sql"
 schema_sql = """
 CREATE TABLE items (
     id INT PRIMARY KEY,
@@ -2814,7 +2814,7 @@ CREATE TABLE items (
 CREATE INDEX idx_items_price ON items (price);
 """
 
-[store.queries]
+[sql.queries]
 get_item = "SELECT id, name, note, price FROM items WHERE id = $1"
 insert_item = "INSERT INTO items (id, name, note, price) VALUES ($1, $2, $3, $4)"
 
@@ -2834,16 +2834,16 @@ pub fn get_item(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         .get("id")
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
         .unwrap_or(0);
-    let rows: Vec<crate::tier0_store::GetItemRow> = match crate::tier0_store::get_item(host, id) {
+    let rows: Vec<crate::tier0_sql::GetItemRow> = match crate::tier0_sql::get_item(host, id) {
         Ok(r) => r,
         Err(e) => return HandlerResponse::json(500, json!({ "error": e })),
     };
-    let _affected: u64 = match crate::tier0_store::insert_item(host, id + 1, "x", "note", 10) {
+    let _affected: u64 = match crate::tier0_sql::insert_item(host, id + 1, "x", "note", 10) {
         Ok(n) => n,
         Err(e) => return HandlerResponse::json(500, json!({ "error": e })),
     };
     HandlerResponse::json(200, json!({
-        "sql": crate::tier0_store::GET_ITEM_SQL,
+        "sql": crate::tier0_sql::GET_ITEM_SQL,
         "rows": rows,
     }))
 }
@@ -2860,21 +2860,21 @@ pub fn get_item(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         &ws_root,
         bebox_core::BuildOptimizers::default(),
     )
-    .expect("generate fused store crate");
+    .expect("generate fused sql crate");
     assert!(
-        fused_gen.enabled_features.iter().any(|f| f == "store"),
-        "store app must enable `store` feature: {:?}",
+        fused_gen.enabled_features.iter().any(|f| f == "sql"),
+        "sql app must enable `sql` feature: {:?}",
         fused_gen.enabled_features
     );
-    assert_eq!(fused_gen.tier0_store_queries, 2);
+    assert_eq!(fused_gen.tier0_sql_queries, 2);
 
-    let tier0_store_rs = std::fs::read_to_string(fused_dir.join("src/tier0_store.rs")).unwrap();
-    assert!(tier0_store_rs.contains("pub struct GetItemRow"));
-    assert!(tier0_store_rs.contains("pub note: Option<String>,"));
-    assert!(tier0_store_rs.contains(
+    let tier0_sql_rs = std::fs::read_to_string(fused_dir.join("src/tier0_sql.rs")).unwrap();
+    assert!(tier0_sql_rs.contains("pub struct GetItemRow"));
+    assert!(tier0_sql_rs.contains("pub note: Option<String>,"));
+    assert!(tier0_sql_rs.contains(
         "pub fn get_item(host: &dyn BoxHost, p1: i64) -> Result<Vec<GetItemRow>, String>"
     ));
-    assert!(tier0_store_rs.contains("pub fn insert_item(host: &dyn BoxHost, p1: i64, p2: &str, p3: &str, p4: i64) -> Result<u64, String>"));
+    assert!(tier0_sql_rs.contains("pub fn insert_item(host: &dyn BoxHost, p1: i64, p2: &str, p3: &str, p4: i64) -> Result<u64, String>"));
 
     // Actually compile the synthesized crate with `cargo check` using the workspace target dir!
     let status = std::process::Command::new("cargo")
@@ -2886,7 +2886,7 @@ pub fn get_item(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
         .expect("invoke cargo check on synthesized boxc crate");
     assert!(
         status.status.success(),
-        "synthesized boxc tier0_store crate failed to compile!\nstdout:\n{}\nstderr:\n{}",
+        "synthesized boxc tier0_sql crate failed to compile!\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&status.stdout),
         String::from_utf8_lossy(&status.stderr)
     );
@@ -2895,7 +2895,7 @@ pub fn get_item(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let _ = std::fs::remove_dir_all(&fused_dir);
 }
 
-/// 19. Phase 5 — `bebox-sim` crash-recovery for `[store]` via persistent `rodedb::SimDir`:
+/// 19. Phase 5 — `bebox-sim` crash-recovery for `[sql]` via persistent `rodedb::SimDir`:
 ///     Commits rows + secondary index entries through HTTP routes, takes a torn-write
 ///     `rodedb::SimDir::crash_snapshot(..., true)`, drops `SimBox`, restarts via
 ///     `SimBox::start_with_state(..., Some(post_crash), ...)`, and verifies 100% durability
@@ -2907,7 +2907,7 @@ async fn phase5_simbox_store_crash_restart_durability() {
 name = "sim-store-crash"
 version = 1
 
-[store]
+[sql]
 dir = "data/store"
 schema_sql = """
 CREATE TABLE orders (
@@ -2933,14 +2933,14 @@ handler = "handlers/orders.ts#byCustomer"
     let ts = r#"
 export function create(req: any, ctx: any) {
   const b = req.body;
-  ctx.store.exec(
+  ctx.sql.exec(
     "INSERT INTO orders (id, customer, total_cents) VALUES ($1, $2, $3)",
     [b.id, b.customer, b.total_cents]
   );
   return { status: 201, json: { id: b.id } };
 }
 export function byCustomer(req: any, ctx: any) {
-  const rows = ctx.store.query(
+  const rows = ctx.sql.query(
     "SELECT id, customer, total_cents FROM orders WHERE customer = $1 ORDER BY id",
     [req.params.customer]
   ).rows;
@@ -2979,7 +2979,7 @@ export function byCustomer(req: any, ctx: any) {
     // Simulate sudden power loss with torn writes enabled on `rodedb::SimDir`!
     let app_dir = sim1.dir.clone();
     let sys_dir = sim1.sys_dir.clone();
-    let crashed_store_dir = sim1.store_dir.crash_snapshot(9001, true);
+    let crashed_store_dir = sim1.sql_dir.crash_snapshot(9001, true);
     let clock = Arc::clone(&sim1.clock);
     let outbound = Arc::clone(&sim1.outbound);
     drop(sim1);
@@ -3024,7 +3024,7 @@ export function byCustomer(req: any, ctx: any) {
         .as_u16(),
         201
     );
-    let crashed_store_dir2 = sim2.store_dir.crash_snapshot(9002, true);
+    let crashed_store_dir2 = sim2.sql_dir.crash_snapshot(9002, true);
     drop(sim2);
 
     let sim3 = SimBox::start_with_state(
@@ -3054,7 +3054,7 @@ export function byCustomer(req: any, ctx: any) {
 }
 
 /// 20. Phase 6 — End-to-end regression test for `examples/commerce-store`:
-///     Verifies `[db]` + `[store]`, `[[store.projection]]`, `[store.queries]`, BM25 & vector
+///     Verifies `[state]` + `[sql]`, `[[sql.mirror]]`, `[sql.queries]`, BM25 & vector
 ///     search, surgical `ReadSetCache` hit, and atomic `ctx.multiCommit` checkout.
 #[tokio::test]
 async fn phase6_commerce_store_example_end_to_end() {
@@ -3063,10 +3063,10 @@ async fn phase6_commerce_store_example_end_to_end() {
     let src = bebox_core::config::FsSource::new(&example_dir);
 
     let compiled = compile_project(&src, "bebox.toml").expect("compile commerce-store");
-    assert!(compiled.db_config.is_some());
-    assert!(compiled.store_config.is_some());
-    assert_eq!(compiled.store_queries.len(), 4);
-    for q in &compiled.store_queries {
+    assert!(compiled.state_config.is_some());
+    assert!(compiled.sql_config.is_some());
+    assert_eq!(compiled.sql_queries.len(), 4);
+    for q in &compiled.sql_queries {
         assert!(
             q.warnings.is_empty(),
             "commerce-store static query `{}` should have zero plan warnings: {:?}",
@@ -3083,7 +3083,7 @@ async fn phase6_commerce_store_example_end_to_end() {
         200
     );
 
-    // 1. Create account in `dimedb` and wait briefly for `[[store.projection]]` -> `account_views`.
+    // 1. Create account in `dimedb` and wait briefly for `[[sql.mirror]]` -> `account_views`.
     let acct = sim
         .send(
             "POST",
@@ -3186,4 +3186,145 @@ async fn phase6_commerce_store_example_end_to_end() {
     assert_eq!(orders_arr.len(), 1);
     assert_eq!(orders_arr[0]["id"], 501);
     assert_eq!(orders_arr[0]["total_cents"], 1200);
+}
+
+/// 21. Relative runtime paths (`[state].dir`, `[sql].dir`, `__bebox_system`) resolve
+///     against the `-C <dir>` project root (`FsSource::fs_root`) rather than process CWD,
+///     while absolute paths remain untouched.
+#[tokio::test]
+async fn relative_paths_resolve_against_project_root_not_process_cwd() {
+    let project_dir = unique_tmp_dir("bebox-rel-root-proj");
+    let abs_sql_dir = unique_tmp_dir("bebox-rel-root-abs-sql");
+
+    // Case A: relative `[state].dir` and `[sql].dir` land inside `project_dir`.
+    let config_rel = r#"
+[app]
+name = "rel-root-test"
+version = 1
+
+[state]
+dir = "data/custom_state"
+preset = "ledger"
+
+[sql]
+dir = "data/custom_sql"
+schema_sql = "CREATE TABLE notes (id UINT PRIMARY KEY, body TEXT NOT NULL);"
+
+[[route]]
+path = "/health"
+method = "GET"
+auth = "none"
+respond = { status = 200, json = { ok = true } }
+"#;
+    std::fs::write(project_dir.join("bebox.toml"), config_rel).expect("write bebox.toml");
+
+    let src_rel = bebox_core::config::FsSource::new(&project_dir);
+    let eng_rel = bebox_runtime::BeboxEngine::open_from_source(
+        &src_rel,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        Arc::new(MockOutbound::default()),
+        true,
+    )
+    .expect("open_from_source with relative dirs");
+
+    assert_eq!(eng_rel.project_root(), Some(project_dir.as_path()));
+    assert!(
+        project_dir.join("data/custom_state").exists(),
+        "relative [state].dir must be created under project_dir"
+    );
+    assert!(
+        project_dir.join("data/custom_sql").exists(),
+        "relative [sql].dir must be created under project_dir"
+    );
+    assert!(
+        project_dir.join("data/custom_state/__bebox_system").exists(),
+        "__bebox_system must be created under project_dir/[state].dir"
+    );
+    assert!(
+        !std::path::Path::new("data/custom_state").exists(),
+        "process CWD must not receive relative [state].dir"
+    );
+    assert!(
+        !std::path::Path::new("data/custom_sql").exists(),
+        "process CWD must not receive relative [sql].dir"
+    );
+    drop(eng_rel);
+
+    // Case B: absolute `[sql].dir` is preserved verbatim.
+    let project_dir_abs = unique_tmp_dir("bebox-abs-root-proj");
+    let config_abs = format!(
+        r#"
+[app]
+name = "abs-root-test"
+version = 1
+
+[sql]
+dir = "{}"
+schema_sql = "CREATE TABLE notes (id UINT PRIMARY KEY, body TEXT NOT NULL);"
+
+[[route]]
+path = "/health"
+method = "GET"
+auth = "none"
+respond = {{ status = 200, json = {{ ok = true }} }}
+"#,
+        abs_sql_dir.display()
+    );
+    std::fs::write(project_dir_abs.join("bebox.toml"), config_abs).expect("write abs bebox.toml");
+    let src_abs = bebox_core::config::FsSource::new(&project_dir_abs);
+    assert_eq!(
+        bebox_core::resolve_project_path(&src_abs, &abs_sql_dir.to_string_lossy()),
+        abs_sql_dir
+    );
+    let eng_abs = bebox_runtime::BeboxEngine::open_from_source(
+        &src_abs,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        Arc::new(MockOutbound::default()),
+        true,
+    )
+    .expect("open_from_source with absolute sql dir");
+    assert!(
+        abs_sql_dir.join("__bebox_system").exists(),
+        "__bebox_system must live under absolute [sql].dir when [state] is absent"
+    );
+    drop(eng_abs);
+
+    // Case C: neither `[state]` nor `[sql]` -> default `"data/__bebox_system"` lands inside project_dir.
+    let project_dir_bare = unique_tmp_dir("bebox-bare-root-proj");
+    let config_bare = r#"
+[app]
+name = "bare-root-test"
+version = 1
+
+[[route]]
+path = "/health"
+method = "GET"
+auth = "none"
+respond = { status = 200, json = { ok = true } }
+"#;
+    std::fs::write(project_dir_bare.join("bebox.toml"), config_bare).expect("write bare bebox.toml");
+    let src_bare = bebox_core::config::FsSource::new(&project_dir_bare);
+    let eng_bare = bebox_runtime::BeboxEngine::open_from_source(
+        &src_bare,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        Arc::new(MockOutbound::default()),
+        true,
+    )
+    .expect("open_from_source with default data dir");
+    assert!(
+        project_dir_bare.join("data/__bebox_system").exists(),
+        "default __bebox_system must live under project_dir/data/__bebox_system"
+    );
+    drop(eng_bare);
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+    let _ = std::fs::remove_dir_all(&project_dir_abs);
+    let _ = std::fs::remove_dir_all(&project_dir_bare);
+    let _ = std::fs::remove_dir_all(&abs_sql_dir);
 }

@@ -102,7 +102,7 @@ fn fast_audit_native(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerRespons
         .as_u64()
         .or_else(|| id_val.as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(1001);
-    match host.db_get("accounts", &json!(id_num)) {
+    match host.state_get("accounts", &json!(id_num)) {
         Ok(Some(acct)) => HandlerResponse::json(
             200,
             json!({
@@ -649,7 +649,7 @@ from bebox import handler, json_response, serve_worker
 
 @handler("get")
 def get_acct(req, ctx):
-    row = ctx.db.get("accounts", 1001)
+    row = ctx.state.get("accounts", 1001)
     return json_response(200, {"balance": row["balance"] if row else 0})
 
 if __name__ == "__main__":
@@ -664,8 +664,8 @@ if __name__ == "__main__":
 [app]
 name = "py-bench"
 
-[db]
-dir = "{}/db"
+[state]
+dir = "{}/state"
 preset = "ledger"
 
 [workers.python]
@@ -696,7 +696,7 @@ handler = "workers/bench.py#get"
         )
         .unwrap();
         py_eng
-            .db
+            .state
             .as_ref()
             .unwrap()
             .call_json(
@@ -714,7 +714,7 @@ handler = "workers/bench.py#get"
                 1,
                 50,
                 2_000,
-                "GET /py/get (Python3 stdio RPC -> ctx.db.get, c=1)",
+                "GET /py/get (Python3 stdio RPC -> ctx.state.get, c=1)",
                 |_| {
                     http::Request::builder()
                         .method("GET")
@@ -733,7 +733,7 @@ handler = "workers/bench.py#get"
                 16,
                 64,
                 6_400,
-                "GET /py/get @ 16 tasks (pooled Python3 workers -> ctx.db.get)",
+                "GET /py/get @ 16 tasks (pooled Python3 workers -> ctx.state.get)",
                 |_| {
                     http::Request::builder()
                         .method("GET")
@@ -776,7 +776,7 @@ type Acct struct {
 func init() {
 	bebox.Handle("get", func(req *bebox.Request, ctx *bebox.Context) (bebox.Response, error) {
 		var row Acct
-		_, _ = ctx.DB.Get("accounts", 1001, &row)
+		_, _ = ctx.State.Get("accounts", 1001, &row)
 		return bebox.JSON(200, map[string]any{"balance": row.Balance}), nil
 	})
 }
@@ -805,8 +805,8 @@ func main() {}
 [app]
 name = "go-bench"
 
-[db]
-dir = "{}/db"
+[state]
+dir = "{}/state"
 preset = "ledger"
 
 [[route]]
@@ -829,7 +829,7 @@ handler = "handlers/go_bench.wasm#get"
             )
             .unwrap();
             go_eng
-                .db
+                .state
                 .as_ref()
                 .unwrap()
                 .call_json(
@@ -889,7 +889,7 @@ handler = "handlers/go_bench.wasm#get"
             .map(|i| ClusterPeer {
                 id: (i + 1) as u64,
                 addr: format!("127.0.0.1:{}", sys_ports[i]),
-                db_addr: Some(format!("127.0.0.1:{}", db_ports[i])),
+                state_addr: Some(format!("127.0.0.1:{}", db_ports[i])),
                 url: format!("http://127.0.0.1:{}", 19081 + i),
             })
             .collect();
@@ -900,7 +900,7 @@ handler = "handlers/go_bench.wasm#get"
             let cfg = ClusterConfig {
                 node_id: (i + 1) as u64,
                 listen: format!("127.0.0.1:{}", sys_ports[i]),
-                db_listen: Some(format!("127.0.0.1:{}", db_ports[i])),
+                state_listen: Some(format!("127.0.0.1:{}", db_ports[i])),
                 auth_token: Some("bench-encrypted-raft-psk".into()),
                 read_consistency: "local".into(),
                 forward_to_leader: true,
@@ -923,15 +923,18 @@ handler = "handlers/go_bench.wasm#get"
         }
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        let db_leader_idx = loop {
-            if let Some(pos) = nodes.iter().position(|n| n.db_role() == Some(Role::Leader)) {
+        let state_leader_idx = loop {
+            if let Some(pos) = nodes
+                .iter()
+                .position(|n| n.state_role() == Some(Role::Leader))
+            {
                 break pos;
             }
             assert!(Instant::now() < deadline, "raft election timed out");
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
 
-        let leader_eng = Arc::clone(&engines[db_leader_idx]);
+        let leader_eng = Arc::clone(&engines[state_leader_idx]);
         let rseq = Arc::new(AtomicU64::new(500_000));
         let rseq1 = Arc::clone(&rseq);
         results.push(
@@ -989,12 +992,12 @@ handler = "handlers/go_bench.wasm#get"
         }
     }
 
-    // 11. Embedded `rodedb` (`[store]`) SQL, ReadSetCache, BM25/Vector Search & `multiCommit`
+    // 11. Embedded `rodedb` (`[sql]`) SQL, ReadSetCache, BM25/Vector Search & `multiCommit`
     {
-        let store_tmp = tmp_base.join("rodedb-bench");
-        let store_db_dir = store_tmp.join("db");
-        let store_data_dir = store_tmp.join("store");
-        let store_toml = format!(
+        let sql_tmp = tmp_base.join("rodedb-bench");
+        let sql_state_dir = sql_tmp.join("state");
+        let sql_data_dir = sql_tmp.join("sql");
+        let sql_toml = format!(
             r#"
 [app]
 name = "rodedb-bench"
@@ -1003,11 +1006,11 @@ version = 1
 [server]
 listen = "127.0.0.1:8080"
 
-[db]
+[state]
 dir = "{}"
 preset = "ledger"
 
-[store]
+[sql]
 dir = "{}"
 memory_limit_mb = 64
 schema_sql = """
@@ -1036,14 +1039,14 @@ CREATE INDEX idx_orders_account ON orders (account_id);
 path = "/products"
 method = "POST"
 auth = "none"
-handler = "handlers/store.ts#createProduct"
+handler = "handlers/sql.ts#createProduct"
 
 [[route]]
 path = "/products/{{id}}"
 method = "GET"
 auth = "none"
 params = {{ id = {{ type = "integer", min = 1 }} }}
-handler = "handlers/store.ts#getProduct"
+handler = "handlers/sql.ts#getProduct"
 
 [[route]]
 path = "/products-cached/{{id}}"
@@ -1051,40 +1054,40 @@ method = "GET"
 auth = "none"
 params = {{ id = {{ type = "integer", min = 1 }} }}
 cache = {{ ttl = "60s" }}
-handler = "handlers/store.ts#getProduct"
+handler = "handlers/sql.ts#getProduct"
 
 [[route]]
 path = "/search/bm25"
 method = "POST"
 auth = "none"
-handler = "handlers/store.ts#searchBm25"
+handler = "handlers/sql.ts#searchBm25"
 
 [[route]]
 path = "/search/vector"
 method = "POST"
 auth = "none"
-handler = "handlers/store.ts#searchVector"
+handler = "handlers/sql.ts#searchVector"
 
 [[route]]
 path = "/orders"
 method = "POST"
 auth = "none"
-handler = "handlers/store.ts#createOrder"
+handler = "handlers/sql.ts#createOrder"
 
 [[route]]
 path = "/checkout"
 method = "POST"
 auth = "none"
-handler = "handlers/store.ts#checkout"
+handler = "handlers/sql.ts#checkout"
 "#,
-            store_db_dir.to_string_lossy().replace('\\', "/"),
-            store_data_dir.to_string_lossy().replace('\\', "/"),
+            sql_state_dir.to_string_lossy().replace('\\', "/"),
+            sql_data_dir.to_string_lossy().replace('\\', "/"),
         );
 
-        let store_ts = r#"
+        let sql_ts = r#"
 export function createProduct(req: any, ctx: any) {
   const b = req.body;
-  ctx.store.exec(
+  ctx.sql.exec(
     "INSERT INTO products (id, category, title, description, price_cents, embedding) VALUES ($1, $2, $3, $4, $5, $6)",
     [b.id, b.category, b.title, b.description, b.price_cents, b.embedding]
   );
@@ -1092,21 +1095,21 @@ export function createProduct(req: any, ctx: any) {
 }
 export function getProduct(req: any, ctx: any) {
   const id = Number(req.params.id);
-  const rows = ctx.store.query(
+  const rows = ctx.sql.query(
     "SELECT id, category, title, price_cents FROM products WHERE id = $1",
     [id]
   ).rows;
   return { status: 200, json: rows[0] ?? null };
 }
 export function searchBm25(req: any, ctx: any) {
-  const rows = ctx.store.query(
+  const rows = ctx.sql.query(
     "SELECT id, title, BM25(description, $1) AS score FROM products WHERE description MATCH $1 ORDER BY score DESC LIMIT 5",
     [req.body.q]
   ).rows;
   return { status: 200, json: { rows } };
 }
 export function searchVector(req: any, ctx: any) {
-  const rows = ctx.store.query(
+  const rows = ctx.sql.query(
     "SELECT id, title, DISTANCE(embedding, $1) AS dist FROM products WHERE category = $2 AND embedding NEAR $1 LIMIT 5",
     [req.body.vec, req.body.category]
   ).rows;
@@ -1114,7 +1117,7 @@ export function searchVector(req: any, ctx: any) {
 }
 export function createOrder(req: any, ctx: any) {
   const b = req.body;
-  ctx.store.exec(
+  ctx.sql.exec(
     "INSERT INTO orders (id, account_id, product_id, total_cents) VALUES ($1, $2, $3, $4)",
     [b.id, b.account_id, b.product_id, b.total_cents]
   );
@@ -1132,11 +1135,11 @@ export function checkout(req: any, ctx: any) {
   return { status: 201, json: res };
 }
 "#;
-        let store_src = MemorySource::default()
-            .with_text("bebox.toml", store_toml)
-            .with_text("handlers/store.ts", store_ts);
+        let sql_src = MemorySource::default()
+            .with_text("bebox.toml", sql_toml)
+            .with_text("handlers/sql.ts", sql_ts);
         let store_eng = BeboxEngine::open_from_source(
-            &store_src,
+            &sql_src,
             "bebox.toml",
             Arc::new(SystemClock::new()),
             Arc::new(SystemRng::new()),
@@ -1146,7 +1149,7 @@ export function checkout(req: any, ctx: any) {
         .expect("open rodedb bench engine");
 
         store_eng
-            .db
+            .state
             .as_ref()
             .unwrap()
             .call_json(
@@ -1196,7 +1199,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_pk_read_c1",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 1,
                 100,
@@ -1215,7 +1218,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_pk_read_c16",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 16,
                 200,
@@ -1234,7 +1237,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_readset_cache_hit_c16",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 16,
                 200,
@@ -1253,7 +1256,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_bm25_search_c1",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 1,
                 50,
@@ -1273,7 +1276,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_vector_search_c1",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 1,
                 50,
@@ -1298,7 +1301,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_sql_insert_c1",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 1,
                 20,
@@ -1323,7 +1326,7 @@ export function checkout(req: any, ctx: any) {
         results.push(
             run_engine_bench(
                 "rodedb_multicommit_c1",
-                "rodedb [store]",
+                "rodedb [sql]",
                 Arc::clone(&store_eng),
                 1,
                 20,

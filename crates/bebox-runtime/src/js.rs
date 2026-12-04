@@ -361,32 +361,32 @@ fn build_module_init_script(transformed: &str) -> String {
   const nowMsFn = () => hostCall("now_ms", {{}});
   const randFn = () => hostCall("rand_u64", {{}});
   const logFn = (level, message) => hostCall("log", {{ level: String(level), message: String(message) }});
-  const dbApi = {{
-    get: (table, key) => hostCall("db.get", {{ table, key }}),
+  const stateApi = {{
+    get: (table, key) => hostCall("state.get", {{ table, key }}),
     list: (table, opts) => {{
       const o = opts || {{}};
-      return hostCall("db.list", {{ table, after: o.after !== undefined ? o.after : null, limit: o.limit || 100 }});
+      return hostCall("state.list", {{ table, after: o.after !== undefined ? o.after : null, limit: o.limit || 100 }});
     }},
-    find: (table, index, value, limit) => hostCall("db.find", {{ table, index, value, limit: limit || 100 }}),
-    call: (command, requestId, args) => hostCall("db.call", {{ command, request_id: requestId, args: args || {{}} }}),
-    lookup: (requestId) => hostCall("db.lookup", {{ request_id: requestId }}),
+    find: (table, index, value, limit) => hostCall("state.find", {{ table, index, value, limit: limit || 100 }}),
+    call: (command, requestId, args) => hostCall("state.call", {{ command, request_id: requestId, args: args || {{}} }}),
+    lookup: (requestId) => hostCall("state.lookup", {{ request_id: requestId }}),
   }};
-  const storeApi = {{
-    query: (sql, params) => hostCall("store.query", {{ sql: String(sql), params: params || [] }}),
-    exec: (sql, params) => hostCall("store.exec", {{ sql: String(sql), params: params || [] }}),
+  const sqlApi = {{
+    query: (sql, params) => hostCall("sql.query", {{ sql: String(sql), params: params || [] }}),
+    exec: (sql, params) => hostCall("sql.exec", {{ sql: String(sql), params: params || [] }}),
     tx: (fn) => {{
       for (let attempt = 0; attempt < 8; attempt++) {{
-        const txId = hostCall("store.tx.begin", {{}});
+        const txId = hostCall("sql.tx.begin", {{}});
         const txHandle = {{
-          query: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
-          exec: (sql, params) => hostCall("store.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+          query: (sql, params) => hostCall("sql.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+          exec: (sql, params) => hostCall("sql.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
         }};
         try {{
           const out = fn(txHandle);
-          hostCall("store.tx.commit", {{ tx_id: txId }});
+          hostCall("sql.tx.commit", {{ tx_id: txId }});
           return out;
         }} catch (e) {{
-          try {{ hostCall("store.tx.rollback", {{ tx_id: txId }}); }} catch (_) {{}}
+          try {{ hostCall("sql.tx.rollback", {{ tx_id: txId }}); }} catch (_) {{}}
           const msg = String(e && e.message ? e.message : e).toLowerCase();
           if (msg.includes("conflict") && attempt < 7) {{
             continue;
@@ -407,13 +407,13 @@ fn build_module_init_script(transformed: &str) -> String {
     }});
   }};
   const callFn = (name, args) => hostCall("call", {{ name, args: args || {{}} }});
-  const multiCommitFn = (dbCommand, requestId, dbArgs, storeSql, storeParams) =>
+  const multiCommitFn = (stateCommand, requestId, stateArgs, sql, sqlParams) =>
     hostCall("multi_commit", {{
-      db_command: String(dbCommand),
+      state_command: String(stateCommand),
       request_id: requestId,
-      db_args: dbArgs || {{}},
-      store_sql: String(storeSql),
-      store_params: storeParams || [],
+      state_args: stateArgs || {{}},
+      sql: String(sql),
+      sql_params: sqlParams || [],
     }});
 
   const exports = {{}};
@@ -454,8 +454,8 @@ fn build_module_init_script(transformed: &str) -> String {
         nowMs: nowMsFn,
         rand: randFn,
         log: logFn,
-        db: dbApi,
-        store: storeApi,
+        state: stateApi,
+        sql: sqlApi,
         multiCommit: multiCommitFn,
         fetch: fetchFn,
         call: callFn,
@@ -490,8 +490,8 @@ fn build_module_init_script(transformed: &str) -> String {
     enumerable: false,
   }});
 
-  Object.freeze(dbApi);
-  Object.freeze(storeApi);
+  Object.freeze(stateApi);
+  Object.freeze(sqlApi);
   Object.freeze(Object.prototype);
   Object.freeze(Array.prototype);
   Object.freeze(Function.prototype);

@@ -39,8 +39,8 @@ pub fn unpackSlice(packed_val: u64) []const u8 {
     return @as([*]const u8, @ptrFromInt(ptr))[0..len];
 }
 
-/// Invokes a multiplexed `bebox` host capability (`db.*`, `store.query`, `store.exec`,
-/// `store.tx.{begin,query,commit,rollback}`, `multi_commit`, `fetch`, `call`, `now_ms`,
+/// Invokes a multiplexed `bebox` host capability (`state.*`, `sql.query`, `sql.exec`,
+/// `sql.tx.{begin,query,commit,rollback}`, `multi_commit`, `fetch`, `call`, `now_ms`,
 /// `rand_u64`, `journal.get`, `journal.put`, `log`).
 pub fn hostCall(op: []const u8, arg_json: []const u8) []const u8 {
     const packed_res = host_call(
@@ -52,37 +52,37 @@ pub fn hostCall(op: []const u8, arg_json: []const u8) []const u8 {
     return unpackSlice(packed_res);
 }
 
-/// Executes a `rodedb` (`[store]`) SQL query; `arg_json` is `{"sql":"...","params":[...]}`.
-pub fn storeQuery(arg_json: []const u8) []const u8 {
-    return hostCall("store.query", arg_json);
+/// Executes a `[sql]` (`rodedb`) SQL query; `arg_json` is `{"sql":"...","params":[...]}`.
+pub fn sqlQuery(arg_json: []const u8) []const u8 {
+    return hostCall("sql.query", arg_json);
 }
 
-/// Executes a `rodedb` (`[store]`) SQL DML statement; `arg_json` is `{"sql":"...","params":[...]}`.
-pub fn storeExec(arg_json: []const u8) []const u8 {
-    return hostCall("store.exec", arg_json);
+/// Executes a `[sql]` (`rodedb`) SQL DML statement; `arg_json` is `{"sql":"...","params":[...]}`.
+pub fn sqlExec(arg_json: []const u8) []const u8 {
+    return hostCall("sql.exec", arg_json);
 }
 
 /// Begins an interactive `rodedb` SSI transaction, returning `{"ok":<tx_id>}`.
-pub fn storeTxBegin() []const u8 {
-    return hostCall("store.tx.begin", "{}");
+pub fn sqlTxBegin() []const u8 {
+    return hostCall("sql.tx.begin", "{}");
 }
 
 /// Executes a SQL query/DML inside an open transaction (`{"tx_id":N,"sql":"...","params":[...]}`).
-pub fn storeTxQuery(arg_json: []const u8) []const u8 {
-    return hostCall("store.tx.query", arg_json);
+pub fn sqlTxQuery(arg_json: []const u8) []const u8 {
+    return hostCall("sql.tx.query", arg_json);
 }
 
 /// Commits an open `rodedb` SSI transaction (`{"tx_id":N}`).
-pub fn storeTxCommit(arg_json: []const u8) []const u8 {
-    return hostCall("store.tx.commit", arg_json);
+pub fn sqlTxCommit(arg_json: []const u8) []const u8 {
+    return hostCall("sql.tx.commit", arg_json);
 }
 
 /// Rolls back an open `rodedb` SSI transaction (`{"tx_id":N}`).
-pub fn storeTxRollback(arg_json: []const u8) []const u8 {
-    return hostCall("store.tx.rollback", arg_json);
+pub fn sqlTxRollback(arg_json: []const u8) []const u8 {
+    return hostCall("sql.tx.rollback", arg_json);
 }
 
-/// Single-Cluster Mode atomic multi-engine commit across `[db]` and `[store]`.
+/// Single-Cluster Mode atomic multi-engine commit across `[state]` and `[sql]`.
 pub fn multiCommit(arg_json: []const u8) []const u8 {
     return hostCall("multi_commit", arg_json);
 }

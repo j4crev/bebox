@@ -7,13 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "store"]
+default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "sql"]
 js = ["dep:rquickjs"]
 ts-compiler = ["js", "dep:oxc"]
 wasm = ["dep:wasmtime"]
 wasm-jit = ["wasm", "wasmtime/cranelift"]
 cluster = ["dep:dimedb-consensus", "bebox-core/cluster", "dimedb-wasm/consensus"]
-store = ["dep:rodedb", "bebox-core/store"]
+sql = ["dep:rodedb", "bebox-core/sql"]
 tls = [
     "dep:tokio-rustls",
     "dep:rcgen",

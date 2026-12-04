@@ -1,4 +1,4 @@
--- Declarative rodedb [store] schema for `commerce-store`.
+-- Declarative rodedb [sql] schema for `commerce-store`.
 -- Verified offline by `bebox check` and `bebox plan`; additive edits apply live on hot-deploy.
 
 CREATE TABLE products (
@@ -23,7 +23,7 @@ CREATE TABLE orders (
 
 CREATE INDEX idx_orders_account ON orders (account_id);
 
--- Live transactional projection target for `dimedb.accounts` (`[[store.projection]]`).
+-- Live transactional mirror target for `[state]` `accounts` (`[[sql.mirror]]`).
 CREATE TABLE account_views (
     id INT PRIMARY KEY,
     data JSON NOT NULL

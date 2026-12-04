@@ -12,19 +12,19 @@ pub use boxc::{BuildOptimizers, GeneratedNativeBuild, generate_native_crate};
 pub use image::{
     DEFAULT_BEBOX_IMAGE, GeneratedContainerImage, WorkerTool, generate_container_image,
 };
-pub use tier0::{can_fuse_tier0, generate_tier0_db_module};
-#[cfg(feature = "store")]
-pub use tier0::{can_fuse_tier0_store, generate_tier0_store_module};
+pub use tier0::{can_fuse_tier0, generate_tier0_state_module};
+#[cfg(feature = "sql")]
+pub use tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};
 
 pub use cache::{ReadSetCache, RequestStore};
 pub use config::{
-    AdminConfig, AppConfig, CartridgeSource, ClusterConfig, ClusterPeer, CompiledBebox, DbConfig,
-    StoreConfig, StoreProjectionConfig, StreamRoute, TlsConfig, WorkerConfig, check_plan_safety,
-    compile_project, compile_project_symbolic, pack_cartridge,
+    AdminConfig, AppConfig, CartridgeSource, ClusterConfig, ClusterPeer, CompiledBebox, SqlConfig,
+    SqlMirrorConfig, StateConfig, StreamRoute, TlsConfig, WorkerConfig, check_plan_safety,
+    compile_project, compile_project_symbolic, pack_cartridge, resolve_project_path,
 };
-#[cfg(feature = "store")]
+#[cfg(feature = "sql")]
 pub use config::{
-    CompiledStoreQuery, check_store_schema_safety, format_plan_warning, render_store_plan,
+    CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan,
 };
 pub use journal::DurableJournal;
 pub use system_db::{RevocationRow, StoredHttpRow, SystemDb, SystemProgram, encode_composite_key};

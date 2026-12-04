@@ -43,23 +43,23 @@ export interface OutboundResponse<TBody = any> {
   body: TBody;
 }
 
-export interface DbCallResult<TReply = any> {
+export interface StateCallResult<TReply = any> {
   outcome: "done" | "rejected" | "key_expired" | "key_too_new" | "disk_full";
   reply?: TReply;
 }
 
-export interface DbListOptions {
+export interface StateListOptions {
   after?: JsonValue | null;
   limit?: number;
 }
 
-export interface DbClient {
+export interface StateClient {
   /** Point read of a row by primary key (automatically tracked in the request ReadSet). */
   get<TRow = Record<string, any>>(table: string, key: JsonValue): TRow | null;
   /** Paginated table scan (automatically tracked as a table scan dependency). */
   list<TRow = Record<string, any>>(
     table: string,
-    opts?: DbListOptions,
+    opts?: StateListOptions,
   ): { rows: Array<{ key: JsonValue; row: TRow }> };
   /** Secondary index lookup. */
   find<TRow = Record<string, any>>(
@@ -68,12 +68,12 @@ export interface DbClient {
     value: JsonValue,
     limit?: number,
   ): { rows: Array<{ key: JsonValue; row: TRow }> };
-  /** Executes an at-most-once transactional command in embedded dimedb. */
+  /** Executes an at-most-once transactional command in embedded `[state]` (`dimedb`). */
   call<TReply = any>(
     command: string,
     requestId: string | number,
     args?: Record<string, any>,
-  ): DbCallResult<TReply>;
+  ): StateCallResult<TReply>;
   /** Checks what became of a previous request_id. */
   lookup(requestId: string | number): Record<string, any>;
 }
@@ -83,32 +83,32 @@ export interface FetchOptions {
   body?: JsonValue;
 }
 
-export interface StoreQueryResult<TRow = Record<string, any>> {
+export interface SqlQueryResult<TRow = Record<string, any>> {
   columns: string[];
   rows: TRow[];
   rows_affected: number;
   plan: string;
 }
 
-export interface StoreTx {
-  query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): StoreQueryResult<TRow>;
-  exec(sql: string, params?: JsonValue[]): StoreQueryResult;
+export interface SqlTx {
+  query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): SqlQueryResult<TRow>;
+  exec(sql: string, params?: JsonValue[]): SqlQueryResult;
 }
 
-export interface StoreClient {
-  /** Executes a SQL query against embedded rodedb (automatically records surgical IndexRangeDep in ReadSet). */
-  query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): StoreQueryResult<TRow>;
+export interface SqlClient {
+  /** Executes a SQL query against embedded `[sql]` (`rodedb`), automatically recording surgical ReadSet ranges. */
+  query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): SqlQueryResult<TRow>;
   /** Executes a SQL DML statement (INSERT / UPDATE / DELETE) in an auto-retrying SSI transaction. */
-  exec(sql: string, params?: JsonValue[]): StoreQueryResult;
+  exec(sql: string, params?: JsonValue[]): SqlQueryResult;
   /** Runs a multi-statement interactive SSI transaction (or write-capable CoW shadow overlay). */
-  tx<T>(fn: (tx: StoreTx) => T): T;
+  tx<T>(fn: (tx: SqlTx) => T): T;
 }
 
 export interface MultiCommitResult<TReply = any, TRow = Record<string, any>> {
   committed: boolean;
   raft_index: number;
-  db: DbCallResult<TReply>;
-  store: StoreQueryResult<TRow> | null;
+  state: StateCallResult<TReply>;
+  sql: SqlQueryResult<TRow> | null;
 }
 
 export interface BeboxContext {
@@ -120,17 +120,17 @@ export interface BeboxContext {
   rand(): number;
   /** Structured log captured by bebox and bebox-sim. */
   log(level: "debug" | "info" | "warn" | "error", message: string): void;
-  /** Embedded dimedb transactional state machine client. */
-  readonly db: DbClient;
-  /** Embedded rodedb general-purpose relational + JSONB + FTS + vector store client. */
-  readonly store: StoreClient;
-  /** Single-Cluster Mode atomic commit across BOTH `[db]` (dimedb) and `[store]` (rodedb) in one Raft entry. */
+  /** Embedded `[state]` (`dimedb`) transactional state machine client. */
+  readonly state: StateClient;
+  /** Embedded `[sql]` (`rodedb`) relational + JSONB + FTS + vector SQL client. */
+  readonly sql: SqlClient;
+  /** Single-Cluster Mode atomic commit across BOTH `[state]` (`dimedb`) and `[sql]` (`rodedb`) in one Raft entry. */
   multiCommit<TReply = any, TRow = Record<string, any>>(
-    dbCommand: string,
+    stateCommand: string,
     requestId: string | number,
-    dbArgs: Record<string, any>,
-    storeSql: string,
-    storeParams?: JsonValue[],
+    stateArgs: Record<string, any>,
+    sql: string,
+    sqlParams?: JsonValue[],
   ): MultiCommitResult<TReply, TRow>;
   /** Calls a declared `[outbound.<service>]` endpoint; host injects credentials. */
   fetch<TBody = any>(

@@ -23,7 +23,7 @@ func init() {
 	bebox.Handle("get", func(req *bebox.Request, ctx *bebox.Context) (bebox.Response, error) {
 		id, _ := strconv.ParseUint(req.Params["id"].(string), 10, 64)
 		var row map[string]any
-		found, err := ctx.DB.Get("accounts", id, &row)
+		found, err := ctx.State.Get("accounts", id, &row)
 		if err != nil {
 			return bebox.JSON(500, map[string]any{"error": err.Error()}), nil
 		}

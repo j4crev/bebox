@@ -16,7 +16,7 @@ methods = ["POST"]
 paths = ["/events/{*rest}"]
 headers = { Authorization = "Bearer top-secret-webhook-token" }
 
-[db]
+[state]
 dir = "data/polyglot-wallet"
 preset = "ledger"
 
@@ -76,4 +76,4 @@ respond = { status = 200, json = { ok = true } }
 [[stream]]
 path = "/events/accounts"
 auth = "api_key"
-table = "accounts"
+state_table = "accounts"

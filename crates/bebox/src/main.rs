@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use bebox_abi::{Cartridge, CartridgeOp};
 use bebox_core::config::{
-    FsSource, compile_project, format_plan_warning, pack_cartridge, render_store_plan,
+    FsSource, compile_project, format_plan_warning, pack_cartridge, render_sql_plan,
 };
 use bebox_core::{BuildOptimizers, generate_container_image, generate_native_crate};
 use bebox_runtime::wasm::{WasmHandlerConfig, precompile_wasm};
@@ -128,21 +128,21 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::Check => match compile_project(&source, &cli.config) {
             Ok(compiled) => {
-                let store_summary = match (&compiled.store_config, &compiled.store_catalog) {
+                let sql_summary = match (&compiled.sql_config, &compiled.sql_catalog) {
                     (Some(scfg), Some(cat)) => {
                         let idx_count: usize = cat.tables.values().map(|t| t.indexes.len()).sum();
                         format!(
-                            "{} tables / {} indexes / {} projections / {} queries",
+                            "{} tables / {} indexes / {} mirrors / {} queries",
                             cat.tables.len(),
                             idx_count,
-                            scfg.projections.len(),
-                            compiled.store_queries.len(),
+                            scfg.mirrors.len(),
+                            compiled.sql_queries.len(),
                         )
                     }
                     _ => "none".to_string(),
                 };
                 println!(
-                    "OK: `{}` v{} — {} routes, {} streams, cluster={}, db={}, store={}",
+                    "OK: `{}` v{} — {} routes, {} streams, cluster={}, state={}, sql={}",
                     compiled.app.name,
                     compiled.app.version,
                     compiled.unsworn_project.routes.len(),
@@ -153,7 +153,7 @@ async fn main() -> ExitCode {
                         .map(|c| format!("node {} ({} peers)", c.node_id, c.peers.len()))
                         .unwrap_or_else(|| "single".to_string()),
                     compiled
-                        .db_schema
+                        .state_schema
                         .as_ref()
                         .map(|s| format!(
                             "{} tables / {} commands",
@@ -161,12 +161,12 @@ async fn main() -> ExitCode {
                             s.commands.len()
                         ))
                         .unwrap_or_else(|| "none".to_string()),
-                    store_summary,
+                    sql_summary,
                 );
-                for q in &compiled.store_queries {
+                for q in &compiled.sql_queries {
                     for w in &q.warnings {
                         eprintln!(
-                            "warning: [store.queries.{}]: {}",
+                            "warning: [sql.queries.{}]: {}",
                             q.name,
                             format_plan_warning(w)
                         );
@@ -187,8 +187,8 @@ async fn main() -> ExitCode {
                     compiled.app.name, compiled.app.version
                 );
                 println!("{}", plan.render());
-                if let Some(schema) = &compiled.db_schema {
-                    println!("=== dimedb schema ===");
+                if let Some(schema) = &compiled.state_schema {
+                    println!("=== dimedb [state] schema ===");
                     for t in &schema.tables {
                         println!("  table {} (tag={})", t.name, t.tag);
                     }
@@ -196,16 +196,16 @@ async fn main() -> ExitCode {
                         println!("  command {} (tag={})", c.name, c.tag);
                     }
                 }
-                if let Some(store_plan) = render_store_plan(&compiled) {
-                    print!("{store_plan}");
+                if let Some(sql_plan) = render_sql_plan(&compiled) {
+                    print!("{sql_plan}");
                 }
                 if !compiled.streams.is_empty() {
                     println!("=== reactive [[stream]] SSE ===");
                     for s in &compiled.streams {
-                        if let Some(ref stbl) = s.store_table {
-                            println!("  SSE {} -> store_table `{stbl}` (rodedb)", s.path);
-                        } else {
-                            println!("  SSE {} -> table `{}` (dimedb)", s.path, s.table);
+                        if let Some(ref stbl) = s.sql_table {
+                            println!("  SSE {} -> sql_table `{stbl}` (rodedb)", s.path);
+                        } else if let Some(ref tbl) = s.state_table {
+                            println!("  SSE {} -> state_table `{tbl}` (dimedb)", s.path);
                         }
                     }
                 }
@@ -316,7 +316,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 println!(
-                    "Built slim standalone binary `{}` (profile={}, features={:?}, precompiled_ts={}, aot_wasm={}, native_handlers={}, tier0_db={}, tier0_store_queries={}, cartridge={} bytes) -> {}",
+                    "Built slim standalone binary `{}` (profile={}, features={:?}, precompiled_ts={}, aot_wasm={}, native_handlers={}, tier0_state={}, tier0_sql_queries={}, cartridge={} bytes) -> {}",
                     generated.app_name,
                     profile_dir,
                     generated.enabled_features,
@@ -324,7 +324,7 @@ async fn main() -> ExitCode {
                     generated.precompiled_wasm_count,
                     generated.native_handlers.len(),
                     generated.tier0_fused,
-                    generated.tier0_store_queries,
+                    generated.tier0_sql_queries,
                     generated.embedded_cartridge_bytes,
                     final_out.display()
                 );

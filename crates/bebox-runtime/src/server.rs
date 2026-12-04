@@ -128,17 +128,12 @@ pub async fn open_and_serve(
     let (engine, cluster) = match &initial_compiled.cluster {
         Some(cluster_cfg) => {
             let base = initial_compiled
-                .db_config
+                .state_config
                 .as_ref()
                 .map(|c| c.dir.as_str())
-                .or_else(|| {
-                    initial_compiled
-                        .store_config
-                        .as_ref()
-                        .map(|c| c.dir.as_str())
-                })
+                .or_else(|| initial_compiled.sql_config.as_ref().map(|c| c.dir.as_str()))
                 .unwrap_or("data");
-            let raft_base = Path::new(base).join("__bebox_cluster");
+            let raft_base = bebox_core::resolve_project_path(source, base).join("__bebox_cluster");
             let (eng, node) = BeboxClusterNode::start_node(
                 source,
                 config_file,
@@ -152,9 +147,9 @@ pub async fn open_and_serve(
             tracing::info!(
                 node_id = cluster_cfg.node_id,
                 sys_raft_listen = %cluster_cfg.listen,
-                db_raft_listen = %cluster_cfg.effective_db_listen(),
+                state_raft_listen = %cluster_cfg.effective_state_listen(),
                 peers = cluster_cfg.peers.len(),
-                "started live multi-host TCP Raft cluster (SystemDb + App [db] + Cartridges)"
+                "started live multi-host TCP Raft cluster (SystemDb + App [state]/[sql] + Cartridges)"
             );
             (eng, Some(node))
         }
@@ -206,7 +201,23 @@ pub async fn serve_engine(
                 || tcfg.cert.is_some()
                 || !tcfg.domains.is_empty() =>
         {
-            Some((TlsRuntime::from_config(tcfg)?, tcfg.http3))
+            let mut resolved_tcfg = tcfg.clone();
+            if let Some(root) = engine.project_root() {
+                let resolve_opt = |opt: &Option<String>| {
+                    opt.as_ref().map(|raw| {
+                        let p = Path::new(raw);
+                        if p.is_absolute() {
+                            raw.clone()
+                        } else {
+                            root.join(p).to_string_lossy().into_owned()
+                        }
+                    })
+                };
+                resolved_tcfg.cert = resolve_opt(&tcfg.cert);
+                resolved_tcfg.key = resolve_opt(&tcfg.key);
+                resolved_tcfg.cache_dir = resolve_opt(&tcfg.cache_dir);
+            }
+            Some((TlsRuntime::from_config(&resolved_tcfg)?, resolved_tcfg.http3))
         }
         _ => None,
     };
@@ -511,8 +522,8 @@ async fn serve_one(
             && let Some(cluster) = &state.cluster
             && cluster.forward_to_leader()
         {
-            let target_leader = if cluster.db_role().is_some() {
-                cluster.db_leader_url()
+            let target_leader = if cluster.state_role().is_some() {
+                cluster.state_leader_url()
             } else {
                 cluster.leader_url()
             };
@@ -612,10 +623,10 @@ async fn serve_admin(
                 "node_id": c.node_id(),
                 "role": format!("{:?}", c.role()),
                 "leader_id": c.leader_id(),
-                "db_role": c.db_role().map(|r| format!("{r:?}")),
-                "db_leader_id": c.db_leader_id(),
-                "store_role": c.store_role().map(|r| format!("{r:?}")),
-                "store_leader_id": c.store_leader_id(),
+                "state_role": c.state_role().map(|r| format!("{r:?}")),
+                "state_leader_id": c.state_leader_id(),
+                "sql_role": c.sql_role().map(|r| format!("{r:?}")),
+                "sql_leader_id": c.sql_leader_id(),
             })
         });
         #[cfg(not(feature = "cluster"))]
@@ -922,16 +933,16 @@ fn serve_sse(
 
     let (tx, rx_frames) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
 
-    if let Some(store_table) = stream_cfg.store_table.clone() {
-        let mut rx = engine.subscribe_store_changes();
+    if let Some(sql_table) = stream_cfg.sql_table.clone() {
+        let mut rx = engine.subscribe_sql_changes();
         tokio::spawn(async move {
             let _ = tx
                 .send(Ok(Frame::data(Bytes::from_static(
-                    b": bebox-store-stream connected\n\n",
+                    b": bebox-sql-stream connected\n\n",
                 ))))
                 .await;
             while let Ok(ev) = rx.recv().await {
-                if store_table != "*" && ev.table != store_table {
+                if sql_table != "*" && ev.table != sql_table {
                     continue;
                 }
                 if let Some(ref fk) = filter_key {
@@ -959,6 +970,7 @@ fn serve_sse(
             }
         });
     } else {
+        let state_table = stream_cfg.state_table.clone().unwrap_or_default();
         let mut rx = engine.subscribe_changes();
         tokio::spawn(async move {
             let _ = tx
@@ -971,7 +983,7 @@ fn serve_sse(
                     .changes
                     .iter()
                     .filter(|c| {
-                        let table_ok = stream_cfg.table == "*" || c.table == stream_cfg.table;
+                        let table_ok = state_table == "*" || c.table == state_table;
                         let key_ok = match &filter_key {
                             None => true,
                             Some(fk) => {

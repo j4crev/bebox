@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use bebox_abi::{OutboundRequest, OutboundResponse};
 use bebox_core::config::ProjectSource;
-use bebox_runtime::{AppStore, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor};
+use bebox_runtime::{AppSql, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor};
 use bytes::Bytes;
 pub use cluster::{SimCluster, SimNode};
-pub use rodedb::SimDir as StoreSimDir;
+pub use rodedb::SimDir as SqlSimDir;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use sim_dir::SimDir;
@@ -270,7 +270,7 @@ pub struct SimBox {
     pub outbound: Arc<MockOutbound>,
     pub dir: SimDir,
     pub sys_dir: SimDir,
-    pub store_dir: rodedb::SimDir,
+    pub sql_dir: rodedb::SimDir,
     transcript: Mutex<Vec<FlightRecord>>,
 }
 
@@ -282,14 +282,14 @@ impl SimBox {
         let outbound = Arc::new(MockOutbound::new());
         let dir = SimDir::new(seed);
         let sys_dir = SimDir::new(seed.wrapping_add(0x5157_E110));
-        let store_dir = rodedb::SimDir::new(seed.wrapping_add(0x5702_E000));
+        let sql_dir = rodedb::SimDir::new(seed.wrapping_add(0x5702_E000));
         Self::start_with_state(
             source,
             config_file,
             seed,
             dir,
             sys_dir,
-            Some(store_dir),
+            Some(sql_dir),
             clock,
             outbound,
         )
@@ -306,28 +306,28 @@ impl SimBox {
         seed: u64,
         dir: SimDir,
         sys_dir: SimDir,
-        store_dir: Option<rodedb::SimDir>,
+        sql_dir: Option<rodedb::SimDir>,
         clock: Arc<SimClock>,
         outbound: Arc<MockOutbound>,
     ) -> Result<Self, String> {
         let rng = Arc::new(SimRng::new(seed));
         let compiled = bebox_core::compile_project(source, config_file)?;
-        let store_dir =
-            store_dir.unwrap_or_else(|| rodedb::SimDir::new(seed.wrapping_add(0x5702_E000)));
-        let sim_store = match &compiled.store_config {
-            Some(scfg) => Some(Arc::new(AppStore::open_sim_dir(
-                store_dir.clone(),
+        let sql_dir =
+            sql_dir.unwrap_or_else(|| rodedb::SimDir::new(seed.wrapping_add(0x5702_E000)));
+        let sim_sql = match &compiled.sql_config {
+            Some(scfg) => Some(Arc::new(AppSql::open_sim_dir(
+                sql_dir.clone(),
                 scfg.memory_limit_mb,
-                compiled.store_schema_sql.as_deref(),
+                compiled.sql_schema_sql.as_deref(),
             )?)),
             None => None,
         };
-        let engine = BeboxEngine::start_with_dirs_and_store(
+        let engine = BeboxEngine::start_with_dirs_and_sql(
             source,
             config_file,
             Some(dir.clone()),
             Some(sys_dir.clone()),
-            sim_store,
+            sim_sql,
             Arc::clone(&clock) as Arc<dyn BoxClock>,
             Arc::clone(&rng) as Arc<dyn BoxRng>,
             Arc::clone(&outbound) as Arc<dyn OutboundExecutor>,
@@ -342,7 +342,7 @@ impl SimBox {
             outbound,
             dir,
             sys_dir,
-            store_dir,
+            sql_dir,
             transcript: Mutex::new(Vec::new()),
         })
     }

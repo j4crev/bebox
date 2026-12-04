@@ -25,7 +25,7 @@ pub struct SimNode {
     /// History of `(raft_index, active_version)` applied on this node.
     pub applied_ops: Vec<(u64, u64)>,
     /// History of Raft indices that applied a `rodedb` `ReplicationFrame` (Single-Cluster Mode).
-    pub applied_store_indices: Vec<u64>,
+    pub applied_sql_indices: Vec<u64>,
 }
 
 /// Deterministic multi-node Raft cluster for testing atomic Cartridge deploys,
@@ -68,7 +68,7 @@ impl SimCluster {
                     raft,
                     box_node,
                     applied_ops: Vec::new(),
-                    applied_store_indices: Vec::new(),
+                    applied_sql_indices: Vec::new(),
                 },
             );
         }
@@ -159,10 +159,10 @@ impl SimCluster {
         ))
     }
 
-    /// Proposes a standalone `rodedb` SQL mutation on the Raft leader as a
+    /// Proposes a standalone `[sql]` (`rodedb`) SQL mutation on the Raft leader as a
     /// `ReplicationFrame` inside `RaftPayload::AppBlob`, pumps replication until
     /// all connected nodes apply it, and returns the committed Raft index.
-    pub fn propose_store_sql(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
+    pub fn propose_sql(&mut self, sql: &str, params: &[Value]) -> Result<u64, String> {
         let leader_id = self
             .leader_id()
             .ok_or_else(|| "no active Raft leader".to_string())?;
@@ -172,7 +172,7 @@ impl SimCluster {
             .unwrap()
             .box_node
             .engine
-            .prepare_store_sql_frame(sql, params)?;
+            .prepare_sql_frame(sql, params)?;
         let (raft_idx_opt, ready) = self
             .nodes
             .get_mut(&leader_id)
@@ -182,22 +182,22 @@ impl SimCluster {
             .map_err(|e| format!("raft propose failed: {e}"))?;
         let raft_idx = raft_idx_opt.ok_or_else(|| "leader refused proposal".to_string())?;
         self.handle_ready(leader_id, ready)?;
-        self.wait_for_store_commit(raft_idx)?;
+        self.wait_for_sql_commit(raft_idx)?;
         Ok(raft_idx)
     }
 
-    /// **Single-Cluster Mode**: atomically proposes BOTH a `dimedb` transactional command
-    /// AND a `rodedb` SQL mutation inside ONE `RaftPayload::MultiCommit` Raft log entry!
+    /// **Single-Cluster Mode**: atomically proposes BOTH a `[state]` (`dimedb`) transactional command
+    /// AND a `[sql]` (`rodedb`) SQL mutation inside ONE `RaftPayload::MultiCommit` Raft log entry!
     ///
     /// Either BOTH engines commit on the quorum at `raft_idx`, or NEITHER commits — zero
-    /// 2PC coordinator, zero split-brain between ledger and relational store.
+    /// 2PC coordinator, zero split-brain between state machine and SQL database.
     pub fn propose_multi_commit(
         &mut self,
-        db_cmd: &str,
-        db_req_id: u128,
-        db_args: &Value,
-        store_sql: &str,
-        store_params: &[Value],
+        state_cmd: &str,
+        state_req_id: u128,
+        state_args: &Value,
+        sql: &str,
+        sql_params: &[Value],
     ) -> Result<u64, String> {
         let leader_id = self
             .leader_id()
@@ -208,14 +208,14 @@ impl SimCluster {
             .unwrap()
             .box_node
             .engine
-            .prepare_store_sql_frame(store_sql, store_params)?;
+            .prepare_sql_frame(sql, sql_params)?;
 
         let cmd_bytes = serde_json::to_vec(&json!({
-            "command": db_cmd,
-            "request_id": db_req_id.to_string(),
-            "args": db_args,
+            "command": state_cmd,
+            "request_id": state_req_id.to_string(),
+            "args": state_args,
         }))
-        .map_err(|e| format!("failed to encode MultiCommit db command: {e}"))?;
+        .map_err(|e| format!("failed to encode MultiCommit state command: {e}"))?;
         let now_ms = self.nodes.get(&leader_id).unwrap().box_node.clock.now_ms();
         let batch_no = self.next_batch_no;
         self.next_batch_no += 1;
@@ -239,24 +239,24 @@ impl SimCluster {
             .map_err(|e| format!("raft MultiCommit propose failed: {e}"))?;
         let raft_idx = raft_idx_opt.ok_or_else(|| "leader refused MultiCommit".to_string())?;
         self.handle_ready(leader_id, ready)?;
-        self.wait_for_store_commit(raft_idx)?;
+        self.wait_for_sql_commit(raft_idx)?;
         Ok(raft_idx)
     }
 
-    fn wait_for_store_commit(&mut self, raft_idx: u64) -> Result<(), String> {
+    fn wait_for_sql_commit(&mut self, raft_idx: u64) -> Result<(), String> {
         for _ in 0..50 {
             self.deliver_all()?;
             self.tick_all()?;
             self.deliver_all()?;
             let all_connected_applied = self.nodes.values().all(|n| {
-                self.partitioned.contains(&n.id) || n.applied_store_indices.contains(&raft_idx)
+                self.partitioned.contains(&n.id) || n.applied_sql_indices.contains(&raft_idx)
             });
             if all_connected_applied {
                 return Ok(());
             }
         }
         Err(format!(
-            "store/MultiCommit at raft_index={raft_idx} did not commit across connected nodes"
+            "sql/MultiCommit at raft_index={raft_idx} did not commit across connected nodes"
         ))
     }
 
@@ -310,11 +310,11 @@ impl SimCluster {
             for entry in ready.committed {
                 match entry.payload {
                     RaftPayload::AppBlob(bytes) => {
-                        if BeboxEngine::is_store_raft_blob(&bytes) {
+                        if BeboxEngine::is_sql_raft_blob(&bytes) {
                             node.box_node
                                 .engine
-                                .apply_store_raft_frame(entry.index, &bytes)?;
-                            node.applied_store_indices.push(entry.index);
+                                .apply_sql_raft_frame(entry.index, &bytes)?;
+                            node.applied_sql_indices.push(entry.index);
                         } else {
                             let receipt =
                                 node.box_node.engine.apply_raft_blob(entry.index, &bytes)?;
@@ -322,13 +322,14 @@ impl SimCluster {
                         }
                     }
                     RaftPayload::MultiCommit { batch, app_blob } => {
-                        // Single-Cluster Mode: apply BOTH `dimedb` commands AND `rodedb`
-                        // `ReplicationFrame` atomically at the same Raft log index!
-                        if let Some(ref db) = node.box_node.engine.db
+                        // Single-Cluster Mode: apply BOTH `[state]` (`dimedb`) commands AND `[sql]`
+                        // (`rodedb`) `ReplicationFrame` atomically at the same Raft log index!
+                        if let Some(ref state) = node.box_node.engine.state
                             && !batch.payload.is_empty()
                         {
-                            let v: Value = serde_json::from_slice(&batch.payload)
-                                .map_err(|e| format!("invalid MultiCommit db command JSON: {e}"))?;
+                            let v: Value = serde_json::from_slice(&batch.payload).map_err(|e| {
+                                format!("invalid MultiCommit state command JSON: {e}")
+                            })?;
                             let name = v
                                 .get("command")
                                 .and_then(Value::as_str)
@@ -339,14 +340,14 @@ impl SimCluster {
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(entry.index as u128);
                             let args = v.get("args").unwrap_or(&Value::Null);
-                            db.call_json(name, req_id, args)?;
+                            state.call_json(name, req_id, args)?;
                         }
                         if !app_blob.is_empty() {
-                            if BeboxEngine::is_store_raft_blob(&app_blob) {
+                            if BeboxEngine::is_sql_raft_blob(&app_blob) {
                                 node.box_node
                                     .engine
-                                    .apply_store_raft_frame(entry.index, &app_blob)?;
-                                node.applied_store_indices.push(entry.index);
+                                    .apply_sql_raft_frame(entry.index, &app_blob)?;
+                                node.applied_sql_indices.push(entry.index);
                             } else {
                                 let receipt = node
                                     .box_node

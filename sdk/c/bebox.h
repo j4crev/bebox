@@ -82,9 +82,9 @@ typedef struct {
 } bebox_slice_t;
 
 /* Invoke any multiplexed `bebox` capability:
- *   - `dimedb`: `db.get`, `db.list`, `db.find`, `db.call`, `db.lookup`
- *   - `rodedb`: `store.query`, `store.exec`, `store.tx.begin`, `store.tx.query`,
- *               `store.tx.commit`, `store.tx.rollback`
+ *   - `[state]` (`dimedb`): `state.get`, `state.list`, `state.find`, `state.call`, `state.lookup`
+ *   - `[sql]` (`rodedb`): `sql.query`, `sql.exec`, `sql.tx.begin`, `sql.tx.query`,
+ *                         `sql.tx.commit`, `sql.tx.rollback`
  *   - atomic multi-engine: `multi_commit`
  *   - host/runtime: `fetch`, `call`, `now_ms`, `rand_u64`, `journal.get`, `journal.put`, `log`
  */
@@ -106,31 +106,31 @@ static inline bebox_slice_t bebox_host_call(
     return s;
 }
 
-/* Convenience helpers for embedded `rodedb` (`[store]`) and Single-Cluster `multi_commit`.
+/* Convenience helpers for embedded `[sql]` (`rodedb`) and Single-Cluster `multi_commit`.
  * `arg_json` carries the JSON payload, e.g. `{"sql":"SELECT ...","params":[1]}`.
  */
-static inline bebox_slice_t bebox_store_query(const char *arg_json, uint32_t arg_len) {
-    return bebox_host_call("store.query", 11u, arg_json, arg_len);
+static inline bebox_slice_t bebox_sql_query(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("sql.query", 9u, arg_json, arg_len);
 }
 
-static inline bebox_slice_t bebox_store_exec(const char *arg_json, uint32_t arg_len) {
-    return bebox_host_call("store.exec", 10u, arg_json, arg_len);
+static inline bebox_slice_t bebox_sql_exec(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("sql.exec", 8u, arg_json, arg_len);
 }
 
-static inline bebox_slice_t bebox_store_tx_begin(void) {
-    return bebox_host_call("store.tx.begin", 14u, "{}", 2u);
+static inline bebox_slice_t bebox_sql_tx_begin(void) {
+    return bebox_host_call("sql.tx.begin", 12u, "{}", 2u);
 }
 
-static inline bebox_slice_t bebox_store_tx_query(const char *arg_json, uint32_t arg_len) {
-    return bebox_host_call("store.tx.query", 14u, arg_json, arg_len);
+static inline bebox_slice_t bebox_sql_tx_query(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("sql.tx.query", 12u, arg_json, arg_len);
 }
 
-static inline bebox_slice_t bebox_store_tx_commit(const char *arg_json, uint32_t arg_len) {
-    return bebox_host_call("store.tx.commit", 15u, arg_json, arg_len);
+static inline bebox_slice_t bebox_sql_tx_commit(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("sql.tx.commit", 13u, arg_json, arg_len);
 }
 
-static inline bebox_slice_t bebox_store_tx_rollback(const char *arg_json, uint32_t arg_len) {
-    return bebox_host_call("store.tx.rollback", 17u, arg_json, arg_len);
+static inline bebox_slice_t bebox_sql_tx_rollback(const char *arg_json, uint32_t arg_len) {
+    return bebox_host_call("sql.tx.rollback", 15u, arg_json, arg_len);
 }
 
 static inline bebox_slice_t bebox_multi_commit(const char *arg_json, uint32_t arg_len) {

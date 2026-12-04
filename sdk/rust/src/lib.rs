@@ -104,53 +104,53 @@ impl BeboxContext {
         &self.request_id
     }
 
-    /// Access embedded `dimedb` reads and at-most-once transactional commands.
-    pub fn db(&self) -> DbClient<'_> {
-        DbClient { ctx: self }
+    /// Access embedded `[state]` (`dimedb`) reads and at-most-once transactional commands.
+    pub fn state(&self) -> StateClient<'_> {
+        StateClient { ctx: self }
     }
 
-    /// Access embedded `rodedb` (`[store]`) relational, JSONB, BM25 full-text,
+    /// Access embedded `[sql]` (`rodedb`) relational, JSONB, BM25 full-text,
     /// and Int8-quantized vector SQL queries and SSI transactions.
-    pub fn store(&self) -> StoreClient<'_> {
-        StoreClient { ctx: self }
+    pub fn sql(&self) -> SqlClient<'_> {
+        SqlClient { ctx: self }
     }
 
     /// Single-Cluster Mode atomic multi-engine commit using `self.request_id()`:
-    /// executes `db_command` in `[db]` and, if accepted, commits BOTH `[db]` and
-    /// `store_sql` in `[store]` inside one Raft entry.
+    /// executes `state_command` in `[state]` and, if accepted, commits BOTH `[state]` and
+    /// `sql` in `[sql]` inside one Raft entry.
     pub fn multi_commit(
         &self,
-        db_command: &str,
-        db_args: &Value,
-        store_sql: &str,
-        store_params: &[Value],
+        state_command: &str,
+        state_args: &Value,
+        sql: &str,
+        sql_params: &[Value],
     ) -> Result<Value, String> {
         self.multi_commit_with_id(
-            db_command,
+            state_command,
             self.request_id(),
-            db_args,
-            store_sql,
-            store_params,
+            state_args,
+            sql,
+            sql_params,
         )
     }
 
     /// Single-Cluster Mode atomic multi-engine commit with an explicit `request_id`.
     pub fn multi_commit_with_id(
         &self,
-        db_command: &str,
+        state_command: &str,
         request_id: &str,
-        db_args: &Value,
-        store_sql: &str,
-        store_params: &[Value],
+        state_args: &Value,
+        sql: &str,
+        sql_params: &[Value],
     ) -> Result<Value, String> {
         host_call(
             "multi_commit",
             &json!({
-                "db_command": db_command,
+                "state_command": state_command,
                 "request_id": request_id,
-                "db_args": db_args,
-                "store_sql": store_sql,
-                "store_params": store_params,
+                "state_args": state_args,
+                "sql": sql,
+                "sql_params": sql_params,
             }),
         )
     }
@@ -225,20 +225,20 @@ impl BeboxContext {
     }
 }
 
-/// Embedded `dimedb` client scoped to the current request (tracks exact read sets).
-pub struct DbClient<'a> {
+/// Embedded `[state]` (`dimedb`) client scoped to the current request (tracks exact read sets).
+pub struct StateClient<'a> {
     ctx: &'a BeboxContext,
 }
 
-impl DbClient<'_> {
+impl StateClient<'_> {
     pub fn get(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {
-        let v = host_call("db.get", &json!({ "table": table, "key": key }))?;
+        let v = host_call("state.get", &json!({ "table": table, "key": key }))?;
         if v.is_null() { Ok(None) } else { Ok(Some(v)) }
     }
 
     pub fn list(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {
         host_call(
-            "db.list",
+            "state.list",
             &json!({ "table": table, "after": after, "limit": limit }),
         )
     }
@@ -251,7 +251,7 @@ impl DbClient<'_> {
         limit: usize,
     ) -> Result<Value, String> {
         host_call(
-            "db.find",
+            "state.find",
             &json!({ "table": table, "index": index, "value": value, "limit": limit }),
         )
     }
@@ -267,19 +267,19 @@ impl DbClient<'_> {
         args: &Value,
     ) -> Result<Value, String> {
         host_call(
-            "db.call",
+            "state.call",
             &json!({ "command": command, "request_id": request_id, "args": args }),
         )
     }
 
     pub fn lookup(&self, request_id: &str) -> Result<Value, String> {
-        host_call("db.lookup", &json!({ "request_id": request_id }))
+        host_call("state.lookup", &json!({ "request_id": request_id }))
     }
 }
 
-/// Result returned by `[store]` (`rodedb`) SQL queries and DML statements.
+/// Result returned by `[sql]` (`rodedb`) SQL queries and DML statements.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StoreQueryResult {
+pub struct SqlQueryResult {
     #[serde(default)]
     pub columns: Vec<String>,
     #[serde(default)]
@@ -290,23 +290,23 @@ pub struct StoreQueryResult {
     pub plan: String,
 }
 
-/// Embedded `rodedb` (`[store]`) client scoped to the current request
-/// (automatically records surgical `StoreRangeDep` read sets for HTTP cache invalidation).
-pub struct StoreClient<'a> {
+/// Embedded `[sql]` (`rodedb`) client scoped to the current request
+/// (automatically records surgical `SqlRangeDep` read sets for HTTP cache invalidation).
+pub struct SqlClient<'a> {
     #[allow(dead_code)]
     ctx: &'a BeboxContext,
 }
 
-impl StoreClient<'_> {
+impl SqlClient<'_> {
     /// Executes a SQL query against embedded `rodedb`.
-    pub fn query(&self, sql: &str, params: &[Value]) -> Result<StoreQueryResult, String> {
-        let v = host_call("store.query", &json!({ "sql": sql, "params": params }))?;
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<SqlQueryResult, String> {
+        let v = host_call("sql.query", &json!({ "sql": sql, "params": params }))?;
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
     /// Executes a SQL DML statement (`INSERT` / `UPDATE` / `DELETE`) against embedded `rodedb`.
-    pub fn exec(&self, sql: &str, params: &[Value]) -> Result<StoreQueryResult, String> {
-        let v = host_call("store.exec", &json!({ "sql": sql, "params": params }))?;
+    pub fn exec(&self, sql: &str, params: &[Value]) -> Result<SqlQueryResult, String> {
+        let v = host_call("sql.exec", &json!({ "sql": sql, "params": params }))?;
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
@@ -315,18 +315,18 @@ impl StoreClient<'_> {
     /// Commits if `f` returns `Ok`; automatically rolls back if `f` returns `Err`.
     pub fn tx<T, F>(&self, mut f: F) -> Result<T, String>
     where
-        F: FnMut(&StoreTx) -> Result<T, String>,
+        F: FnMut(&SqlTx) -> Result<T, String>,
     {
         for attempt in 0..8 {
-            let tx_id = host_call("store.tx.begin", &json!({}))?
+            let tx_id = host_call("sql.tx.begin", &json!({}))?
                 .as_u64()
-                .ok_or_else(|| "store.tx.begin did not return integer tx_id".to_string())?;
-            let handle = StoreTx { tx_id };
+                .ok_or_else(|| "sql.tx.begin did not return integer tx_id".to_string())?;
+            let handle = SqlTx { tx_id };
             match f(&handle) {
-                Ok(out) => match host_call("store.tx.commit", &json!({ "tx_id": tx_id })) {
+                Ok(out) => match host_call("sql.tx.commit", &json!({ "tx_id": tx_id })) {
                     Ok(_) => return Ok(out),
                     Err(e) => {
-                        let _ = host_call("store.tx.rollback", &json!({ "tx_id": tx_id }));
+                        let _ = host_call("sql.tx.rollback", &json!({ "tx_id": tx_id }));
                         if e.to_ascii_lowercase().contains("conflict") && attempt < 7 {
                             continue;
                         }
@@ -334,7 +334,7 @@ impl StoreClient<'_> {
                     }
                 },
                 Err(e) => {
-                    let _ = host_call("store.tx.rollback", &json!({ "tx_id": tx_id }));
+                    let _ = host_call("sql.tx.rollback", &json!({ "tx_id": tx_id }));
                     if e.to_ascii_lowercase().contains("conflict") && attempt < 7 {
                         continue;
                     }
@@ -346,23 +346,23 @@ impl StoreClient<'_> {
     }
 }
 
-/// Handle to an open interactive `rodedb` SSI transaction created by [`StoreClient::tx`].
-pub struct StoreTx {
+/// Handle to an open interactive `rodedb` SSI transaction created by [`SqlClient::tx`].
+pub struct SqlTx {
     tx_id: u64,
 }
 
-impl StoreTx {
+impl SqlTx {
     /// Executes a SQL query inside this transaction.
-    pub fn query(&self, sql: &str, params: &[Value]) -> Result<StoreQueryResult, String> {
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<SqlQueryResult, String> {
         let v = host_call(
-            "store.tx.query",
+            "sql.tx.query",
             &json!({ "tx_id": self.tx_id, "sql": sql, "params": params }),
         )?;
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
     /// Executes a SQL DML statement inside this transaction.
-    pub fn exec(&self, sql: &str, params: &[Value]) -> Result<StoreQueryResult, String> {
+    pub fn exec(&self, sql: &str, params: &[Value]) -> Result<SqlQueryResult, String> {
         self.query(sql, params)
     }
 }

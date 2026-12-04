@@ -38,15 +38,15 @@ type = "api_key"
 header = "x-api-key"
 keys = ["dev-key"]
 
-# Embedded transactional database (zero external DB server!)
-[db]
-dir = "data/dimedb"
+# Embedded transactional state engine (zero external DB server!)
+[state]
+dir = "data/state"
 preset = "ledger"
 
 # Reactive SSE stream fed directly by dimedb's live change feed
 [[stream]]
 path = "/events/accounts"
-table = "accounts"
+state_table = "accounts"
 
 [[route]]
 path = "/accounts"
@@ -69,13 +69,13 @@ handler = "handlers/wallet.ts#getAccount"
 export function createAccount(req, ctx) {
   const account = Number(req.body.account);
   const balance = Number(req.body.balance ?? 0);
-  const res = ctx.db.call("CreateAccount", ctx.requestId, { account, balance });
+  const res = ctx.state.call("CreateAccount", ctx.requestId, { account, balance });
   return { status: res.outcome === "done" ? 201 : 409, json: { account, res } };
 }
 
 export function getAccount(req, ctx) {
   const id = Number(req.params.id);
-  const row = ctx.db.get("accounts", id);
+  const row = ctx.state.get("accounts", id);
   if (!row) return { status: 404, json: { error: "not found" } };
   return { status: 200, json: { id, ...row } };
 }
@@ -83,8 +83,11 @@ export function getAccount(req, ctx) {
 
 ### Run in Live-Reload Dev Mode
 
+From inside `my-app/` (or pass `-C my-app` from another directory):
+
 ```bash
-bebox -C my-app dev
+cd my-app
+bebox dev
 ```
 
 Save edits to `bebox.toml` or `handlers/wallet.ts`—`bebox dev` automatically packs a new Cartridge and hot-swaps it in milliseconds **without restarting `dimedb` or losing in-memory state**.
@@ -103,24 +106,24 @@ curl -s http://127.0.0.1:8080/accounts/1001 -H "x-api-key: dev-key"
 
 ---
 
-## 3. Choosing `[db]` (`dimedb`) vs. `[store]` (`rodedb`)
+## 3. Choosing `[state]` (`dimedb`) vs. `[sql]` (`rodedb`)
 
 `bebox` embeds two complementary transactional storage engines—use either one alone or combine both in the same `bebox.toml`:
 
 | Engine | Section | Storage Model | Best For |
 | :--- | :--- | :--- | :--- |
-| **`dimedb`** | `[db]` | In-memory B-Tree state machine + WAL/snapshots + deterministic command rules | Ledgers, balances, holds, counters, state machines requiring microsecond deterministic invariants |
-| **`rodedb`** | `[store]` | CoW-paged B+Tree SQL database (larger-than-RAM SIEVE buffer pool) + SSI OCC + BM25 full-text + Int8 vector indexes | Catalogs, orders, user profiles, multi-table SQL joins, full-text/vector hybrid search, analytics |
+| **`dimedb`** | `[state]` | In-memory B-Tree state machine + WAL/snapshots + deterministic command rules | Ledgers, balances, holds, counters, state machines requiring microsecond deterministic invariants |
+| **`rodedb`** | `[sql]` | CoW-paged B+Tree SQL database (larger-than-RAM SIEVE buffer pool) + SSI OCC + BM25 full-text + Int8 vector indexes | Catalogs, orders, user profiles, multi-table SQL joins, full-text/vector hybrid search, analytics |
 
-### Adding `[store]`, `[[store.projection]]`, BM25/Vector Search & `ctx.multiCommit`
+### Adding `[sql]`, `[[sql.mirror]]`, BM25/Vector Search & `ctx.multiCommit`
 
 ```toml
-[db]
-dir = "data/dimedb"
+[state]
+dir = "data/state"
 preset = "ledger"
 
-[store]
-dir = "data/rodedb"
+[sql]
+dir = "data/sql"
 memory_limit_mb = 64
 schema_sql = """
 CREATE TABLE products (
@@ -147,32 +150,32 @@ CREATE TABLE orders (
 CREATE INDEX idx_orders_account ON orders (account_id);
 """
 
-# Live transactional projection: dimedb.accounts -> rodedb.account_views (with startup backfill & lag recovery)
-[[store.projection]]
-from_db_table = "accounts"
-into_table = "account_views"
+# Live transactional mirror: state.accounts -> sql.account_views (with startup backfill & lag recovery)
+[[sql.mirror]]
+from = "accounts"
+to = "account_views"
 key_column = "id"
 row_column = "data"
 
 # Statically verified by `bebox check` / `bebox plan` and fused into typed Rust by `boxc`!
-[store.queries]
+[sql.queries]
 get_product = "SELECT id, title, price_cents FROM products WHERE id = $1"
 orders_for_account = "SELECT id, product_id, total_cents FROM orders WHERE account_id = $1 ORDER BY id"
 
 # Reactive SSE stream fed directly by rodedb's live change feed (supports ?key=<pk> filtering!)
 [[stream]]
 path = "/events/orders"
-store_table = "orders"
+sql_table = "orders"
 key_query = "key"
 ```
 
-Handlers in **TypeScript, Rust, Go, Python, C, and Zig** can query `[store]`, run auto-retrying SSI transactions, perform BM25/vector search, and atomically commit across `[db]` + `[store]` in a single Raft entry via `multiCommit`:
+Handlers in **TypeScript, Rust, Go, Python, C, and Zig** can query `[sql]`, run auto-retrying SSI transactions, perform BM25/vector search, and atomically commit across `[state]` + `[sql]` in a single Raft entry via `multiCommit`:
 
 ```ts
 // BM25 full-text & filtered vector search (with exact ReadSetCache invalidation!)
 export function searchProducts(req, ctx) {
   const q = req.query.q ?? "";
-  const rows = ctx.store.query(
+  const rows = ctx.sql.query(
     "SELECT id, title, price_cents, BM25(description, $1) AS score FROM products WHERE description MATCH $1 ORDER BY score DESC LIMIT 10",
     [q]
   ).rows;
@@ -193,13 +196,13 @@ export function checkout(req, ctx) {
 }
 ```
 
-See [examples/commerce-store](../examples/commerce-store) for a complete runnable project combining `[db]`, `[store]`, `[[store.projection]]`, BM25/vector search, `[store.queries]`, `multiCommit`, and `[[stream]]` SSE.
+See [examples/commerce-store](../examples/commerce-store) for a complete runnable project combining `[state]`, `[sql]`, `[[sql.mirror]]`, BM25/vector search, `[sql.queries]`, `multiCommit`, and `[[stream]]` SSE.
 
 ---
 
 ## 4. Adding Polyglot Handlers
 
-All languages share the exact same `BoxHost` capabilities (`db.*`, `store.query`, `store.exec`, `store.tx`, `multi_commit`, `fetch`, `call`, `journal`, `now_ms`, `rand_u64`, `log`).
+All languages share the exact same `BoxHost` capabilities (`state.*`, `sql.query`, `sql.exec`, `sql.tx`, `multi_commit`, `fetch`, `call`, `journal`, `now_ms`, `rand_u64`, `log`).
 
 ### Go (Tier 1A In-Process Wasm Reactor)
 
@@ -215,7 +218,7 @@ func init() {
 	bebox.Handle("get", func(req *bebox.Request, ctx *bebox.Context) (bebox.Response, error) {
 		id, _ := strconv.ParseUint(req.Params["id"].(string), 10, 64)
 		var row map[string]any
-		found, err := ctx.DB.Get("accounts", id, &row)
+		found, err := ctx.State.Get("accounts", id, &row)
 		if err != nil {
 			return bebox.JSON(500, map[string]any{"error": err.Error()}), nil
 		}
@@ -253,7 +256,7 @@ from bebox import handler, json_response, serve_worker
 
 @handler("score")
 def score(req, ctx):
-    row = ctx.db.get("accounts", int(req.params["id"]))
+    row = ctx.state.get("accounts", int(req.params["id"]))
     verdict = ctx.journal("ml_score", lambda: {"risk": "low", "balance": row["balance"]})
     return json_response(200, verdict)
 
@@ -292,7 +295,9 @@ Include `sdk/c/bebox.h` (for C/C++) or import `sdk/zig/bebox.zig` (for Zig), exp
 Run your entire backend—router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP—inside a deterministic single-process simulation:
 
 ```bash
-bebox -C examples/polyglot-wallet sim --seed 42 --req "GET /health"
+cd examples/polyglot-wallet
+bebox sim --seed 42 --req "GET /health"
+# Or from another directory: bebox -C examples/polyglot-wallet sim --seed 42 --req "GET /health"
 ```
 
 In Rust tests, use `bebox_sim::SimBox` (including persistent `rodedb::SimDir::crash_snapshot` torn-write testing via `SimBox::start_with_state`) and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.
@@ -301,7 +306,7 @@ In Rust tests, use `bebox_sim::SimBox` (including persistent `rodedb::SimDir::cr
 
 ## 6. Multi-Host Encrypted Raft Clustering & Single-Cluster Mode (Zero VPN)
 
-To run a 3-node HA cluster (`RPO = 0` for App `[db]`, App `[store]`, `SystemDb`, and Cartridge deploys), add `[cluster]` and `[admin]` to each node's `bebox.toml`:
+To run a 3-node HA cluster (`RPO = 0` for App `[state]`, App `[sql]`, `SystemDb`, and Cartridge deploys), add `[cluster]` and `[admin]` to each node's `bebox.toml`:
 
 ```toml
 [admin]
@@ -309,8 +314,8 @@ token = "{env.BEBOX_ADMIN_TOKEN}"
 
 [cluster]
 node_id = 1
-listen = "10.0.0.1:9101"        # SystemDb + Cartridge Raft (encrypted X25519+PSK+ChaCha20-Poly1305)
-db_listen = "10.0.0.1:10101"    # App [db] Raft (defaults to listen port + 1000)
+listen = "10.0.0.1:9101"         # SystemDb + Cartridge Raft (encrypted X25519+PSK+ChaCha20-Poly1305)
+state_listen = "10.0.0.1:10101"  # App [state] Raft (defaults to listen port + 1000)
 auth_token = "{env.BEBOX_CLUSTER_TOKEN}"
 read_consistency = "linearizable"
 forward_to_leader = true
@@ -333,7 +338,7 @@ url = "https://node3.example.com"
 
 Whenever `auth_token` is set, inter-node Raft TCP traffic is **automatically encrypted** using an ephemeral X25519 + PSK + ChaCha20-Poly1305 handshake (mutual authentication + forward secrecy, zero certificates or VPN required).
 
-When both `[db]` and `[store]` are configured, **Single-Cluster Mode** automatically attaches `rodedb` to the `app_cluster` Raft group (`db_listen`) so both databases share one leader, linearizable `ReadIndex` barrier, bundled `InstallSnapshot`, and atomic `ctx.multiCommit(...)`. When only `[store]` is configured, `rodedb` replicates over `sys_consensus` (`listen`) with zero extra Raft ports.
+When both `[state]` and `[sql]` are configured, **Single-Cluster Mode** automatically attaches `rodedb` to the `app_cluster` Raft group (`state_listen`) so both databases share one leader, linearizable `ReadIndex` barrier, bundled `InstallSnapshot`, and atomic `ctx.multiCommit(...)`. When only `[sql]` is configured, `rodedb` replicates over `sys_consensus` (`listen`) with zero extra Raft ports.
 
 ---
 
@@ -366,23 +371,24 @@ http3 = true
 ### Hot-Swap a Cartridge Across a Live Cluster
 
 ```bash
-# Pack config + handlers into an immutable Cartridge
-bebox -C my-app pack --version 2 -o v2.cartridge
+# Pack config + handlers into an immutable Cartridge (run from your project directory, or pass -C <dir>)
+bebox pack --version 2 -o v2.cartridge
 
 # Deploy atomically through Raft (enforces `unsworn plan --diff` AND `rodedb::diff_catalogs` safety gates!)
 bebox deploy v2.cartridge --url https://node1.example.com --token "$BEBOX_ADMIN_TOKEN"
 ```
 
-Additive `[store]` schema changes (new tables, new nullable/defaulted columns, new indexes) and updated `[[store.projection]]` rules apply live during deploy without restarting the node; breaking DDL changes are rejected unless explicitly overridden.
+Additive `[sql]` schema changes (new tables, new nullable/defaulted columns, new indexes) and updated `[[sql.mirror]]` rules apply live during deploy without restarting the node; breaking DDL changes are rejected unless explicitly overridden.
 
 ### Build a Slim Standalone Executable (`boxc`)
 
 ```bash
-bebox -C examples/polyglot-wallet build --target native --dist
+cd examples/polyglot-wallet
+bebox build --target native --dist
 ```
 
 `boxc` automatically:
 1. Transpiles `.ts` → `.js` at build time (drops `oxc` from the runtime binary).
 2. AOT-compiles `.wasm` → native `.cwasm` (drops Cranelift JIT from the runtime binary).
-3. Fuses declarative `[db]` schemas into zero-allocation native Rust **Tier 0** `dimedb` structs (`tier0_db.rs`) and `[store.queries]` into strongly typed Rust query wrappers (`tier0_store.rs`).
-4. Feature-gates `bebox-core` and `bebox-runtime` (including `store`, `js`, `wasm`, `cluster`, `tls`) to link **only** what your app uses and strips debug symbols (`--profile dist`).
+3. Fuses declarative `[state]` schemas into zero-allocation native Rust **Tier 0** `dimedb` structs (`tier0_state.rs`) and `[sql.queries]` into strongly typed Rust query wrappers (`tier0_sql.rs`).
+4. Feature-gates `bebox-core` and `bebox-runtime` (including `sql`, `js`, `wasm`, `cluster`, `tls`) to link **only** what your app uses and strips debug symbols (`--profile dist`).

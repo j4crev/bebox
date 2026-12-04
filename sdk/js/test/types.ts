@@ -16,15 +16,15 @@ interface OrderParams {
 
 export const createOrder = defineHandler<CreateOrderBody, OrderParams>(
   (req: HandlerRequest<CreateOrderBody, OrderParams>, ctx: BeboxContext): HandlerResponse => {
-    const account = ctx.db.get<{ balance: number }>("accounts", req.body.account);
+    const account = ctx.state.get<{ balance: number }>("accounts", req.body.account);
     if (!account) {
       return { status: 404, json: { error: "missing" } };
     }
 
-    const q = ctx.store.query<{ id: number }>("SELECT id FROM orders WHERE id = $1", [
+    const q = ctx.sql.query<{ id: number }>("SELECT id FROM orders WHERE id = $1", [
       Number(req.params.id),
     ]);
-    const txRes = ctx.store.tx((tx) => {
+    const txRes = ctx.sql.tx((tx) => {
       tx.exec("INSERT INTO audit (msg) VALUES ($1)", ["ok"]);
       return tx.query<{ id: number }>("SELECT id FROM audit");
     });

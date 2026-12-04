@@ -53,14 +53,14 @@ from bebox import handler, json_response, serve_worker
 def create_and_score(req, ctx):
     acct = int(req.body["account"])
     bal = int(req.body["balance"])
-    res = ctx.db.call("CreateAccount", ctx.request_id, {"account": acct, "balance": bal})
+    res = ctx.state.call("CreateAccount", ctx.request_id, {"account": acct, "balance": bal})
     score = ctx.journal("ml_score", lambda: {"risk": "low", "pid": os.getpid(), "bal": bal})
     return json_response(201, {"account": acct, "db": res, "score": score})
 
 @handler("get_account")
 def get_account(req, ctx):
     acct = int(req.params["id"])
-    row = ctx.db.get("accounts", acct)
+    row = ctx.state.get("accounts", acct)
     if row is None:
         return json_response(404, {"error": "not found"})
     return json_response(200, {"id": acct, "balance": row["balance"], "pid": os.getpid()})
@@ -80,7 +80,7 @@ if __name__ == "__main__":
 [app]
 name = "py-tier3-demo"
 
-[db]
+[state]
 preset = "ledger"
 
 [workers.python]
@@ -146,7 +146,7 @@ handler = "workers/ml_worker.py#crash_once"
     );
 
     // 3. Mutate account 77 directly in `dimedb` -> ReadSet cache invalidates automatically!
-    let db = sim.engine.db.as_ref().unwrap();
+    let db = sim.engine.state.as_ref().unwrap();
     let deb = db
         .call_json(
             "Debit",
@@ -234,7 +234,7 @@ func init() {
 		if err := req.DecodeBody(&body); err != nil {
 			return bebox.JSON(400, map[string]any{"error": err.Error()}), nil
 		}
-		res, err := ctx.DB.Call("CreateAccount", ctx.RequestID, map[string]any{
+		res, err := ctx.State.Call("CreateAccount", ctx.RequestID, map[string]any{
 			"account": body.Account,
 			"balance": body.Balance,
 		})
@@ -256,7 +256,7 @@ func init() {
 		idStr, _ := req.Params["id"].(string)
 		id, _ := strconv.ParseUint(idStr, 10, 64)
 		var row AccountRow
-		found, err := ctx.DB.Get("accounts", id, &row)
+		found, err := ctx.State.Get("accounts", id, &row)
 		if err != nil {
 			return bebox.JSON(500, map[string]any{"error": err.Error()}), nil
 		}
@@ -300,7 +300,7 @@ func main() {}
 [app]
 name = "go-wasm-demo"
 
-[db]
+[state]
 preset = "ledger"
 
 [[route]]
@@ -376,14 +376,14 @@ fn tier0_boxc_synthesizes_and_compiles_native_rust_dimedb_engine() {
         generated.tier0_fused,
         "polyglot-wallet ledger preset must fuse to Tier 0 native Rust dimedb!"
     );
-    let tier0_rs = std::fs::read_to_string(build_dir.join("src/tier0_db.rs"))
-        .expect("read generated tier0_db.rs");
+    let tier0_rs = std::fs::read_to_string(build_dir.join("src/tier0_state.rs"))
+        .expect("read generated tier0_state.rs");
     assert!(tier0_rs.contains("#![forbid(unsafe_code)]"));
     assert!(tier0_rs.contains("pub struct Tier0State"));
     assert!(tier0_rs.contains("pub struct Tier0Engine"));
     assert!(tier0_rs.contains("pub fn get_accounts"));
 
-    // Actually type-check the synthesized crate (including `src/tier0_db.rs`) with `cargo check`!
+    // Actually type-check the synthesized crate (including `src/tier0_state.rs`) with `cargo check`!
     let check = Command::new("cargo")
         .current_dir(&build_dir)
         .env("CARGO_TARGET_DIR", ws_root.join("target"))
@@ -407,11 +407,11 @@ async fn bebox_dev_live_reload_hot_swaps_cartridge_preserving_dimedb_state() {
         tmp.join("handlers/app.ts"),
         r#"
 export function create(req, ctx) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, { account: req.body.account, balance: req.body.balance });
+  const res = ctx.state.call("CreateAccount", ctx.requestId, { account: req.body.account, balance: req.body.balance });
   return { status: 201, json: { version: "v1", res } };
 }
 export function read(req, ctx) {
-  const row = ctx.db.get("accounts", Number(req.params.id));
+  const row = ctx.state.get("accounts", Number(req.params.id));
   return { status: row ? 200 : 404, json: { version: "v1", row } };
 }
 "#,
@@ -424,7 +424,7 @@ export function read(req, ctx) {
 [app]
 name = "dev-reload-test"
 
-[db]
+[state]
 dir = "{}/data"
 preset = "ledger"
 
@@ -476,11 +476,11 @@ handler = "handlers/app.ts#read"
         tmp.join("handlers/app.ts"),
         r#"
 export function create(req, ctx) {
-  const res = ctx.db.call("CreateAccount", ctx.requestId, { account: req.body.account, balance: req.body.balance });
+  const res = ctx.state.call("CreateAccount", ctx.requestId, { account: req.body.account, balance: req.body.balance });
   return { status: 201, json: { version: "v2", res } };
 }
 export function read(req, ctx) {
-  const row = ctx.db.get("accounts", Number(req.params.id));
+  const row = ctx.state.get("accounts", Number(req.params.id));
   return { status: row ? 200 : 404, json: { version: "v2", row } };
 }
 "#,

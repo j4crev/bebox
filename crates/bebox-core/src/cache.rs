@@ -24,7 +24,7 @@ const CACHE_SHARDS: usize = 64;
 const MAX_SHARD_ENTRIES: usize = 512;
 const MAX_LOCAL_BUCKETS: usize = 16_384;
 const MAX_SEQ_HISTORY: usize = 32_768;
-const MAX_STORE_HISTORY: usize = 1024;
+const MAX_SQL_HISTORY: usize = 1024;
 
 #[repr(align(64))]
 #[derive(Default)]
@@ -38,19 +38,19 @@ struct DepState {
     row_deps: HashMap<ReadKey, HashSet<String>>,
     /// `table` -> cache keys that performed a `list`/`find` scan on this table.
     scan_deps: HashMap<String, HashSet<String>>,
-    /// Reverse index: `cache_key` -> `(db_read_seq, store_read_seq, ReadSet)`.
+    /// Reverse index: `cache_key` -> `(state_read_seq, sql_read_seq, ReadSet)`.
     entry_deps: HashMap<String, (u64, u64, ReadSet)>,
-    /// Cache keys that depend on `[store]` (`rodedb`) point keys or `StoreRangeDep`s.
-    store_dep_entries: HashSet<String>,
+    /// Cache keys that depend on `[sql]` (`rodedb`) point keys or `SqlRangeDep`s.
+    sql_dep_entries: HashSet<String>,
     /// Highest committed `dimedb` `seq` observed per `(table, key)` on the change feed.
     row_last_seq: HashMap<ReadKey, u64>,
     /// Highest committed `dimedb` `seq` observed per `table` on the change feed.
     table_last_seq: HashMap<String, u64>,
     /// Bounded recent committed `rodedb` `(seq, touched_raw_keys)` log used to reject
     /// stale HTTP cache writes from in-flight reads that started before a concurrent commit.
-    store_history: VecDeque<(u64, Vec<Vec<u8>>)>,
-    /// Highest `rodedb` commit `seq` evicted from `store_history` (conservative floor).
-    store_min_history_seq: u64,
+    sql_history: VecDeque<(u64, Vec<Vec<u8>>)>,
+    /// Highest `rodedb` commit `seq` evicted from `sql_history` (conservative floor).
+    sql_min_history_seq: u64,
 }
 
 #[inline]
@@ -145,7 +145,7 @@ impl ReadSetCache {
             cache: Arc::clone(self),
             read_set: Some(read_set),
             read_seq: 0,
-            store_read_seq: 0,
+            sql_read_seq: 0,
         }
     }
 
@@ -159,19 +159,19 @@ impl ReadSetCache {
         self.for_request_opt_seqs(read_set, read_seq, 0)
     }
 
-    /// Creates a lightweight per-request store handle carrying BOTH the `dimedb`
-    /// `read_seq` AND the `rodedb` `store_read_seq` observed before handler execution.
+    /// Creates a lightweight per-request store handle carrying BOTH the `[state]` (`dimedb`)
+    /// `read_seq` AND the `[sql]` (`rodedb`) `sql_read_seq` observed before handler execution.
     pub fn for_request_opt_seqs(
         self: &Arc<Self>,
         read_set: Option<Arc<Mutex<ReadSet>>>,
         read_seq: u64,
-        store_read_seq: u64,
+        sql_read_seq: u64,
     ) -> RequestStore {
         RequestStore {
             cache: Arc::clone(self),
             read_set,
             read_seq,
-            store_read_seq,
+            sql_read_seq,
         }
     }
 
@@ -207,14 +207,14 @@ impl ReadSetCache {
         value: CachedResponse,
         deps: ReadSet,
         read_seq: u64,
-        store_read_seq: u64,
+        sql_read_seq: u64,
     ) {
         let arc_val = Arc::new(value);
         let idx = shard_index(&key);
 
         // Update dependency reverse index first so concurrent invalidations never miss.
         // If either change feed already observed a newer commit (`seq > read_seq` or
-        // `store_seq > store_read_seq`) on any read dependency while this request was
+        // `sql_seq > sql_read_seq`) on any read dependency while this request was
         // in flight, skip caching the stale value!
         {
             let mut st = self.deps.lock().unwrap();
@@ -231,15 +231,15 @@ impl ReadSetCache {
                     return;
                 }
             }
-            let has_store_deps = !deps.store_keys.is_empty() || !deps.store_ranges.is_empty();
-            if store_read_seq > 0 && has_store_deps {
-                if store_read_seq < st.store_min_history_seq {
+            let has_sql_deps = !deps.sql_keys.is_empty() || !deps.sql_ranges.is_empty();
+            if sql_read_seq > 0 && has_sql_deps {
+                if sql_read_seq < st.sql_min_history_seq {
                     return;
                 }
-                let stale_store = st.store_history.iter().any(|(cseq, touched)| {
-                    *cseq > store_read_seq && deps.intersects_store_keys(touched)
+                let stale_sql = st.sql_history.iter().any(|(cseq, touched)| {
+                    *cseq > sql_read_seq && deps.intersects_sql_keys(touched)
                 });
-                if stale_store {
+                if stale_sql {
                     return;
                 }
             }
@@ -257,11 +257,11 @@ impl ReadSetCache {
                         .or_default()
                         .insert(key.clone());
                 }
-                if has_store_deps {
-                    st.store_dep_entries.insert(key.clone());
+                if has_sql_deps {
+                    st.sql_dep_entries.insert(key.clone());
                 }
                 st.entry_deps
-                    .insert(key.clone(), (read_seq, store_read_seq, deps));
+                    .insert(key.clone(), (read_seq, sql_read_seq, deps));
             }
             self.dep_count.store(st.entry_deps.len(), Ordering::Release);
         }
@@ -364,15 +364,15 @@ impl ReadSetCache {
         count
     }
 
-    /// Surgically evicts cached HTTP responses whose `rodedb` `ReadSet` (`store_keys`
-    /// or `StoreRangeDep` intervals) intersects `touched_raw_keys`.
-    pub fn invalidate_store_change(&self, touched_raw_keys: &[Vec<u8>]) -> usize {
-        self.invalidate_store_change_at_seq(0, touched_raw_keys)
+    /// Surgically evicts cached HTTP responses whose `[sql]` (`rodedb`) `ReadSet` (`sql_keys`
+    /// or `SqlRangeDep` intervals) intersects `touched_raw_keys`.
+    pub fn invalidate_sql_change(&self, touched_raw_keys: &[Vec<u8>]) -> usize {
+        self.invalidate_sql_change_at_seq(0, touched_raw_keys)
     }
 
-    /// Surgically evicts cached HTTP responses whose `rodedb` `ReadSet` intersects
+    /// Surgically evicts cached HTTP responses whose `[sql]` (`rodedb`) `ReadSet` intersects
     /// `touched_raw_keys` (guarding against stale concurrent `put_entry_at_seqs` using `seq`).
-    pub fn invalidate_store_change_at_seq(&self, seq: u64, touched_raw_keys: &[Vec<u8>]) -> usize {
+    pub fn invalidate_sql_change_at_seq(&self, seq: u64, touched_raw_keys: &[Vec<u8>]) -> usize {
         if touched_raw_keys.is_empty() {
             return 0;
         }
@@ -382,21 +382,21 @@ impl ReadSetCache {
         let doomed: Vec<String> = {
             let mut st = self.deps.lock().unwrap();
             if seq > 0 {
-                st.store_history.push_back((seq, touched_raw_keys.to_vec()));
-                while st.store_history.len() > MAX_STORE_HISTORY {
-                    if let Some((evicted_seq, _)) = st.store_history.pop_front() {
-                        st.store_min_history_seq = st.store_min_history_seq.max(evicted_seq);
+                st.sql_history.push_back((seq, touched_raw_keys.to_vec()));
+                while st.sql_history.len() > MAX_SQL_HISTORY {
+                    if let Some((evicted_seq, _)) = st.sql_history.pop_front() {
+                        st.sql_min_history_seq = st.sql_min_history_seq.max(evicted_seq);
                     }
                 }
             }
-            if st.store_dep_entries.is_empty() {
+            if st.sql_dep_entries.is_empty() {
                 return 0;
             }
             let mut evicted = Vec::new();
-            for cache_key in &st.store_dep_entries {
-                if let Some((_, store_rseq, rs)) = st.entry_deps.get(cache_key)
-                    && (seq == 0 || *store_rseq == 0 || *store_rseq < seq)
-                    && rs.intersects_store_keys(touched_raw_keys)
+            for cache_key in &st.sql_dep_entries {
+                if let Some((_, sql_rseq, rs)) = st.entry_deps.get(cache_key)
+                    && (seq == 0 || *sql_rseq == 0 || *sql_rseq < seq)
+                    && rs.intersects_sql_keys(touched_raw_keys)
                 {
                     evicted.push(cache_key.clone());
                 }
@@ -563,7 +563,7 @@ impl ReadSetCache {
                     }
                 }
             }
-            st.store_dep_entries.remove(cache_key);
+            st.sql_dep_entries.remove(cache_key);
         }
     }
 }
@@ -575,7 +575,7 @@ pub struct RequestStore {
     cache: Arc<ReadSetCache>,
     read_set: Option<Arc<Mutex<ReadSet>>>,
     read_seq: u64,
-    store_read_seq: u64,
+    sql_read_seq: u64,
 }
 
 impl RateLimiter for RequestStore {
@@ -605,7 +605,7 @@ impl ResponseCache for RequestStore {
             value,
             deps,
             self.read_seq,
-            self.store_read_seq,
+            self.sql_read_seq,
         );
         Ok(())
     }

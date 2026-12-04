@@ -7,9 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["cluster", "store"]
+default = ["cluster", "sql"]
 cluster = ["dep:dimedb-consensus"]
-store = ["dep:rodedb"]
+sql = ["dep:rodedb"]
 
 [dependencies]
 bebox-abi = { workspace = true }

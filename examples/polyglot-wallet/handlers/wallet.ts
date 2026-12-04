@@ -29,7 +29,7 @@ export const createAccount = defineHandler<CreateAccountBody>(
   (req: HandlerRequest<CreateAccountBody>, ctx: BeboxContext): HandlerResponse => {
     const account = Number(req.body.account);
     const balance = Number(req.body.balance ?? 0);
-    const res = ctx.db.call("CreateAccount", ctx.requestId, { account, balance });
+    const res = ctx.state.call("CreateAccount", ctx.requestId, { account, balance });
     return {
       status: res.outcome === "done" ? 201 : 409,
       json: {
@@ -47,7 +47,7 @@ export function getAccount(
   ctx: BeboxContext,
 ): HandlerResponse {
   const id = Number(req.params.id);
-  const account = ctx.db.get<AccountRow>("accounts", id);
+  const account = ctx.state.get<AccountRow>("accounts", id);
   if (!account) {
     return { status: 404, json: { error: "account not found", id } };
   }
@@ -76,8 +76,8 @@ export function debitAccount(
     return { status: 403, json: { error: "blocked by wasm risk engine", risk } };
   }
 
-  // 2. At-most-once transactional debit in embedded dimedb
-  const debit = ctx.db.call<{ balance: number }>("Debit", ctx.requestId, { account: id, amount });
+  // 2. At-most-once transactional debit in embedded `[state]` (`dimedb`)
+  const debit = ctx.state.call<{ balance: number }>("Debit", ctx.requestId, { account: id, amount });
   if (debit.outcome !== "done") {
     return { status: 409, json: { error: "debit rejected", debit } };
   }

@@ -25,7 +25,7 @@ fn parse_json(bytes: &[u8]) -> Value {
 
 fn fast_audit_handler(req: &HandlerRequest, ctx: &dyn BoxHost) -> HandlerResponse {
     let id = req.params.get("id").cloned().unwrap_or(Value::Null);
-    let account = match ctx.db_get("accounts", &id) {
+    let account = match ctx.state_get("accounts", &id) {
         Ok(Some(v)) => v,
         Ok(None) => {
             return HandlerResponse::json(404, json!({ "error": "account not found", "id": id }));

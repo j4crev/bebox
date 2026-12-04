@@ -52,7 +52,7 @@ class BeboxSdkTest(unittest.TestCase):
             {"status": 200, "headers": {}, "text": "hello"},
         )
 
-    def test_db_store_tx_multi_commit_and_journal(self) -> None:
+    def test_state_sql_tx_multi_commit_and_journal(self) -> None:
         calls: List[Tuple[str, Dict[str, Any]]] = []
         journal_state: Dict[str, Any] = {}
         commit_attempts = 0
@@ -60,27 +60,27 @@ class BeboxSdkTest(unittest.TestCase):
         def caller(op: str, arg: Dict[str, Any]) -> Any:
             nonlocal commit_attempts
             calls.append((op, arg))
-            if op == "db.get":
+            if op == "state.get":
                 return {"balance": 500}
-            if op == "db.call":
+            if op == "state.call":
                 return {"outcome": "done", "reply": {"balance": 450}}
-            if op == "store.query":
+            if op == "sql.query":
                 return {"columns": ["id"], "rows": [{"id": 1}], "rows_affected": 0, "plan": "PrimaryPointLookup"}
-            if op == "store.exec":
+            if op == "sql.exec":
                 return {"columns": [], "rows": [], "rows_affected": 1, "plan": "Insert"}
-            if op == "store.tx.begin":
+            if op == "sql.tx.begin":
                 return 77
-            if op == "store.tx.query":
+            if op == "sql.tx.query":
                 return {"columns": [], "rows": [], "rows_affected": 1, "plan": "Insert"}
-            if op == "store.tx.commit":
+            if op == "sql.tx.commit":
                 commit_attempts += 1
                 if commit_attempts == 1:
                     raise bebox.BeboxHostError("SSI serialization conflict")
                 return {"committed": True, "seq": 3}
-            if op == "store.tx.rollback":
+            if op == "sql.tx.rollback":
                 return True
             if op == "multi_commit":
-                return {"committed": True, "raft_index": 5, "db": {"outcome": "done"}, "store": {"rows_affected": 1}}
+                return {"committed": True, "raft_index": 5, "state": {"outcome": "done"}, "sql": {"rows_affected": 1}}
             if op == "journal.get":
                 key = f"{arg['request_id']}:{arg['step']}"
                 if key in journal_state:
@@ -102,29 +102,29 @@ class BeboxSdkTest(unittest.TestCase):
             raise AssertionError(f"unexpected op {op}")
 
         ctx = bebox.BeboxContext("req-1", caller)
-        self.assertEqual(ctx.db.get("accounts", 1), {"balance": 500})
-        self.assertEqual(ctx.db.call("Debit", "req-1", {"amount": 50})["outcome"], "done")
-        self.assertEqual(ctx.store.query("SELECT id FROM orders WHERE id = $1", [1])["rows"][0]["id"], 1)
-        self.assertEqual(ctx.store.exec("INSERT INTO orders (id) VALUES ($1)", [2])["rows_affected"], 1)
+        self.assertEqual(ctx.state.get("accounts", 1), {"balance": 500})
+        self.assertEqual(ctx.state.call("Debit", "req-1", {"amount": 50})["outcome"], "done")
+        self.assertEqual(ctx.sql.query("SELECT id FROM orders WHERE id = $1", [1])["rows"][0]["id"], 1)
+        self.assertEqual(ctx.sql.exec("INSERT INTO orders (id) VALUES ($1)", [2])["rows_affected"], 1)
 
         # Callback tx retries once on SSI conflict and succeeds on the second attempt.
         tx_runs = 0
 
-        def run_tx(tx: bebox.StoreTx) -> str:
+        def run_tx(tx: bebox.SqlTx) -> str:
             nonlocal tx_runs
             tx_runs += 1
             tx.exec("INSERT INTO orders (id) VALUES ($1)", [tx_runs])
             return "committed"
 
-        self.assertEqual(ctx.store.tx(run_tx), "committed")
+        self.assertEqual(ctx.sql.tx(run_tx), "committed")
         self.assertEqual(tx_runs, 2)
 
         # Context-manager tx rolls back on exception.
         with self.assertRaisesRegex(ValueError, "boom"):
-            with ctx.store.tx() as tx:
+            with ctx.sql.tx() as tx:
                 tx.exec("INSERT INTO orders (id) VALUES ($1)", [99])
                 raise ValueError("boom")
-        self.assertIn("store.tx.rollback", [op for op, _ in calls])
+        self.assertIn("sql.tx.rollback", [op for op, _ in calls])
 
         # MultiCommit, fetch, call, clock, rand, log, and journal replay.
         mc = ctx.multi_commit("Debit", "req-1", {"amount": 10}, "INSERT INTO orders (id) VALUES ($1)", [3])

@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use unsworn_core::project::Action;
 
 use crate::config::{ProjectSource, compile_project_symbolic, pack_cartridge};
-use crate::tier0::{can_fuse_tier0, generate_tier0_db_module};
-#[cfg(feature = "store")]
-use crate::tier0::{can_fuse_tier0_store, generate_tier0_store_module};
+use crate::tier0::{can_fuse_tier0, generate_tier0_state_module};
+#[cfg(feature = "sql")]
+use crate::tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};
 
 pub type TsTranspiler<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
 pub type WasmPrecompiler<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
@@ -42,7 +42,7 @@ pub struct GeneratedNativeBuild {
     pub precompiled_ts_count: usize,
     pub precompiled_wasm_count: usize,
     pub tier0_fused: bool,
-    pub tier0_store_queries: usize,
+    pub tier0_sql_queries: usize,
 }
 
 /// Generates a slim, self-contained Rust crate at `build_dir` for `bebox build --target native`.
@@ -150,8 +150,8 @@ pub fn generate_native_crate(
     if compiled.tls.is_some() {
         enabled_features.push("tls".to_string());
     }
-    if compiled.store_config.is_some() {
-        enabled_features.push("store".to_string());
+    if compiled.sql_config.is_some() {
+        enabled_features.push("sql".to_string());
     }
 
     // Prepare output directories.
@@ -219,53 +219,53 @@ pub fn generate_native_crate(
     if compiled.cluster.is_some() {
         core_features.push("\"cluster\"");
     }
-    if compiled.store_config.is_some() {
-        core_features.push("\"store\"");
+    if compiled.sql_config.is_some() {
+        core_features.push("\"sql\"");
     }
     let core_feature_list = core_features.join(", ");
 
-    // Tier 0 fusion: when `[db]` uses declarative rules/presets, compile the schema
+    // Tier 0 fusion: when `[state]` uses declarative rules/presets, compile the schema
     // straight into native Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>`.
     let mut tier0_fused = false;
-    if let Some(ref schema) = compiled.db_schema
+    if let Some(ref schema) = compiled.state_schema
         && can_fuse_tier0(schema)
     {
-        let tier0_src = generate_tier0_db_module(schema)?;
-        std::fs::write(src_dir.join("tier0_db.rs"), tier0_src)
-            .map_err(|e| format!("failed to write tier0_db.rs: {e}"))?;
+        let tier0_src = generate_tier0_state_module(schema)?;
+        std::fs::write(src_dir.join("tier0_state.rs"), tier0_src)
+            .map_err(|e| format!("failed to write tier0_state.rs: {e}"))?;
         tier0_fused = true;
     }
 
-    // Tier 0 static SQL fusion: when `[store.queries]` is declared, synthesize strongly typed
+    // Tier 0 static SQL fusion: when `[sql.queries]` is declared, synthesize strongly typed
     // row structs and parameter-typed query wrappers straight from `rodedb::QueryCodegenSpec`.
-    #[cfg(feature = "store")]
-    let tier0_store_queries = if can_fuse_tier0_store(&compiled.store_queries) {
-        let tier0_store_src = generate_tier0_store_module(&compiled.store_queries)?;
-        std::fs::write(src_dir.join("tier0_store.rs"), tier0_store_src)
-            .map_err(|e| format!("failed to write tier0_store.rs: {e}"))?;
-        compiled.store_queries.len()
+    #[cfg(feature = "sql")]
+    let tier0_sql_queries = if can_fuse_tier0_sql(&compiled.sql_queries) {
+        let tier0_sql_src = generate_tier0_sql_module(&compiled.sql_queries)?;
+        std::fs::write(src_dir.join("tier0_sql.rs"), tier0_sql_src)
+            .map_err(|e| format!("failed to write tier0_sql.rs: {e}"))?;
+        compiled.sql_queries.len()
     } else {
         0usize
     };
-    #[cfg(not(feature = "store"))]
-    let tier0_store_queries = 0usize;
+    #[cfg(not(feature = "sql"))]
+    let tier0_sql_queries = 0usize;
 
     let mut tier0_mod_decl = String::new();
     if tier0_fused {
-        tier0_mod_decl.push_str("pub mod tier0_db;\n");
+        tier0_mod_decl.push_str("pub mod tier0_state;\n");
     }
-    if tier0_store_queries > 0 {
-        tier0_mod_decl.push_str("pub mod tier0_store;\n");
+    if tier0_sql_queries > 0 {
+        tier0_mod_decl.push_str("pub mod tier0_sql;\n");
     }
     let open_snippet = if compiled.cluster.is_some() {
         r#"    let compiled_cfg = bebox_core::compile_project(&source, "bebox.toml")?;
     let (engine, cluster) = match &compiled_cfg.cluster {
         Some(cluster_cfg) => {
             let base = compiled_cfg
-                .db_config
+                .state_config
                 .as_ref()
                 .map(|c| c.dir.as_str())
-                .or_else(|| compiled_cfg.store_config.as_ref().map(|c| c.dir.as_str()))
+                .or_else(|| compiled_cfg.sql_config.as_ref().map(|c| c.dir.as_str()))
                 .unwrap_or("data");
             let raft_base = std::path::Path::new(base).join("__bebox_cluster");
             let (eng, node) = bebox_runtime::BeboxClusterNode::start_node(
@@ -294,25 +294,25 @@ pub fn generate_native_crate(
     };"#
     } else if tier0_fused {
         r#"    let compiled_cfg = bebox_core::compile_project(&source, "bebox.toml")?;
-    let engine = match (&compiled_cfg.db_config, &compiled_cfg.db_schema) {
-        (Some(db_cfg), Some(schema)) if compiled_cfg.db_rules_wasm.is_none() => {
-            let _ = std::fs::create_dir_all(&db_cfg.dir);
+    let engine = match (&compiled_cfg.state_config, &compiled_cfg.state_schema) {
+        (Some(state_cfg), Some(schema)) if compiled_cfg.state_rules_wasm.is_none() => {
+            let _ = std::fs::create_dir_all(&state_cfg.dir);
             let mut opts = dimedb::Options::default();
-            opts.limits.retry_window_ms = db_cfg.retry_window_ms;
-            opts.limits.lookup_window_ms = db_cfg.lookup_window_ms;
+            opts.limits.retry_window_ms = state_cfg.retry_window_ms;
+            opts.limits.lookup_window_ms = state_cfg.lookup_window_ms;
             opts.abort_on_writer_panic = true;
-            match tier0_db::Tier0Engine::open(std::path::Path::new(&db_cfg.dir), opts) {
+            match tier0_state::Tier0Engine::open(std::path::Path::new(&state_cfg.dir), opts) {
                 Ok(t0) => {
-                    let sys_path = std::path::Path::new(&db_cfg.dir).join("__bebox_system");
+                    let sys_path = std::path::Path::new(&state_cfg.dir).join("__bebox_system");
                     let sys_db = bebox_core::SystemDb::open(&sys_path)?;
-                    let fused = Arc::new(tier0_db::Tier0FusedDb {
+                    let fused = Arc::new(tier0_state::Tier0FusedState {
                         tier0: t0,
                         schema: Arc::new(schema.clone()),
                     });
                     BeboxEngine::from_parts(
                         &source,
                         "bebox.toml",
-                        Some(bebox_runtime::AppDb::Fused(fused)),
+                        Some(bebox_runtime::AppState::Fused(fused)),
                         sys_db,
                         Arc::new(SystemClock::new()),
                         Arc::new(SystemRng::new()),
@@ -358,7 +358,7 @@ pub fn generate_native_crate(
          serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
          serde_json = \"1.0.154\"\n"
             .to_string()
-    } else if tier0_store_queries > 0 {
+    } else if tier0_sql_queries > 0 {
         "serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
          serde_json = \"1.0.154\"\n"
             .to_string()
@@ -480,7 +480,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {{
         precompiled_ts_count,
         precompiled_wasm_count,
         tier0_fused,
-        tier0_store_queries,
+        tier0_sql_queries,
     })
 }
 

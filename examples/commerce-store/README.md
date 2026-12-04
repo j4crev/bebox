@@ -1,26 +1,30 @@
-# `commerce-store` — Combined `dimedb` (`[db]`) + `rodedb` (`[store]`) Example
+# `commerce-store` — Combined `[state]` (`dimedb`) + `[sql]` (`rodedb`) Example
 
 Demonstrates `bebox`'s dual-engine architecture in a single `bebox.toml`:
 
-- **`[db]` (`dimedb`):** In-memory ledger (`preset = "ledger"`) holding account balances with deterministic debit invariants.
-- **`[store]` (`rodedb`):** CoW-paged SQL database (`schema.sql`) storing `products` (with `FULLTEXT` BM25 and `VECTOR` Int8 cosine indexes), `orders`, and `account_views`.
-- **`[[store.projection]]`:** Live transactional projection from `dimedb.accounts` → `rodedb.account_views`.
-- **`[store.queries]`:** Offline-checked static SQL queries with physical plans surfaced in `bebox check` / `bebox plan`.
-- **`ctx.multiCommit`:** Atomic checkout debiting `dimedb` and inserting a `rodedb` order together (one `RaftPayload::MultiCommit` entry when clustered).
-- **`[[stream]]` SSE:** Live `rodedb` change stream at `GET /events/orders?key=<id>`.
+- **`[state]` (`dimedb`):** In-memory ledger (`preset = "ledger"`) holding account balances with deterministic debit invariants.
+- **`[sql]` (`rodedb`):** CoW-paged SQL database (`schema.sql`) storing `products` (with `FULLTEXT` BM25 and `VECTOR` Int8 cosine indexes), `orders`, and `account_views`.
+- **`[[sql.mirror]]`:** Live transactional mirror from `[state]` `accounts` → `[sql]` `account_views`.
+- **`[sql.queries]`:** Offline-checked static SQL queries with physical plans surfaced in `bebox check` / `bebox plan`.
+- **`ctx.multiCommit`:** Atomic checkout debiting `[state]` and inserting a `[sql]` order together (one `RaftPayload::MultiCommit` entry when clustered).
+- **`[[stream]]` SSE:** Live `[sql]` change stream at `GET /events/orders?key=<id>`.
 
 ## Try It
 
 ```bash
-# Validate config, SQL schema, projections, streams, and static query plans
-bebox -C examples/commerce-store check
+cd examples/commerce-store
 
-# Inspect unified security, dimedb, and rodedb schema + physical query plans
-bebox -C examples/commerce-store plan
+# Validate config, SQL schema, mirrors, streams, and static query plans
+bebox check
+
+# Inspect unified security, [state], and [sql] schema + physical query plans
+bebox plan
 
 # Run a deterministic simulation check
-bebox -C examples/commerce-store sim --seed 42 --req "GET /health"
+bebox sim --seed 42 --req "GET /health"
 
 # Run in live-reload dev mode
-bebox -C examples/commerce-store dev
+bebox dev
 ```
+
+*(You can also run any command from another directory by passing `-C examples/commerce-store`.)*

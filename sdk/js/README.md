@@ -14,7 +14,7 @@ npm install -D @bebox/sdk
 import { defineHandler } from "@bebox/sdk";
 
 export const getAccount = defineHandler<{ id: string }>((req, ctx) => {
-  const row = ctx.db.get("accounts", Number(req.params.id));
+  const row = ctx.state.get("accounts", Number(req.params.id));
   if (!row) return { status: 404, json: { error: "not found" } };
   return { status: 200, json: row };
 });

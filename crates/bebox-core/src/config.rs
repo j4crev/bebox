@@ -29,13 +29,13 @@ fn default_version() -> u32 {
     1
 }
 
-/// `[db]` section of `bebox.toml`.
+/// `[state]` section of `bebox.toml` configuring the embedded `dimedb` in-memory transactional state engine.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct DbConfig {
+pub struct StateConfig {
     /// Local storage directory for `dimedb` WAL and sliced snapshots.
-    #[serde(default = "default_db_dir")]
+    #[serde(default = "default_state_dir")]
     pub dir: String,
-    /// Optional external `dimedb.toml` file path (if omitted, inline `[db]` tables/preset are used).
+    /// Optional external `dimedb.toml` file path (if omitted, inline `[state]` tables/preset are used).
     pub schema: Option<String>,
     /// Built-in preset name (`"ledger"` or `"holds"`).
     pub preset: Option<String>,
@@ -50,38 +50,38 @@ pub struct DbConfig {
     pub lookup_window_ms: Option<u64>,
 }
 
-fn default_db_dir() -> String {
-    "data/dimedb".to_string()
+fn default_state_dir() -> String {
+    "data/state".to_string()
 }
 
-/// Declarative `dimedb` → `rodedb` change-feed projection (`[[store.projection]]`).
+/// Declarative `[state]` (`dimedb`) → `[sql]` (`rodedb`) live table mirror (`[[sql.mirror]]`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct StoreProjectionConfig {
-    /// Source `dimedb` table name whose committed row mutations are projected.
-    pub from_db_table: String,
-    /// Target `rodedb` table name to upsert/delete projected rows into.
-    pub into_table: String,
-    /// Primary-key column name in `into_table` receiving the `dimedb` row key (default: `"id"`).
-    #[serde(default = "default_proj_key_col")]
+pub struct SqlMirrorConfig {
+    /// Source `[state]` (`dimedb`) table name whose committed row mutations are mirrored.
+    pub from: String,
+    /// Target `[sql]` (`rodedb`) table name to upsert/delete mirrored rows into.
+    pub to: String,
+    /// Primary-key column name in `to` receiving the `[state]` row key (default: `"id"`).
+    #[serde(default = "default_mirror_key_col")]
     pub key_column: String,
-    /// JSONB column name in `into_table` receiving the full `dimedb` row document (default: `"data"`).
-    #[serde(default = "default_proj_row_col")]
+    /// JSONB column name in `to` receiving the full `[state]` row document (default: `"data"`).
+    #[serde(default = "default_mirror_row_col")]
     pub row_column: String,
 }
 
-fn default_proj_key_col() -> String {
+fn default_mirror_key_col() -> String {
     "id".to_string()
 }
 
-fn default_proj_row_col() -> String {
+fn default_mirror_row_col() -> String {
     "data".to_string()
 }
 
-/// `[store]` section of `bebox.toml` configuring the embedded `rodedb` general-purpose store.
+/// `[sql]` section of `bebox.toml` configuring the embedded `rodedb` relational + JSONB + search database.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct StoreConfig {
+pub struct SqlConfig {
     /// Local storage directory for `rodedb` paged data & WAL files.
-    #[serde(default = "default_store_dir")]
+    #[serde(default = "default_sql_dir")]
     pub dir: String,
     /// Optional path to a `.sql` schema script (`CREATE TABLE`, `CREATE INDEX`, etc.).
     #[serde(default)]
@@ -90,21 +90,21 @@ pub struct StoreConfig {
     #[serde(default)]
     pub schema_sql: Option<String>,
     /// SIEVE page buffer pool budget in MiB (default: 64 MiB).
-    #[serde(default = "default_store_memory_mb")]
+    #[serde(default = "default_sql_memory_mb")]
     pub memory_limit_mb: usize,
-    /// Declarative `dimedb` → `rodedb` live projections (`[[store.projection]]`).
-    #[serde(default, alias = "projection")]
-    pub projections: Vec<StoreProjectionConfig>,
-    /// Optional named static SQL queries (`[store.queries]`) statically bound,
+    /// Declarative `[state]` → `[sql]` live table mirrors (`[[sql.mirror]]`).
+    #[serde(default, alias = "mirror")]
+    pub mirrors: Vec<SqlMirrorConfig>,
+    /// Optional named static SQL queries (`[sql.queries]`) statically bound,
     /// type-checked, and index-analyzed offline by `bebox check` / `bebox plan`.
     #[serde(default)]
     pub queries: BTreeMap<String, String>,
 }
 
-/// Statically verified `[store.queries]` entry prepared offline via `rodedb::prepare_query`.
-#[cfg(feature = "store")]
+/// Statically verified `[sql.queries]` entry prepared offline via `rodedb::prepare_query`.
+#[cfg(feature = "sql")]
 #[derive(Debug, Clone)]
-pub struct CompiledStoreQuery {
+pub struct CompiledSqlQuery {
     pub name: String,
     pub sql: String,
     pub plan_summary: String,
@@ -112,25 +112,25 @@ pub struct CompiledStoreQuery {
     pub codegen: rodedb::QueryCodegenSpec,
 }
 
-fn default_store_dir() -> String {
-    "data/rodedb".to_string()
+fn default_sql_dir() -> String {
+    "data/sql".to_string()
 }
 
-fn default_store_memory_mb() -> usize {
+fn default_sql_memory_mb() -> usize {
     64
 }
 
 /// Declarative reactive SSE stream (`[[stream]]` in `bebox.toml`) fed directly
-/// by `dimedb`'s or `rodedb`'s in-process change feed.
+/// by `[state]` (`dimedb`) or `[sql]` (`rodedb`) in-process change feeds.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct StreamRoute {
     pub path: String,
-    /// `dimedb` table name to subscribe to (or `"*"` for all tables).
+    /// `[state]` (`dimedb`) table name to subscribe to (or `"*"` for all tables).
     #[serde(default)]
-    pub table: String,
-    /// Optional `rodedb` `[store]` table name to subscribe to.
+    pub state_table: Option<String>,
+    /// `[sql]` (`rodedb`) table name to subscribe to (or `"*"` for all tables).
     #[serde(default)]
-    pub store_table: Option<String>,
+    pub sql_table: Option<String>,
     /// Optional auth scheme name (matching `[auth.<name>]` in `bebox.toml`, or `"none"`).
     #[serde(default)]
     pub auth: Option<String>,
@@ -165,17 +165,17 @@ pub struct ClusterPeer {
     pub id: u64,
     /// System/Cartridge Raft TCP transport address (e.g. `"10.0.0.2:9101"`).
     pub addr: String,
-    /// Optional App `[db]` Raft TCP transport address (defaults to `addr` port + 1000).
+    /// Optional App `[state]` Raft TCP transport address (defaults to `addr` port + 1000).
     #[serde(default)]
-    pub db_addr: Option<String>,
+    pub state_addr: Option<String>,
     /// Peer HTTP/admin URL used for follower-to-leader forwarding (e.g. `"http://10.0.0.2:8080"`).
     pub url: String,
 }
 
 impl ClusterPeer {
-    /// Returns the effective App `[db]` Raft TCP address for this peer.
-    pub fn effective_db_addr(&self) -> String {
-        self.db_addr
+    /// Returns the effective App `[state]` Raft TCP address for this peer.
+    pub fn effective_state_addr(&self) -> String {
+        self.state_addr
             .clone()
             .unwrap_or_else(|| offset_port(&self.addr, 1000))
     }
@@ -187,9 +187,9 @@ pub struct ClusterConfig {
     pub node_id: u64,
     /// Local System/Cartridge Raft TCP bind address (e.g. `"10.0.0.1:9101"`).
     pub listen: String,
-    /// Optional local App `[db]` Raft TCP bind address (defaults to `listen` port + 1000).
+    /// Optional local App `[state]` Raft TCP bind address (defaults to `listen` port + 1000).
     #[serde(default)]
-    pub db_listen: Option<String>,
+    pub state_listen: Option<String>,
     /// Pre-shared Raft cluster auth token (supports `{env.VAR}`; required off loopback).
     #[serde(default)]
     pub auth_token: Option<String>,
@@ -207,9 +207,9 @@ pub struct ClusterConfig {
 }
 
 impl ClusterConfig {
-    /// Returns the effective local App `[db]` Raft TCP bind address.
-    pub fn effective_db_listen(&self) -> String {
-        self.db_listen
+    /// Returns the effective local App `[state]` Raft TCP bind address.
+    pub fn effective_state_listen(&self) -> String {
+        self.state_listen
             .clone()
             .unwrap_or_else(|| offset_port(&self.listen, 1000))
     }
@@ -304,18 +304,35 @@ pub struct CompiledBebox {
     pub cluster: Option<ClusterConfig>,
     pub tls: Option<TlsConfig>,
     pub workers: BTreeMap<String, WorkerConfig>,
-    pub db_config: Option<DbConfig>,
-    pub db_schema: Option<DynamicSchema>,
-    pub db_schema_toml: Option<String>,
-    pub db_rules_wasm: Option<Vec<u8>>,
-    pub store_config: Option<StoreConfig>,
-    pub store_schema_sql: Option<String>,
-    #[cfg(feature = "store")]
-    pub store_catalog: Option<rodedb::Catalog>,
-    #[cfg(feature = "store")]
-    pub store_queries: Vec<CompiledStoreQuery>,
+    pub state_config: Option<StateConfig>,
+    pub state_schema: Option<DynamicSchema>,
+    pub state_schema_toml: Option<String>,
+    pub state_rules_wasm: Option<Vec<u8>>,
+    pub sql_config: Option<SqlConfig>,
+    pub sql_schema_sql: Option<String>,
+    #[cfg(feature = "sql")]
+    pub sql_catalog: Option<rodedb::Catalog>,
+    #[cfg(feature = "sql")]
+    pub sql_queries: Vec<CompiledSqlQuery>,
     pub streams: Vec<StreamRoute>,
     pub diagnostics: Vec<unsworn_core::Diagnostic>,
+}
+
+/// Resolves a runtime filesystem path configured in `bebox.toml` (such as `[state].dir`,
+/// `[sql].dir`, `[tls]` paths, or `[workers.*].cwd`):
+/// - Absolute paths are returned unchanged.
+/// - Relative paths resolve against `source.fs_root()` when backed by a project directory
+///   (so `bebox -C my-app dev` and `cd my-app && bebox dev` behave identically),
+///   falling back to the process working directory for embedded Cartridges.
+pub fn resolve_project_path(source: &dyn ProjectSource, raw: &str) -> std::path::PathBuf {
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(root) = source.fs_root() {
+        root.join(p)
+    } else {
+        p.to_path_buf()
+    }
 }
 
 /// Source abstraction for loading a `bebox` project from disk or a Cartridge/Sim harness.
@@ -568,16 +585,16 @@ pub fn pack_cartridge(
     for func in compiled.unsworn_project.functions.values() {
         files.insert(normalize_rel(&func.handler.file));
     }
-    if let Some(db_cfg) = &compiled.db_config {
-        if let Some(s) = &db_cfg.schema {
+    if let Some(state_cfg) = &compiled.state_config {
+        if let Some(s) = &state_cfg.schema {
             files.insert(normalize_rel(s));
         }
-        if let Some(r) = &db_cfg.rules {
+        if let Some(r) = &state_cfg.rules {
             files.insert(normalize_rel(r));
         }
     }
-    if let Some(store_cfg) = &compiled.store_config
-        && let Some(s) = &store_cfg.schema
+    if let Some(sql_cfg) = &compiled.sql_config
+        && let Some(s) = &sql_cfg.schema
     {
         files.insert(normalize_rel(s));
     }
@@ -746,7 +763,7 @@ impl project::Host for SynthesizedHost<'_> {
 }
 
 /// Compiles a unified `bebox.toml` from `source` into an `unsworn-core` [`Project`]
-/// and (when `[db]` is present) a `dimedb` [`DynamicSchema`].
+/// and (when `[state]` is present) a `dimedb` [`DynamicSchema`].
 pub fn compile_project(
     source: &dyn ProjectSource,
     config_file: &str,
@@ -786,21 +803,20 @@ fn compile_project_inner(
         },
     };
 
-    // 1b. Extract `[store]` (`rodedb` general-purpose store) and validate its SQL schema
-    //     and any declared `[store.queries]` offline!
-    #[cfg(feature = "store")]
-    let (store_config, store_schema_sql, store_catalog, store_queries) = match table.remove("store")
-    {
+    // 1b. Extract `[sql]` (`rodedb` relational + JSONB + search database) and validate its SQL schema
+    //     and any declared `[sql.queries]` offline!
+    #[cfg(feature = "sql")]
+    let (sql_config, sql_schema_sql, sql_catalog, sql_queries) = match table.remove("sql") {
         Some(v) => {
-            let cfg: StoreConfig = v
+            let cfg: SqlConfig = v
                 .try_into()
-                .map_err(|e| format!("invalid `[store]` section: {e}"))?;
+                .map_err(|e| format!("invalid `[sql]` section: {e}"))?;
             let schema_sql = if let Some(ref sql) = cfg.schema_sql {
                 Some(sql.clone())
             } else if let Some(ref path) = cfg.schema {
                 let text = source
                     .read_text(path)
-                    .ok_or_else(|| format!("could not read `[store].schema` file `{path}`"))?;
+                    .ok_or_else(|| format!("could not read `[sql].schema` file `{path}`"))?;
                 Some(text)
             } else {
                 None
@@ -809,7 +825,7 @@ fn compile_project_inner(
                 Some(sql) => Some(
                     // Static build-time schema verification via `rodedb::catalog_from_sql`!
                     rodedb::catalog_from_sql(sql)
-                        .map_err(|e| format!("invalid `[store]` SQL schema: {e}"))?,
+                        .map_err(|e| format!("invalid `[sql]` schema: {e}"))?,
                 ),
                 None => Some(rodedb::Catalog::new()),
             };
@@ -817,9 +833,9 @@ fn compile_project_inner(
             if let Some(ref cat) = catalog {
                 for (qname, qsql) in &cfg.queries {
                     let prepared = rodedb::prepare_query(cat, qsql)
-                        .map_err(|e| format!("invalid `[store.queries.{qname}]`: {e}"))?;
+                        .map_err(|e| format!("invalid `[sql.queries.{qname}]`: {e}"))?;
                     let codegen = prepared.codegen_spec();
-                    compiled_queries.push(CompiledStoreQuery {
+                    compiled_queries.push(CompiledSqlQuery {
                         name: qname.clone(),
                         sql: qsql.clone(),
                         plan_summary: prepared.plan_summary,
@@ -833,15 +849,14 @@ fn compile_project_inner(
         None => (None, None, None, Vec::new()),
     };
 
-    #[cfg(not(feature = "store"))]
-    let (store_config, store_schema_sql): (Option<StoreConfig>, Option<String>) = match table
-        .remove("store")
+    #[cfg(not(feature = "sql"))]
+    let (sql_config, sql_schema_sql): (Option<SqlConfig>, Option<String>) = match table.remove("sql")
     {
         Some(_) => {
             return Err(
-                    "project configures `[store]` (`rodedb`), but this binary was compiled without the `store` Cargo feature"
-                        .to_string(),
-                );
+                "project configures `[sql]` (`rodedb`), but this binary was compiled without the `sql` Cargo feature"
+                    .to_string(),
+            );
         }
         None => (None, None),
     };
@@ -881,10 +896,10 @@ fn compile_project_inner(
                 c.listen
             ));
         }
-        let db_listen = c.effective_db_listen();
-        if !is_loopback_addr(&db_listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
+        let state_listen = c.effective_state_listen();
+        if !is_loopback_addr(&state_listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
             return Err(format!(
-                "`[cluster].auth_token` is required when `[cluster].db_listen` binds non-loopback address `{db_listen}`"
+                "`[cluster].auth_token` is required when `[cluster].state_listen` binds non-loopback address `{state_listen}`"
             ));
         }
     }
@@ -911,83 +926,84 @@ fn compile_project_inner(
         w.env = resolved_env;
     }
 
-    // 3. Extract `[db]` and synthesize `DynamicSchema`
-    let (db_config, db_schema, db_schema_toml, db_rules_wasm) = match table.remove("db") {
-        Some(db_val) => {
-            let db_table = db_val
-                .as_table()
-                .ok_or_else(|| "`[db]` must be a TOML table".to_string())?
-                .clone();
-            let db_cfg: DbConfig = TomlValue::Table(db_table.clone())
-                .try_into()
-                .map_err(|e| format!("invalid `[db]` config: {e}"))?;
+    // 3. Extract `[state]` and synthesize `DynamicSchema`
+    let (state_config, state_schema, state_schema_toml, state_rules_wasm) =
+        match table.remove("state") {
+            Some(state_val) => {
+                let state_table = state_val
+                    .as_table()
+                    .ok_or_else(|| "`[state]` must be a TOML table".to_string())?
+                    .clone();
+                let state_cfg: StateConfig = TomlValue::Table(state_table.clone())
+                    .try_into()
+                    .map_err(|e| format!("invalid `[state]` config: {e}"))?;
 
-            let schema_toml = if let Some(schema_path) = &db_cfg.schema {
-                source
-                    .read_text(schema_path)
-                    .ok_or_else(|| format!("could not read `[db].schema` at `{schema_path}`"))?
-            } else {
-                synthesize_dimedb_toml(&app, &db_table)?
-            };
+                let schema_toml = if let Some(schema_path) = &state_cfg.schema {
+                    source.read_text(schema_path).ok_or_else(|| {
+                        format!("could not read `[state].schema` at `{schema_path}`")
+                    })?
+                } else {
+                    synthesize_dimedb_toml(&app, &state_table)?
+                };
 
-            let lock_src = source
-                .read_text("bebox.lock")
-                .or_else(|| source.read_text("dimedb.lock"));
-            let (schema, _tag_lock, _changed) =
-                DynamicSchema::from_toml_with_lock(&schema_toml, lock_src.as_deref())?;
-            schema.validate()?;
+                let lock_src = source
+                    .read_text("bebox.lock")
+                    .or_else(|| source.read_text("dimedb.lock"));
+                let (schema, _tag_lock, _changed) =
+                    DynamicSchema::from_toml_with_lock(&schema_toml, lock_src.as_deref())?;
+                schema.validate()?;
 
-            let rules_wasm = match &db_cfg.rules {
-                Some(path) => Some(
-                    source
-                        .read_bytes(path)
-                        .ok_or_else(|| format!("could not read `[db].rules` at `{path}`"))?,
-                ),
-                None => None,
-            };
+                let rules_wasm = match &state_cfg.rules {
+                    Some(path) => Some(
+                        source
+                            .read_bytes(path)
+                            .ok_or_else(|| format!("could not read `[state].rules` at `{path}`"))?,
+                    ),
+                    None => None,
+                };
 
-            (Some(db_cfg), Some(schema), Some(schema_toml), rules_wasm)
-        }
-        None => (None, None, None, None),
-    };
+                (Some(state_cfg), Some(schema), Some(schema_toml), rules_wasm)
+            }
+            None => (None, None, None, None),
+        };
 
-    // 3b. Cross-validate `[[store.projection]]` and `[[stream]]` against `[db]` and `[store]` schemas!
-    if let Some(ref scfg) = store_config {
-        for proj in &scfg.projections {
-            let Some(ref dbs) = db_schema else {
+    // 3b. Cross-validate `[[sql.mirror]]` and `[[stream]]` against `[state]` and `[sql]` schemas!
+    if let Some(ref scfg) = sql_config {
+        for mirror in &scfg.mirrors {
+            let Some(ref state_s) = state_schema else {
                 return Err(format!(
-                    "`[[store.projection]]` from `{}` requires `[db]` to be configured in bebox.toml",
-                    proj.from_db_table
+                    "`[[sql.mirror]]` from `{}` requires `[state]` to be configured in bebox.toml",
+                    mirror.from
                 ));
             };
-            if !dbs
+            if !state_s
                 .tables
                 .iter()
-                .any(|t| t.name.eq_ignore_ascii_case(&proj.from_db_table))
+                .any(|t| t.name.eq_ignore_ascii_case(&mirror.from))
             {
                 return Err(format!(
-                    "`[[store.projection]]` references unknown `[db]` table `{}`",
-                    proj.from_db_table
+                    "`[[sql.mirror]]` references unknown `[state]` table `{}`",
+                    mirror.from
                 ));
             }
-            #[cfg(feature = "store")]
-            if let Some(ref cat) = store_catalog {
-                let target_tbl = cat.table(&proj.into_table).map_err(|_| {
+            #[cfg(feature = "sql")]
+            if let Some(ref cat) = sql_catalog {
+                let target_tbl = cat.table(&mirror.to).map_err(|_| {
                     format!(
-                        "`[[store.projection]]` references unknown `[store]` table `{}`",
-                        proj.into_table
+                        "`[[sql.mirror]]` references unknown `[sql]` table `{}`",
+                        mirror.to
                     )
                 })?;
-                if target_tbl.column_index(&proj.key_column).is_none() {
+                if target_tbl.column_index(&mirror.key_column).is_none() {
                     return Err(format!(
-                        "`[[store.projection]]` references unknown `key_column` `{}` on `[store]` table `{}`",
-                        proj.key_column, proj.into_table
+                        "`[[sql.mirror]]` references unknown `key_column` `{}` on `[sql]` table `{}`",
+                        mirror.key_column, mirror.to
                     ));
                 }
-                if target_tbl.column_index(&proj.row_column).is_none() {
+                if target_tbl.column_index(&mirror.row_column).is_none() {
                     return Err(format!(
-                        "`[[store.projection]]` references unknown `row_column` `{}` on `[store]` table `{}`",
-                        proj.row_column, proj.into_table
+                        "`[[sql.mirror]]` references unknown `row_column` `{}` on `[sql]` table `{}`",
+                        mirror.row_column, mirror.to
                     ));
                 }
             }
@@ -995,44 +1011,58 @@ fn compile_project_inner(
     }
 
     for stream in &streams {
-        if let Some(ref stbl) = stream.store_table {
-            #[cfg(feature = "store")]
+        if stream.state_table.is_some() && stream.sql_table.is_some() {
+            return Err(format!(
+                "`[[stream]]` `{}` cannot set both `state_table` and `sql_table`",
+                stream.path
+            ));
+        }
+        if let Some(ref stbl) = stream.sql_table {
+            #[cfg(feature = "sql")]
             {
-                let Some(ref cat) = store_catalog else {
+                let Some(ref cat) = sql_catalog else {
                     return Err(format!(
-                        "`[[stream]]` `{}` sets `store_table = \"{stbl}\"`, but `[store]` is not configured",
+                        "`[[stream]]` `{}` sets `sql_table = \"{stbl}\"`, but `[sql]` is not configured",
                         stream.path
                     ));
                 };
                 if stbl != "*" && cat.table(stbl).is_err() {
                     return Err(format!(
-                        "`[[stream]]` `{}` references unknown `[store]` table `{stbl}`",
+                        "`[[stream]]` `{}` references unknown `[sql]` table `{stbl}`",
                         stream.path
                     ));
                 }
             }
-            #[cfg(not(feature = "store"))]
+            #[cfg(not(feature = "sql"))]
             return Err(format!(
-                "`[[stream]]` `{}` sets `store_table = \"{stbl}\"`, but `[store]` is not enabled in this build",
+                "`[[stream]]` `{}` sets `sql_table = \"{stbl}\"`, but `[sql]` is not enabled in this build",
                 stream.path
             ));
-        } else if !stream.table.is_empty() && stream.table != "*" {
-            let Some(ref dbs) = db_schema else {
+        } else if let Some(ref tbl) = stream.state_table
+            && !tbl.is_empty()
+            && tbl != "*"
+        {
+            let Some(ref state_s) = state_schema else {
                 return Err(format!(
-                    "`[[stream]]` `{}` references `[db]` table `{}`, but `[db]` is not configured",
-                    stream.path, stream.table
+                    "`[[stream]]` `{}` references `[state]` table `{tbl}`, but `[state]` is not configured",
+                    stream.path
                 ));
             };
-            if !dbs
+            if !state_s
                 .tables
                 .iter()
-                .any(|t| t.name.eq_ignore_ascii_case(&stream.table))
+                .any(|t| t.name.eq_ignore_ascii_case(tbl))
             {
                 return Err(format!(
-                    "`[[stream]]` `{}` references unknown `[db]` table `{}`",
-                    stream.path, stream.table
+                    "`[[stream]]` `{}` references unknown `[state]` table `{tbl}`",
+                    stream.path
                 ));
             }
+        } else if stream.state_table.is_none() && stream.sql_table.is_none() {
+            return Err(format!(
+                "`[[stream]]` `{}` must set either `state_table` or `sql_table`",
+                stream.path
+            ));
         }
     }
 
@@ -1237,16 +1267,16 @@ fn compile_project_inner(
         cluster,
         tls,
         workers,
-        db_config,
-        db_schema,
-        db_schema_toml,
-        db_rules_wasm,
-        store_config,
-        store_schema_sql,
-        #[cfg(feature = "store")]
-        store_catalog,
-        #[cfg(feature = "store")]
-        store_queries,
+        state_config,
+        state_schema,
+        state_schema_toml,
+        state_rules_wasm,
+        sql_config,
+        sql_schema_sql,
+        #[cfg(feature = "sql")]
+        sql_catalog,
+        #[cfg(feature = "sql")]
+        sql_queries,
         streams,
         diagnostics: compiled.diagnostics,
     })
@@ -1275,12 +1305,12 @@ pub fn check_plan_safety(
     Ok((looser, opened, rendered))
 }
 
-/// Checks `[store]` (`rodedb`) schema evolution safety between `old_catalog` and
+/// Checks `[sql]` (`rodedb`) schema evolution safety between `old_catalog` and
 /// `new_catalog` via `rodedb::diff_catalogs`. Rejects any `DiffSeverity::Breaking`
 /// change (dropped table/column, changed primary key, narrowed column type/nullability,
 /// or non-null column without a default) unless `allow_breaking` is true.
-#[cfg(feature = "store")]
-pub fn check_store_schema_safety(
+#[cfg(feature = "sql")]
+pub fn check_sql_schema_safety(
     old_catalog: Option<&rodedb::Catalog>,
     new_catalog: Option<&rodedb::Catalog>,
     allow_breaking: bool,
@@ -1296,7 +1326,7 @@ pub fn check_store_schema_safety(
             .map(|t| rodedb::SchemaDiffEntry {
                 severity: rodedb::DiffSeverity::Breaking,
                 table: t.clone(),
-                description: format!("`[store]` removed (drops table `{t}`)"),
+                description: format!("`[sql]` removed (drops table `{t}`)"),
             })
             .collect(),
     };
@@ -1319,7 +1349,7 @@ pub fn check_store_schema_safety(
 }
 
 /// Formats one `rodedb::PlanWarning` into a human-readable diagnostic string.
-#[cfg(feature = "store")]
+#[cfg(feature = "sql")]
 pub fn format_plan_warning(w: &rodedb::PlanWarning) -> String {
     match w {
         rodedb::PlanWarning::UnindexedFullScan { table, reason } => {
@@ -1331,19 +1361,19 @@ pub fn format_plan_warning(w: &rodedb::PlanWarning) -> String {
     }
 }
 
-/// Renders the `rodedb` `[store]` section (tables, columns, indexes, projections,
-/// and statically verified `[store.queries]` physical plans & warnings) for `bebox plan`.
-#[cfg(feature = "store")]
-pub fn render_store_plan(compiled: &CompiledBebox) -> Option<String> {
-    let scfg = compiled.store_config.as_ref()?;
+/// Renders the `rodedb` `[sql]` section (tables, columns, indexes, mirrors,
+/// and statically verified `[sql.queries]` physical plans & warnings) for `bebox plan`.
+#[cfg(feature = "sql")]
+pub fn render_sql_plan(compiled: &CompiledBebox) -> Option<String> {
+    let scfg = compiled.sql_config.as_ref()?;
     let mut out = String::new();
     use std::fmt::Write as _;
     let _ = writeln!(
         out,
-        "=== rodedb [store] schema (dir={}, memory_limit={}MiB) ===",
+        "=== rodedb [sql] schema (dir={}, memory_limit={}MiB) ===",
         scfg.dir, scfg.memory_limit_mb
     );
-    if let Some(ref cat) = compiled.store_catalog {
+    if let Some(ref cat) = compiled.sql_catalog {
         for table in cat.tables.values() {
             let pk_cols: Vec<&str> = table
                 .primary_key
@@ -1390,19 +1420,19 @@ pub fn render_store_plan(compiled: &CompiledBebox) -> Option<String> {
             }
         }
     }
-    if !scfg.projections.is_empty() {
-        let _ = writeln!(out, "=== [[store.projection]] (dimedb -> rodedb) ===");
-        for p in &scfg.projections {
+    if !scfg.mirrors.is_empty() {
+        let _ = writeln!(out, "=== [[sql.mirror]] ([state] -> [sql]) ===");
+        for m in &scfg.mirrors {
             let _ = writeln!(
                 out,
-                "  dimedb.{} -> rodedb.{} (key={}, row={})",
-                p.from_db_table, p.into_table, p.key_column, p.row_column
+                "  state.{} -> sql.{} (key={}, row={})",
+                m.from, m.to, m.key_column, m.row_column
             );
         }
     }
-    if !compiled.store_queries.is_empty() {
-        let _ = writeln!(out, "=== [store.queries] static plans ===");
-        for q in &compiled.store_queries {
+    if !compiled.sql_queries.is_empty() {
+        let _ = writeln!(out, "=== [sql.queries] static plans ===");
+        for q in &compiled.sql_queries {
             let _ = writeln!(out, "  query {} -> {}", q.name, q.plan_summary);
             for w in &q.warnings {
                 let _ = writeln!(out, "    WARNING: {}", format_plan_warning(w));
