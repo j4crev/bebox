@@ -11,9 +11,7 @@ use bebox_abi::CartridgeOp;
 use bebox_core::config::{
     CartridgeSource, FsSource, MemorySource, TlsConfig, compile_project, pack_cartridge,
 };
-use bebox_core::{
-    BuildOptimizers, WorkerTool, generate_container_image, generate_native_crate,
-};
+use bebox_core::{BuildOptimizers, WorkerTool, generate_container_image, generate_native_crate};
 use bebox_runtime::{
     BeboxEngine, HyperOutbound, OutboundExecutor, SystemClock, SystemRng, TlsRuntime,
     build_https_client, resolve_listen_addr, serve_engine,
@@ -267,11 +265,8 @@ export function charge(req, ctx) {
         .with_text("handlers/charge.ts", handler_ts);
 
     let outbound = Arc::new(
-        HyperOutbound::with_extra_roots(
-            tokio::runtime::Handle::current(),
-            &[ca_pem.as_bytes()],
-        )
-        .expect("HyperOutbound with extra CA root"),
+        HyperOutbound::with_extra_roots(tokio::runtime::Handle::current(), &[ca_pem.as_bytes()])
+            .expect("HyperOutbound with extra CA root"),
     );
     let engine = BeboxEngine::open_from_source(
         &src,
@@ -330,9 +325,7 @@ export function charge(req, ctx) {
         .header("x-forwarded-for", "203.0.113.77")
         .body(Bytes::new())
         .unwrap();
-    let proxy_resp = engine
-        .handle_request_with_tls(proxy_req, lb_ip, true)
-        .await;
+    let proxy_resp = engine.handle_request_with_tls(proxy_req, lb_ip, true).await;
     assert_eq!(
         proxy_resp.status.as_u16(),
         200,
@@ -449,9 +442,7 @@ static = {{ dir = "public", index = "index.html", spa_fallback = "index.html", c
     assert_eq!(&r_range.body[..], b"console");
 
     // 4. Deep client-side SPA route `/dashboard/settings` falls back to `index.html`!
-    let r_spa = sim_disk
-        .send("GET", "/dashboard/settings", &[], None)
-        .await;
+    let r_spa = sim_disk.send("GET", "/dashboard/settings", &[], None).await;
     assert_eq!(r_spa.status.as_u16(), 200);
     assert!(String::from_utf8_lossy(&r_spa.body).contains("bebox-spa-shell"));
 
@@ -543,8 +534,9 @@ handler = "handlers/ping.ts#ping"
     let out_t2 = unique_tmp_dir("bebox-img-t2");
     let example_dir =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyglot-wallet");
-    let gen_t2 = generate_container_image(&FsSource::new(&example_dir), "bebox.toml", &out_t2, None)
-        .expect("generate_container_image for polyglot-wallet");
+    let gen_t2 =
+        generate_container_image(&FsSource::new(&example_dir), "bebox.toml", &out_t2, None)
+            .expect("generate_container_image for polyglot-wallet");
     assert!(gen_t2.tier2_native_build);
     let df_t2 = std::fs::read_to_string(&gen_t2.dockerfile_path).unwrap();
     assert!(df_t2.contains("AS boxc-build"));
@@ -686,7 +678,9 @@ handler = "handlers/wallet.ts#create"
     std::fs::write(tmp.join("bebox.toml"), &config_v1).unwrap();
 
     let src = FsSource::new(&tmp);
-    let outbound = Arc::new(HyperOutbound::new_insecure(tokio::runtime::Handle::current()));
+    let outbound = Arc::new(HyperOutbound::new_insecure(
+        tokio::runtime::Handle::current(),
+    ));
     let client = outbound.client().clone();
     let engine = BeboxEngine::open_from_source(
         &src,
@@ -755,7 +749,10 @@ handler = "handlers/wallet.ts#create"
             br#"{"account":88,"balance":1500}"#,
         )))
         .unwrap();
-    let post_resp = insecure_client.request(post_req).await.expect("POST /accounts");
+    let post_resp = insecure_client
+        .request(post_req)
+        .await
+        .expect("POST /accounts");
     assert_eq!(post_resp.status(), StatusCode::CREATED);
 
     let change_frame = tokio::time::timeout(Duration::from_secs(2), sse_body.frame())

@@ -13,9 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bebox_abi::{BoxHost, CartridgeOp, HandlerRequest, HandlerResponse};
-use bebox_core::config::{
-    ClusterConfig, ClusterPeer, FsSource, MemorySource, pack_cartridge,
-};
+use bebox_core::config::{ClusterConfig, ClusterPeer, FsSource, MemorySource, pack_cartridge};
 use bebox_runtime::engine::NoopOutbound;
 use bebox_runtime::{BeboxClusterNode, BeboxEngine, SystemClock, SystemRng};
 use bebox_sim::MockOutbound;
@@ -99,11 +97,7 @@ fn free_tcp_port() -> u16 {
 
 /// Tier 2 `#![forbid(unsafe_code)]`-equivalent native Rust handler reading directly from `dimedb`.
 fn fast_audit_native(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
-    let id_val = req
-        .params
-        .get("id")
-        .cloned()
-        .unwrap_or_else(|| json!(1001));
+    let id_val = req.params.get("id").cloned().unwrap_or_else(|| json!(1001));
     let id_num = id_val
         .as_u64()
         .or_else(|| id_val.as_str().and_then(|s| s.parse().ok()))
@@ -628,7 +622,14 @@ handler = "handlers/wallet.ts#getAccount"
             for h in hs {
                 all_lats.extend(h.await.unwrap());
             }
-            results.push(summarize(label, "HTTP/TCP", concurrency, all_lats, t0.elapsed(), note));
+            results.push(summarize(
+                label,
+                "HTTP/TCP",
+                concurrency,
+                all_lats,
+                t0.elapsed(),
+                note,
+            ));
         }
 
         srv_handle.abort();
@@ -697,7 +698,11 @@ handler = "workers/bench.py#get"
             .db
             .as_ref()
             .unwrap()
-            .call_json("CreateAccount", 1, &json!({"account": 1001, "balance": 500}))
+            .call_json(
+                "CreateAccount",
+                1,
+                &json!({"account": 1001, "balance": 500}),
+            )
             .unwrap();
 
         results.push(
@@ -741,7 +746,11 @@ handler = "workers/bench.py#get"
     }
 
     // 9. Tier 1A Go `wasip1` reactor (in-process Wasmtime -> dimedb)
-    if Command::new("go").arg("version").output().is_ok_and(|o| o.status.success()) {
+    if Command::new("go")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         let go_dir = tmp_base.join("go-bench");
         std::fs::create_dir_all(&go_dir).unwrap();
         let sdk_go = ws_root.join("sdk/go").canonicalize().unwrap();
@@ -822,7 +831,11 @@ handler = "handlers/go_bench.wasm#get"
                 .db
                 .as_ref()
                 .unwrap()
-                .call_json("CreateAccount", 1, &json!({"account": 1001, "balance": 500}))
+                .call_json(
+                    "CreateAccount",
+                    1,
+                    &json!({"account": 1001, "balance": 500}),
+                )
                 .unwrap();
 
             results.push(
@@ -1135,7 +1148,11 @@ export function checkout(req: any, ctx: any) {
             .db
             .as_ref()
             .unwrap()
-            .call_json("CreateAccount", 1, &json!({ "account": 1001, "balance": 100_000_000 }))
+            .call_json(
+                "CreateAccount",
+                1,
+                &json!({ "account": 1001, "balance": 100_000_000 }),
+            )
             .unwrap();
 
         for i in 1..=64u64 {

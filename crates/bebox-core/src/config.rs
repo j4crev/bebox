@@ -137,6 +137,9 @@ pub struct StreamRoute {
     /// Optional query parameter name to filter emitted rows by primary key.
     #[serde(default)]
     pub key_query: Option<String>,
+    /// Optional authenticated claim path (e.g. `"sub"` or `"claims.org_id"`) bound to the stream filter key.
+    #[serde(default)]
+    pub key_claim: Option<String>,
 }
 
 /// `[admin]` control-plane configuration in `bebox.toml`.
@@ -150,6 +153,10 @@ pub struct AdminConfig {
     /// When omitted, `/_bebox/*` is served on the main HTTP listener.
     #[serde(default)]
     pub listen: Option<String>,
+    /// Allow runtime `/_bebox/deploy` or `/_bebox/stage` Cartridges to add or modify
+    /// `[workers]` OS subprocess commands (default: `false`).
+    #[serde(default)]
+    pub allow_dynamic_workers: bool,
 }
 
 /// One peer node entry inside `[cluster].peers`.
@@ -234,7 +241,7 @@ fn default_true() -> bool {
 ///    `journal`, `call_fn`) access with zero port management and automatic restart on crash.
 /// 2. **Supervised HTTP backend** (when `url` is set, e.g. legacy Express/Rails/Go HTTP
 ///    server): optionally spawns `command` and forwards matching requests to `url`.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct WorkerConfig {
     /// Command and arguments to spawn (e.g. `["python3", "workers/ml.py"]`).
     #[serde(default)]
@@ -322,6 +329,10 @@ pub trait ProjectSource {
     fn fs_root(&self) -> Option<&std::path::Path> {
         None
     }
+    /// True only for static `boxc`-embedded `CartridgeSource`s compiled into the binary itself.
+    fn allows_embedded_aot(&self) -> bool {
+        false
+    }
 }
 
 /// In-memory [`ProjectSource`] backed by a map of virtual files and env vars.
@@ -398,6 +409,7 @@ pub struct CartridgeSource<'a> {
     cartridge: &'a Cartridge,
     config_file: String,
     env: HashMap<String, String>,
+    allow_embedded_aot: bool,
 }
 
 impl<'a> CartridgeSource<'a> {
@@ -406,6 +418,19 @@ impl<'a> CartridgeSource<'a> {
             cartridge,
             config_file: "bebox.toml".to_string(),
             env: HashMap::new(),
+            allow_embedded_aot: false,
+        }
+    }
+
+    /// Creates a [`CartridgeSource`] for a `Cartridge` statically embedded inside a `boxc`
+    /// standalone binary (`include_bytes!("embedded.cartridge")`), permitting build-time
+    /// AOT-precompiled `.cwasm` handlers produced by the matching `boxc` build.
+    pub fn new_embedded(cartridge: &'a Cartridge) -> Self {
+        Self {
+            cartridge,
+            config_file: "bebox.toml".to_string(),
+            env: HashMap::new(),
+            allow_embedded_aot: true,
         }
     }
 
@@ -436,7 +461,11 @@ impl ProjectSource for CartridgeSource<'_> {
             return Some(self.cartridge.config_toml.as_bytes().to_vec());
         }
         if p == "bebox.lock" || p == "dimedb.lock" {
-            return self.cartridge.lock_toml.as_ref().map(|s| s.as_bytes().to_vec());
+            return self
+                .cartridge
+                .lock_toml
+                .as_ref()
+                .map(|s| s.as_bytes().to_vec());
         }
         self.cartridge.modules.get(&p).cloned()
     }
@@ -481,6 +510,10 @@ impl ProjectSource for CartridgeSource<'_> {
             .cloned()
             .or_else(|| std::env::var(key).ok())
     }
+
+    fn allows_embedded_aot(&self) -> bool {
+        self.allow_embedded_aot
+    }
 }
 
 /// Packs a project from any [`ProjectSource`] into a self-contained, versioned [`Cartridge`].
@@ -502,7 +535,9 @@ pub fn pack_cartridge(
     for route in &compiled.unsworn_project.routes {
         match &route.action {
             project::Action::Handler(h) => {
-                files.insert(normalize_rel(&h.file));
+                if !h.file.ends_with(".__sse") {
+                    files.insert(normalize_rel(&h.file));
+                }
             }
             project::Action::Static { dir, .. } => {
                 let d = normalize_rel(dir).trim_matches('/').to_string();
@@ -576,28 +611,65 @@ impl FsSource {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
         Self { root: root.into() }
     }
+
+    /// Resolves a project-relative path inside `self.root`, rejecting `..`, root prefixes,
+    /// backslashes, NUL bytes, and symlinks pointing outside canonical `self.root`.
+    fn resolve_safe_path(&self, raw: &str) -> Option<std::path::PathBuf> {
+        if raw.contains('\0') || raw.contains('\\') {
+            return None;
+        }
+        let mut clean = std::path::PathBuf::new();
+        for comp in std::path::Path::new(raw).components() {
+            match comp {
+                std::path::Component::Normal(os) => clean.push(os),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        let candidate = self.root.join(&clean);
+        if candidate.exists() {
+            let canon_root = self.root.canonicalize().ok()?;
+            let canon_target = candidate.canonicalize().ok()?;
+            if !canon_target.starts_with(&canon_root) {
+                return None;
+            }
+            Some(canon_target)
+        } else {
+            Some(candidate)
+        }
+    }
 }
 
 impl ProjectSource for FsSource {
     fn read_text(&self, path: &str) -> Option<String> {
-        std::fs::read_to_string(self.root.join(path)).ok()
+        let p = self.resolve_safe_path(path)?;
+        std::fs::read_to_string(p).ok()
     }
 
     fn read_bytes(&self, path: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.root.join(path)).ok()
+        let p = self.resolve_safe_path(path)?;
+        std::fs::read(p).ok()
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.root.join(path).exists()
+        self.resolve_safe_path(path).is_some_and(|p| p.exists())
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>, String> {
-        let base = self.root.join(dir);
+        let Some(base) = self.resolve_safe_path(dir) else {
+            return Err(format!("invalid directory path `{dir}`"));
+        };
         if !base.exists() {
             return Ok(Vec::new());
         }
+        let canon_root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
         let mut out = Vec::new();
-        collect_dir(&base, &base, &mut out).map_err(|e| e.to_string())?;
+        collect_dir(&base, &base, &canon_root, &mut out).map_err(|e| e.to_string())?;
         out.sort();
         Ok(out)
     }
@@ -614,13 +686,20 @@ impl ProjectSource for FsSource {
 fn collect_dir(
     root: &std::path::Path,
     dir: &std::path::Path,
+    canon_project_root: &std::path::Path,
     out: &mut Vec<String>,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            collect_dir(root, &path, out)?;
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(canon_project_root) {
+            continue;
+        }
+        if canon.is_dir() {
+            collect_dir(root, &path, canon_project_root, out)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
@@ -644,13 +723,17 @@ impl project::Host for SynthesizedHost<'_> {
     fn read(&self, path: &str) -> Option<String> {
         if path == self.virtual_config_name {
             Some(self.virtual_config_toml.to_string())
+        } else if path == "__bebox_stream.__sse" {
+            Some(String::new())
         } else {
             self.source.read_text(path)
         }
     }
 
     fn exists(&self, path: &str) -> bool {
-        path == self.virtual_config_name || self.source.exists(path)
+        path == self.virtual_config_name
+            || path == "__bebox_stream.__sse"
+            || self.source.exists(path)
     }
 
     fn list(&self, dir: &str) -> Result<Vec<String>, String> {
@@ -733,9 +816,8 @@ fn compile_project_inner(
             let mut compiled_queries = Vec::with_capacity(cfg.queries.len());
             if let Some(ref cat) = catalog {
                 for (qname, qsql) in &cfg.queries {
-                    let prepared = rodedb::prepare_query(cat, qsql).map_err(|e| {
-                        format!("invalid `[store.queries.{qname}]`: {e}")
-                    })?;
+                    let prepared = rodedb::prepare_query(cat, qsql)
+                        .map_err(|e| format!("invalid `[store.queries.{qname}]`: {e}"))?;
                     let codegen = prepared.codegen_spec();
                     compiled_queries.push(CompiledStoreQuery {
                         name: qname.clone(),
@@ -752,16 +834,17 @@ fn compile_project_inner(
     };
 
     #[cfg(not(feature = "store"))]
-    let (store_config, store_schema_sql): (Option<StoreConfig>, Option<String>) =
-        match table.remove("store") {
-            Some(_) => {
-                return Err(
+    let (store_config, store_schema_sql): (Option<StoreConfig>, Option<String>) = match table
+        .remove("store")
+    {
+        Some(_) => {
+            return Err(
                     "project configures `[store]` (`rodedb`), but this binary was compiled without the `store` Cargo feature"
                         .to_string(),
                 );
-            }
-            None => (None, None),
-        };
+        }
+        None => (None, None),
+    };
 
     // 2. Extract `[[stream]]`, `[admin]`, and `[cluster]`
     let streams: Vec<StreamRoute> = match table.remove("stream") {
@@ -796,6 +879,12 @@ fn compile_project_inner(
             return Err(format!(
                 "`[cluster].auth_token` is required when listening on non-loopback address `{}`",
                 c.listen
+            ));
+        }
+        let db_listen = c.effective_db_listen();
+        if !is_loopback_addr(&db_listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
+            return Err(format!(
+                "`[cluster].auth_token` is required when `[cluster].db_listen` binds non-loopback address `{db_listen}`"
             ));
         }
     }
@@ -1007,6 +1096,19 @@ fn compile_project_inner(
             );
             rt_table.insert("bebox_native".into(), TomlValue::Table(t));
         }
+        // Register virtual SSE stream preflight runtime (`__bebox_stream.__sse`) when `[[stream]]` is used.
+        if !streams.is_empty() && !claims_ext(rt_table, ".__sse") {
+            let mut t = toml::Table::new();
+            t.insert(
+                "extensions".into(),
+                TomlValue::Array(vec![TomlValue::String(".__sse".into())]),
+            );
+            t.insert(
+                "command".into(),
+                TomlValue::String("bebox-in-process-sse".into()),
+            );
+            rt_table.insert("bebox_sse".into(), TomlValue::Table(t));
+        }
         // Register every Tier 3 `[workers.<name>]` file extension so `unsworn-core`
         // accepts routes like `handler = "workers/ml.py#predict"` or `.go`/`.rb` files.
         for (wname, wcfg) in &workers {
@@ -1028,9 +1130,68 @@ fn compile_project_inner(
         }
     }
 
+    // 4b. Synthesize first-class `GET` preflight routes for every `[[stream]]` SSE endpoint
+    //     so `unsworn-core` enforces `[defaults] auth` / `stream.auth`, IP allowlists, CORS,
+    //     rate limits, and `unsworn plan --diff` safety gates identically to HTTP routes!
+    if !streams.is_empty() {
+        let has_default_auth = table
+            .get("defaults")
+            .and_then(TomlValue::as_table)
+            .is_some_and(|d| d.contains_key("auth"));
+        let declared_auth_schemes: Vec<String> = table
+            .get("auth")
+            .and_then(TomlValue::as_table)
+            .map(|a| a.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let route_entry = table
+            .entry("route")
+            .or_insert_with(|| TomlValue::Array(Vec::new()));
+        if let Some(route_arr) = route_entry.as_array_mut() {
+            for stream in &streams {
+                let already_has_route = route_arr.iter().any(|r| {
+                    let same_path = r.get("path").and_then(TomlValue::as_str) == Some(&stream.path);
+                    let m_ok = r
+                        .get("method")
+                        .and_then(TomlValue::as_str)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
+                    same_path && m_ok
+                });
+                if already_has_route {
+                    continue;
+                }
+                let mut r_tbl = toml::Table::new();
+                r_tbl.insert("path".into(), TomlValue::String(stream.path.clone()));
+                r_tbl.insert("method".into(), TomlValue::String("GET".into()));
+                r_tbl.insert(
+                    "handler".into(),
+                    TomlValue::String("__bebox_stream.__sse#open".into()),
+                );
+                if let Some(ref explicit_auth) = stream.auth {
+                    r_tbl.insert("auth".into(), TomlValue::String(explicit_auth.clone()));
+                } else if !has_default_auth {
+                    if declared_auth_schemes.len() == 1 {
+                        r_tbl.insert(
+                            "auth".into(),
+                            TomlValue::String(declared_auth_schemes[0].clone()),
+                        );
+                    } else if declared_auth_schemes.len() > 1 {
+                        return Err(format!(
+                            "`[[stream]]` `{}` must set `auth = \"<scheme>\"` (or `[defaults].auth`) when multiple `[auth.*]` schemes are declared",
+                            stream.path
+                        ));
+                    } else {
+                        r_tbl.insert("auth".into(), TomlValue::String("none".into()));
+                    }
+                }
+                route_arr.push(TomlValue::Table(r_tbl));
+            }
+        }
+    }
+
     // 5. Serialize synthesized `unsworn.toml` and compile through `unsworn-core`.
-    let unsworn_toml = toml::to_string(&table)
-        .map_err(|e| format!("failed to synthesize unsworn config: {e}"))?;
+    let unsworn_toml =
+        toml::to_string(&table).map_err(|e| format!("failed to synthesize unsworn config: {e}"))?;
 
     let synth_name = "__bebox_unsworn__.toml";
     let host = SynthesizedHost {
@@ -1054,7 +1215,10 @@ fn compile_project_inner(
         if errors.is_empty() {
             "failed to compile unsworn project".to_string()
         } else {
-            format!("bebox.toml validation errors:\n  - {}", errors.join("\n  - "))
+            format!(
+                "bebox.toml validation errors:\n  - {}",
+                errors.join("\n  - ")
+            )
         }
     })?;
 
@@ -1280,7 +1444,24 @@ fn resolve_env_template(
 }
 
 fn is_loopback_addr(addr: &str) -> bool {
-    addr.starts_with("127.") || addr.starts_with("localhost:") || addr.starts_with("[::1]:")
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return sock.ip().to_canonical().is_loopback();
+    }
+    if let Some((host, port_str)) = addr.rsplit_once(':')
+        && port_str.parse::<u16>().is_ok()
+    {
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        if bare.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            return ip.to_canonical().is_loopback();
+        }
+    }
+    false
 }
 
 fn synthesize_dimedb_toml(app: &AppConfig, db_table: &toml::Table) -> Result<String, String> {

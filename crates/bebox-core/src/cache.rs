@@ -21,6 +21,9 @@ use unsworn_core::store::{
 use crate::system_db::SystemDb;
 
 const CACHE_SHARDS: usize = 64;
+const MAX_SHARD_ENTRIES: usize = 512;
+const MAX_LOCAL_BUCKETS: usize = 16_384;
+const MAX_SEQ_HISTORY: usize = 32_768;
 const MAX_STORE_HISTORY: usize = 1024;
 
 #[repr(align(64))]
@@ -233,10 +236,9 @@ impl ReadSetCache {
                 if store_read_seq < st.store_min_history_seq {
                     return;
                 }
-                let stale_store = st
-                    .store_history
-                    .iter()
-                    .any(|(cseq, touched)| *cseq > store_read_seq && deps.intersects_store_keys(touched));
+                let stale_store = st.store_history.iter().any(|(cseq, touched)| {
+                    *cseq > store_read_seq && deps.intersects_store_keys(touched)
+                });
                 if stale_store {
                     return;
                 }
@@ -264,11 +266,21 @@ impl ReadSetCache {
             self.dep_count.store(st.entry_deps.len(), Ordering::Release);
         }
 
-        let prev = self.shards[idx]
-            .entries
-            .write()
-            .unwrap()
-            .insert(key, arc_val);
+        let mut shard = self.shards[idx].entries.write().unwrap();
+        if !shard.contains_key(&key) && shard.len() >= MAX_SHARD_ENTRIES {
+            if let Some(evict_key) = shard.keys().next().cloned() {
+                shard.remove(&evict_key);
+                drop(shard);
+                self.entry_count.fetch_sub(1, Ordering::Release);
+                {
+                    let mut st = self.deps.lock().unwrap();
+                    Self::remove_deps_locked(&mut st, &evict_key);
+                    self.dep_count.store(st.entry_deps.len(), Ordering::Release);
+                }
+                shard = self.shards[idx].entries.write().unwrap();
+            }
+        }
+        let prev = shard.insert(key, arc_val);
         if prev.is_none() {
             self.entry_count.fetch_add(1, Ordering::Release);
         }
@@ -282,10 +294,18 @@ impl ReadSetCache {
             let mut candidates: HashSet<String> = HashSet::new();
             for ch in &event.changes {
                 let rk = ReadKey::new(&ch.table, &ch.key);
+                if st.row_last_seq.len() >= MAX_SEQ_HISTORY && !st.row_last_seq.contains_key(&rk) {
+                    st.row_last_seq.clear();
+                }
                 st.row_last_seq
                     .entry(rk.clone())
                     .and_modify(|s| *s = (*s).max(event.seq))
                     .or_insert(event.seq);
+                if st.table_last_seq.len() >= MAX_SEQ_HISTORY
+                    && !st.table_last_seq.contains_key(&ch.table)
+                {
+                    st.table_last_seq.clear();
+                }
                 st.table_last_seq
                     .entry(ch.table.clone())
                     .and_modify(|s| *s = (*s).max(event.seq))
@@ -338,7 +358,8 @@ impl ReadSetCache {
             self.entry_count.fetch_sub(removed, Ordering::Release);
         }
         let count = doomed.len();
-        self.invalidations.fetch_add(count as u64, Ordering::Relaxed);
+        self.invalidations
+            .fetch_add(count as u64, Ordering::Relaxed);
         count
     }
 
@@ -405,7 +426,8 @@ impl ReadSetCache {
             self.entry_count.fetch_sub(removed, Ordering::Release);
         }
         let count = doomed.len();
-        self.invalidations.fetch_add(count as u64, Ordering::Relaxed);
+        self.invalidations
+            .fetch_add(count as u64, Ordering::Relaxed);
         count
     }
 
@@ -454,7 +476,8 @@ impl ReadSetCache {
             self.entry_count.fetch_sub(removed, Ordering::Release);
         }
         let count = doomed.len();
-        self.invalidations.fetch_add(count as u64, Ordering::Relaxed);
+        self.invalidations
+            .fetch_add(count as u64, Ordering::Relaxed);
         count
     }
 
@@ -470,6 +493,27 @@ impl ReadSetCache {
 
     pub fn invalidation_count(&self) -> u64 {
         self.invalidations.load(Ordering::Relaxed)
+    }
+
+    /// Flushes all cached HTTP responses and dependency state (invoked after Raft
+    /// `InstallSnapshot` or change-feed lag recovery so stale entries cannot linger).
+    pub fn clear(&self) {
+        {
+            let mut st = self.deps.lock().unwrap();
+            *st = DepState::default();
+            self.dep_count.store(0, Ordering::Release);
+        }
+        let mut cleared = 0usize;
+        for shard in self.shards.iter() {
+            let mut g = shard.entries.write().unwrap();
+            cleared += g.len();
+            g.clear();
+        }
+        self.entry_count.store(0, Ordering::Release);
+        if cleared > 0 {
+            self.invalidations
+                .fetch_add(cleared as u64, Ordering::Relaxed);
+        }
     }
 
     fn take_rate_limit(
@@ -491,6 +535,9 @@ impl ReadSetCache {
         }
         let now = Duration::from_millis(now_ms);
         let mut buckets = self.buckets.lock().unwrap();
+        if buckets.len() >= MAX_LOCAL_BUCKETS && !buckets.contains_key(key) {
+            buckets.clear();
+        }
         let prev = buckets.get(key).copied();
         let (next, wait) = take_token(prev, now, requests, per);
         buckets.insert(key.to_string(), next);

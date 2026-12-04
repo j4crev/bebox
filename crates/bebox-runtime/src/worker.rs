@@ -15,9 +15,43 @@
 //!   on `Drop`.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const MAX_WORKER_LINE_BYTES: usize = 16 * 1024 * 1024;
+const SAFE_INHERITED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+    "PYTHONPATH",
+    "VIRTUAL_ENV",
+    "LD_LIBRARY_PATH",
+    "SYSTEMROOT",
+];
+
+fn apply_sanitized_worker_env(
+    cmd: &mut Command,
+    worker_name: &str,
+    extra: &BTreeMap<String, String>,
+) {
+    cmd.env_clear();
+    for &key in SAFE_INHERITED_ENV_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    cmd.env("BEBOX_WORKER", worker_name);
+}
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse, dispatch_host_op};
 use bebox_core::config::WorkerConfig;
@@ -147,10 +181,7 @@ impl SupervisedWorker {
         if let Some(ref cwd) = self.cfg.cwd {
             cmd.current_dir(cwd);
         }
-        for (k, v) in &self.cfg.env {
-            cmd.env(k, v);
-        }
-        cmd.env("BEBOX_WORKER", &self.name);
+        apply_sanitized_worker_env(&mut cmd, &self.name, &self.cfg.env);
         let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "failed to spawn Tier 3 worker `{}` (`{program}`): {e}",
@@ -189,7 +220,18 @@ impl SupervisedWorker {
                     st.in_flight += 1;
                     break None;
                 }
-                st = self.pool_cv.wait(st).unwrap();
+                let (next_st, wait_res) = self
+                    .pool_cv
+                    .wait_timeout(st, Duration::from_secs(30))
+                    .unwrap();
+                st = next_st;
+                if wait_res.timed_out() && st.idle.is_empty() && st.in_flight >= self.max_pool_size
+                {
+                    return Err(format!(
+                        "timed out waiting for busy Tier 3 worker pool `{}`",
+                        self.name
+                    ));
+                }
             }
         };
 
@@ -240,10 +282,7 @@ impl SupervisedWorker {
             if let Some(ref cwd) = self.cfg.cwd {
                 cmd.current_dir(cwd);
             }
-            for (k, v) in &self.cfg.env {
-                cmd.env(k, v);
-            }
-            cmd.env("BEBOX_WORKER", &self.name);
+            apply_sanitized_worker_env(&mut cmd, &self.name, &self.cfg.env);
             let child = cmd.spawn().map_err(|e| {
                 format!(
                     "failed to spawn HTTP Tier 3 worker `{}` (`{program}`): {e}",
@@ -309,21 +348,38 @@ impl SupervisedWorker {
             .map_err(|e| format!("write to worker stdin failed: {e}"))?;
 
         let mut buf = String::new();
+        let mut turns = 0usize;
         loop {
+            turns += 1;
+            if turns > 4096 {
+                return Err(format!(
+                    "worker `{}` exceeded max host_call round-trips per request",
+                    self.name
+                ));
+            }
             buf.clear();
-            let n = lc
-                .stdout
+            let n = (&mut lc.stdout)
+                .take((MAX_WORKER_LINE_BYTES + 1) as u64)
                 .read_line(&mut buf)
                 .map_err(|e| format!("read from worker stdout failed: {e}"))?;
             if n == 0 {
                 return Err("worker exited unexpectedly (EOF on stdout)".to_string());
+            }
+            if n > MAX_WORKER_LINE_BYTES {
+                return Err(format!(
+                    "worker `{}` IPC message exceeded 16 MiB line limit",
+                    self.name
+                ));
             }
             let trimmed = buf.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let incoming: WorkerToHost = serde_json::from_str(trimmed).map_err(|e| {
-                format!("invalid JSON from worker `{}` (`{trimmed}`): {e}", self.name)
+                format!(
+                    "invalid JSON from worker `{}` (`{trimmed}`): {e}",
+                    self.name
+                )
             })?;
             match incoming {
                 WorkerToHost::HostCall { op, arg } => {
@@ -364,9 +420,7 @@ impl SupervisedWorker {
         let client = self.http_client.clone();
 
         let fut = async move {
-            let mut b = http::Request::builder()
-                .method(method.as_str())
-                .uri(&url);
+            let mut b = http::Request::builder().method(method.as_str()).uri(&url);
             for (k, v) in &headers {
                 if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length") {
                     b = b.header(k.as_str(), v.as_str());

@@ -119,7 +119,8 @@ impl TlsRuntime {
             let mut h3_tls = rustls::ServerConfig::builder()
                 .with_no_client_auth()
                 .with_cert_resolver(Arc::clone(&resolver) as Arc<dyn ResolvesServerCert>);
-            h3_tls.max_early_data_size = u32::MAX;
+            // Disable QUIC 0-RTT early data so mutating HTTP/3 requests cannot be replayed (`BBX-14`).
+            h3_tls.max_early_data_size = 0;
             h3_tls.alpn_protocols = vec![b"h3".to_vec()];
             let quic_crypto = QuicServerConfig::try_from(h3_tls)
                 .map_err(|e| format!("failed to build HTTP/3 QUIC crypto config: {e}"))?;
@@ -179,14 +180,130 @@ impl TlsRuntime {
                             let Ok((req, mut stream)) = resolver.resolve_request().await else {
                                 return;
                             };
+                            let path = req.uri().path().to_string();
+                            if path == "/_bebox/health"
+                                && (req.method() == http::Method::GET
+                                    || req.method() == http::Method::HEAD)
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&serde_json::json!({
+                                        "ok": true,
+                                        "status": "ok",
+                                        "app": eng_req.compiled().app.name,
+                                        "active_version": eng_req.active_version(),
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let resp = http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .header("x-bebox-protocol", "h3")
+                                    .body(())
+                                    .unwrap();
+                                if stream.send_response(resp).await.is_ok() {
+                                    let _ = stream.send_data(body).await;
+                                    let _ = stream.finish().await;
+                                }
+                                return;
+                            }
+                            if path.starts_with("/_bebox/") {
+                                let resp = http::Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .header("content-type", "application/json")
+                                    .header("x-bebox-protocol", "h3")
+                                    .body(())
+                                    .unwrap();
+                                if stream.send_response(resp).await.is_ok() {
+                                    let _ = stream
+                                        .send_data(Bytes::from_static(
+                                            br#"{"error":"/_bebox/* admin endpoints require TCP HTTP/1.1 or HTTP/2"}"#,
+                                        ))
+                                        .await;
+                                    let _ = stream.finish().await;
+                                }
+                                return;
+                            }
+                            let max_body = eng_req.max_request_body_bytes();
                             let mut body_buf = Vec::new();
                             while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                                if body_buf.len().saturating_add(chunk.remaining()) > max_body {
+                                    let resp = http::Response::builder()
+                                        .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                        .header("content-type", "application/json")
+                                        .header("x-bebox-protocol", "h3")
+                                        .body(())
+                                        .unwrap();
+                                    if stream.send_response(resp).await.is_ok() {
+                                        let _ = stream
+                                            .send_data(Bytes::from_static(
+                                                br#"{"error":"payload too large"}"#,
+                                            ))
+                                            .await;
+                                        let _ = stream.finish().await;
+                                    }
+                                    return;
+                                }
                                 body_buf.extend_from_slice(chunk.chunk());
                                 chunk.advance(chunk.remaining());
                             }
                             let (parts, _) = req.into_parts();
+                            if parts.method == http::Method::GET
+                                && let Some(stream_cfg) = eng_req
+                                    .compiled()
+                                    .streams
+                                    .iter()
+                                    .find(|s| s.path == path)
+                                    .cloned()
+                            {
+                                let preflight_req = http::Request::from_parts(parts, Bytes::new());
+                                match eng_req
+                                    .authorize_stream_request(
+                                        &stream_cfg,
+                                        preflight_req,
+                                        peer_ip,
+                                        true,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        let resp = http::Response::builder()
+                                            .status(StatusCode::UPGRADE_REQUIRED)
+                                            .header("content-type", "application/json")
+                                            .header("x-bebox-protocol", "h3")
+                                            .body(())
+                                            .unwrap();
+                                        if stream.send_response(resp).await.is_ok() {
+                                            let _ = stream
+                                                .send_data(Bytes::from_static(
+                                                    br#"{"error":"SSE streams require HTTP/1.1 or HTTP/2"}"#,
+                                                ))
+                                                .await;
+                                            let _ = stream.finish().await;
+                                        }
+                                    }
+                                    Err(handled) => {
+                                        let mut rb = http::Response::builder()
+                                            .status(handled.status)
+                                            .header("x-bebox-protocol", "h3");
+                                        for (k, v) in &handled.headers {
+                                            rb = rb.header(k, v);
+                                        }
+                                        if let Ok(resp) = rb.body(())
+                                            && stream.send_response(resp).await.is_ok()
+                                        {
+                                            if !handled.body.is_empty() {
+                                                let _ = stream.send_data(handled.body).await;
+                                            }
+                                            let _ = stream.finish().await;
+                                        }
+                                    }
+                                }
+                                return;
+                            }
                             let full_req = http::Request::from_parts(parts, Bytes::from(body_buf));
-                            let handled = eng_req.handle_request_with_tls(full_req, peer_ip, true).await;
+                            let handled = eng_req
+                                .handle_request_with_tls(full_req, peer_ip, true)
+                                .await;
 
                             let mut rb = http::Response::builder()
                                 .status(handled.status)

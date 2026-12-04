@@ -198,7 +198,9 @@ export function getState(req: any, ctx: any) {
     cluster.heal();
     cluster.pump(30).expect("catch up follower_a");
     cluster.partition(initial_leader);
-    let new_leader = cluster.elect_leader().expect("elect new leader after failover");
+    let new_leader = cluster
+        .elect_leader()
+        .expect("elect new leader after failover");
     assert_ne!(
         new_leader, initial_leader,
         "surviving majority must elect a different leader"
@@ -386,7 +388,12 @@ export function searchVector(req: any, ctx: any) {
                 Some(json!({ "id": id, "org_id": org_id, "total": total })),
             )
             .await;
-        assert_eq!(r.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status.as_u16(),
+            201,
+            "body={}",
+            String::from_utf8_lossy(&r.body)
+        );
     }
 
     // 1. Prime cache for GET /orgs/42/orders
@@ -445,9 +452,24 @@ export function searchVector(req: any, ctx: any) {
 
     // 5. Insert documents for BM25 full-text + Int8-quantized filtered vector search.
     let docs = [
-        (1, 42, "Rust embedded database engine with CoW pages", [1.0, 0.0, 0.0, 0.0]),
-        (2, 42, "Rust database engine for fast Rust microservices", [0.7, 0.7, 0.0, 0.0]),
-        (3, 42, "Classic sourdough bread baking guide", [-1.0, 0.0, 0.0, 0.0]),
+        (
+            1,
+            42,
+            "Rust embedded database engine with CoW pages",
+            [1.0, 0.0, 0.0, 0.0],
+        ),
+        (
+            2,
+            42,
+            "Rust database engine for fast Rust microservices",
+            [0.7, 0.7, 0.0, 0.0],
+        ),
+        (
+            3,
+            42,
+            "Classic sourdough bread baking guide",
+            [-1.0, 0.0, 0.0, 0.0],
+        ),
         (4, 99, "Other org exact vector match", [1.0, 0.0, 0.0, 0.0]),
     ];
     for (id, org_id, body, emb) in docs {
@@ -459,14 +481,29 @@ export function searchVector(req: any, ctx: any) {
                 Some(json!({ "id": id, "org_id": org_id, "body": body, "embedding": emb })),
             )
             .await;
-        assert_eq!(r.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&r.body));
+        assert_eq!(
+            r.status.as_u16(),
+            201,
+            "body={}",
+            String::from_utf8_lossy(&r.body)
+        );
     }
 
     // BM25 search via HTTP: doc 2 ("Rust ... Rust ... database") outranks doc 1, excludes doc 3!
     let bm25 = sim
-        .send("POST", "/docs/bm25", &[], Some(json!({ "q": "rust database" })))
+        .send(
+            "POST",
+            "/docs/bm25",
+            &[],
+            Some(json!({ "q": "rust database" })),
+        )
         .await;
-    assert_eq!(bm25.status.as_u16(), 200, "body={}", String::from_utf8_lossy(&bm25.body));
+    assert_eq!(
+        bm25.status.as_u16(),
+        200,
+        "body={}",
+        String::from_utf8_lossy(&bm25.body)
+    );
     let bm25_rows = parse_json(&bm25.body)["rows"].as_array().unwrap().clone();
     assert_eq!(bm25_rows.len(), 2);
     assert_eq!(bm25_rows[0]["id"], 2);
@@ -487,7 +524,10 @@ export function searchVector(req: any, ctx: any) {
         "body={}",
         String::from_utf8_lossy(&vec_res.body)
     );
-    let vec_rows = parse_json(&vec_res.body)["rows"].as_array().unwrap().clone();
+    let vec_rows = parse_json(&vec_res.body)["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(vec_rows.len(), 2);
     assert_eq!(vec_rows[0]["id"], 1);
     assert_eq!(vec_rows[1]["id"], 2);
@@ -578,7 +618,12 @@ export function getProjected(req: any, ctx: any) {
             Some(json!({ "account": 500, "balance": 900 })),
         )
         .await;
-    assert_eq!(c.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&c.body));
+    assert_eq!(
+        c.status.as_u16(),
+        201,
+        "body={}",
+        String::from_utf8_lossy(&c.body)
+    );
 
     let d = sim
         .send(
@@ -588,7 +633,12 @@ export function getProjected(req: any, ctx: any) {
             Some(json!({ "amount": 225 })),
         )
         .await;
-    assert_eq!(d.status.as_u16(), 200, "body={}", String::from_utf8_lossy(&d.body));
+    assert_eq!(
+        d.status.as_u16(),
+        200,
+        "body={}",
+        String::from_utf8_lossy(&d.body)
+    );
 
     // Wait briefly for background `bebox-store-projector` to apply committed dimedb events.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -708,16 +758,22 @@ export function listItems(_req: any, ctx: any) {
 
     // Seed item 1 live.
     let seed = sim
-        .send("POST", "/items", &[], Some(json!({ "id": 1, "label": "live-1" })))
+        .send(
+            "POST",
+            "/items",
+            &[],
+            Some(json!({ "id": 1, "label": "live-1" })),
+        )
         .await;
     assert_eq!(seed.status.as_u16(), 201);
 
     // Stage v2 Cartridge and enable live shadow mode!
     let mut cart_v2: Cartridge =
         pack_cartridge(&src_v1, "bebox.toml", 2, 1_700_000_999_000).expect("pack v2");
-    cart_v2
-        .modules
-        .insert("handlers/items.ts".to_string(), ts_v2_shadow.as_bytes().to_vec());
+    cart_v2.modules.insert(
+        "handlers/items.ts".to_string(),
+        ts_v2_shadow.as_bytes().to_vec(),
+    );
     sim.engine
         .apply_cartridge_op(1, CartridgeOp::Stage(cart_v2))
         .expect("stage v2");
@@ -727,7 +783,12 @@ export function listItems(_req: any, ctx: any) {
 
     // Send live POST /items -> live v1 inserts item 2; shadow v2 mutates its CoW overlay!
     let live_post = sim
-        .send("POST", "/items", &[], Some(json!({ "id": 2, "label": "live-2" })))
+        .send(
+            "POST",
+            "/items",
+            &[],
+            Some(json!({ "id": 2, "label": "live-2" })),
+        )
         .await;
     assert_eq!(live_post.status.as_u16(), 201);
     assert_eq!(parse_json(&live_post.body)["version"], "v1");
@@ -943,7 +1004,9 @@ export function getState(req: any, ctx: any) {
         .method("POST")
         .uri("/accounts")
         .header("content-type", "application/json")
-        .body(bytes::Bytes::from_static(br#"{"account":1001,"balance":500}"#))
+        .body(bytes::Bytes::from_static(
+            br#"{"account":1001,"balance":500}"#,
+        ))
         .unwrap();
     let create_resp = engines[leader_idx].handle_request(create_req, ip).await;
     assert_eq!(create_resp.status.as_u16(), 201);
@@ -1046,7 +1109,6 @@ export function getState(req: any, ctx: any) {
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
 
-
 /// 6. Live 3-node TCP Raft `[store]`-only cluster (no `[db]` configured):
 ///    Verifies `sys_consensus` replicates `ctx.store.exec` and `ctx.store.tx` across
 ///    all 3 nodes, and enforces `ReadIndex` when `read_consistency = "linearizable"`.
@@ -1113,7 +1175,11 @@ export function listNotes(_req: any, ctx: any) {
         let node_id = (i + 1) as u64;
         // Node 3 uses linearizable reads so we can test ReadIndex rejection on a follower
         // while nodes 1 & 2 use local reads to verify replicated follower state directly.
-        let rc = if node_id == 3 { "linearizable" } else { "local" };
+        let rc = if node_id == 3 {
+            "linearizable"
+        } else {
+            "local"
+        };
         let cfg = ClusterConfig {
             node_id,
             listen: format!("127.0.0.1:{}", sys_ports[i]),
@@ -1143,10 +1209,16 @@ export function listNotes(_req: any, ctx: any) {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let leader_idx = loop {
-        if let Some(pos) = nodes.iter().position(|n| n.store_role() == Some(Role::Leader)) {
+        if let Some(pos) = nodes
+            .iter()
+            .position(|n| n.store_role() == Some(Role::Leader))
+        {
             break pos;
         }
-        assert!(Instant::now() < deadline, "store-only cluster failed to elect leader");
+        assert!(
+            Instant::now() < deadline,
+            "store-only cluster failed to elect leader"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
 
@@ -1196,7 +1268,10 @@ export function listNotes(_req: any, ctx: any) {
         if ok {
             break;
         }
-        assert!(Instant::now() < sync_deadline, "store-only followers did not converge");
+        assert!(
+            Instant::now() < sync_deadline,
+            "store-only followers did not converge"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
@@ -1224,7 +1299,6 @@ export function listNotes(_req: any, ctx: any) {
     }
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
-
 
 /// 7. Lagging follower `InstallSnapshot` catch-up in Single-Cluster Mode:
 ///    Nodes 1 & 2 form a quorum and commit enough `MultiCommit` + `[store]` entries to
@@ -1354,7 +1428,10 @@ export function getState(req: any, ctx: any) {
         if let Some(pos) = nodes.iter().position(|n| n.db_role() == Some(Role::Leader)) {
             break pos;
         }
-        assert!(Instant::now() < deadline, "2/3 quorum failed to elect leader");
+        assert!(
+            Instant::now() < deadline,
+            "2/3 quorum failed to elect leader"
+        );
         tokio::time::sleep(Duration::from_millis(30)).await;
     };
 
@@ -1365,7 +1442,9 @@ export function getState(req: any, ctx: any) {
         .method("POST")
         .uri("/accounts")
         .header("content-type", "application/json")
-        .body(bytes::Bytes::from_static(br#"{"account":700,"balance":1000}"#))
+        .body(bytes::Bytes::from_static(
+            br#"{"account":700,"balance":1000}"#,
+        ))
         .unwrap();
     assert_eq!(
         engines[leader_idx]
@@ -1522,7 +1601,12 @@ export function listOrders(_req: any, ctx: any) {
 
     // Seed row 1 on v1.
     let r = sim
-        .send("POST", "/orders", &[], Some(json!({ "id": 1, "total": 100 })))
+        .send(
+            "POST",
+            "/orders",
+            &[],
+            Some(json!({ "id": 1, "total": 100 })),
+        )
         .await;
     assert_eq!(r.status.as_u16(), 201);
 
@@ -1640,11 +1724,21 @@ export function listOrders(_req: any, ctx: any) {
             Some(json!({ "id": 2, "total": 250, "status": "open" })),
         )
         .await;
-    assert_eq!(r2.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&r2.body));
+    assert_eq!(
+        r2.status.as_u16(),
+        201,
+        "body={}",
+        String::from_utf8_lossy(&r2.body)
+    );
 
     // Verify existing row 1 lazily coerced to default 'open' AND indexed query returns both [1, 2]!
     let list = sim.send("GET", "/orders", &[], None).await;
-    assert_eq!(list.status.as_u16(), 200, "body={}", String::from_utf8_lossy(&list.body));
+    assert_eq!(
+        list.status.as_u16(),
+        200,
+        "body={}",
+        String::from_utf8_lossy(&list.body)
+    );
     let body = parse_json(&list.body);
     assert_eq!(
         body["open_orders"],
@@ -1907,8 +2001,14 @@ full_scan = "SELECT id FROM orders WHERE note = $1"
     assert!(plan_txt.contains("table orders"), "plan:\n{plan_txt}");
     assert!(plan_txt.contains("FULLTEXT (BM25)"), "plan:\n{plan_txt}");
     assert!(plan_txt.contains("VECTOR(dim=4"), "plan:\n{plan_txt}");
-    assert!(plan_txt.contains("dimedb.accounts -> rodedb.accounts_proj"), "plan:\n{plan_txt}");
-    assert!(plan_txt.contains("WARNING: unindexed full-table scan"), "plan:\n{plan_txt}");
+    assert!(
+        plan_txt.contains("dimedb.accounts -> rodedb.accounts_proj"),
+        "plan:\n{plan_txt}"
+    );
+    assert!(
+        plan_txt.contains("WARNING: unindexed full-table scan"),
+        "plan:\n{plan_txt}"
+    );
 }
 
 /// 11. Phase 3: Polyglot SDK end-to-end test — Tier 3 Python SDK (`ctx.store.exec`,
@@ -2035,7 +2135,10 @@ handler = "handlers/native.rs#summary"
             let notes = host
                 .store_query("SELECT id, body FROM notes ORDER BY id ASC", &[])
                 .unwrap_or_else(|e| json!({ "error": e }));
-            bebox_abi::HandlerResponse::json(200, json!({ "account": acct, "notes": notes["rows"] }))
+            bebox_abi::HandlerResponse::json(
+                200,
+                json!({ "account": acct, "notes": notes["rows"] }),
+            )
         });
 
     // Seed dimedb account 1 with balance 300 via native db handle.
@@ -2048,9 +2151,19 @@ handler = "handlers/native.rs#summary"
 
     // 1. Python worker exercises `ctx.store.exec`, `with ctx.store.tx()` commit + rollback, `ctx.store.query`.
     let r1 = sim
-        .send("POST", "/py/notes", &[], Some(json!({ "id": 1, "body": "from-py" })))
+        .send(
+            "POST",
+            "/py/notes",
+            &[],
+            Some(json!({ "id": 1, "body": "from-py" })),
+        )
         .await;
-    assert_eq!(r1.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&r1.body));
+    assert_eq!(
+        r1.status.as_u16(),
+        201,
+        "body={}",
+        String::from_utf8_lossy(&r1.body)
+    );
     assert_eq!(
         parse_json(&r1.body)["rows"],
         json!([
@@ -2068,7 +2181,12 @@ handler = "handlers/native.rs#summary"
             Some(json!({ "account": 1, "amount": 100, "note_id": 2, "body": "mc-ok" })),
         )
         .await;
-    assert_eq!(r2.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&r2.body));
+    assert_eq!(
+        r2.status.as_u16(),
+        201,
+        "body={}",
+        String::from_utf8_lossy(&r2.body)
+    );
     assert_eq!(parse_json(&r2.body)["committed"], true);
 
     let r3 = sim
@@ -2079,7 +2197,12 @@ handler = "handlers/native.rs#summary"
             Some(json!({ "account": 1, "amount": 9999, "note_id": 3, "body": "mc-never" })),
         )
         .await;
-    assert_eq!(r3.status.as_u16(), 409, "body={}", String::from_utf8_lossy(&r3.body));
+    assert_eq!(
+        r3.status.as_u16(),
+        409,
+        "body={}",
+        String::from_utf8_lossy(&r3.body)
+    );
     assert_eq!(parse_json(&r3.body)["committed"], false);
 
     // 3. Tier 2 Native Rust handler observes exact combined state!
@@ -2244,7 +2367,12 @@ handler = "handlers/app.ts#listProjected"
 
     // Immediately query WITHOUT any new dimedb mutations -> both pre-existing accounts present!
     let list = sim.send("GET", "/projected", &[], None).await;
-    assert_eq!(list.status.as_u16(), 200, "body={}", String::from_utf8_lossy(&list.body));
+    assert_eq!(
+        list.status.as_u16(),
+        200,
+        "body={}",
+        String::from_utf8_lossy(&list.body)
+    );
     let rows = parse_json(&list.body)["rows"].as_array().unwrap().clone();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], 10);
@@ -2311,7 +2439,12 @@ export function createAccount(req: any, ctx: any) {
     // 1. Mutating `[store]` route using `ctx.store.tx` followed by `ctx.store.query`:
     //    shadow MUST see its own `tx` write and match live v1's response body!
     let r_item = sim
-        .send("POST", "/items", &[], Some(json!({ "id": 7, "label": "shared-tx" })))
+        .send(
+            "POST",
+            "/items",
+            &[],
+            Some(json!({ "id": 7, "label": "shared-tx" })),
+        )
         .await;
     assert_eq!(r_item.status.as_u16(), 201);
     assert_eq!(parse_json(&r_item.body)["saw_tx_row"], true);
@@ -2391,7 +2524,12 @@ export function delItem(req: any, ctx: any) {
     let mut rx = sim.engine.subscribe_store_changes();
 
     let r1 = sim
-        .send("POST", "/items", &[], Some(json!({ "id": 42, "label": "widget" })))
+        .send(
+            "POST",
+            "/items",
+            &[],
+            Some(json!({ "id": 42, "label": "widget" })),
+        )
         .await;
     assert_eq!(r1.status.as_u16(), 201);
 
@@ -2472,7 +2610,10 @@ export function getCounter(_req: any, ctx: any) {
     let src = MemSource::new(&[("bebox.toml", config), ("handlers/app.ts", ts)]);
     let sim = Arc::new(SimBox::start(&src, "bebox.toml", 4444).expect("SimBox start"));
 
-    assert_eq!(sim.send("POST", "/init", &[], None).await.status.as_u16(), 201);
+    assert_eq!(
+        sim.send("POST", "/init", &[], None).await.status.as_u16(),
+        201
+    );
 
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -2536,9 +2677,8 @@ handler = "handlers/app.ts#ok"
             .unwrap()
             .as_nanos()
     ));
-    let gen_rel =
-        bebox_core::generate_container_image(&rel_src, "bebox.toml", &out_rel, None)
-            .expect("generate relative store image");
+    let gen_rel = bebox_core::generate_container_image(&rel_src, "bebox.toml", &out_rel, None)
+        .expect("generate relative store image");
     assert_eq!(gen_rel.store_dir.as_deref(), Some("var/rodedb-store"));
     let df_rel = std::fs::read_to_string(&gen_rel.dockerfile_path).unwrap();
     assert!(
@@ -2588,9 +2728,8 @@ handler = "handlers/app.ts#ok"
             .unwrap()
             .as_nanos()
     ));
-    let gen_abs =
-        bebox_core::generate_container_image(&abs_src, "bebox.toml", &out_abs, None)
-            .expect("generate absolute store image");
+    let gen_abs = bebox_core::generate_container_image(&abs_src, "bebox.toml", &out_abs, None)
+        .expect("generate absolute store image");
     assert_eq!(gen_abs.store_dir.as_deref(), Some("/mnt/nvme/rodedb"));
     let df_abs = std::fs::read_to_string(&gen_abs.dockerfile_path).unwrap();
     assert!(
@@ -2732,7 +2871,9 @@ pub fn get_item(req: &HandlerRequest, host: &dyn BoxHost) -> HandlerResponse {
     let tier0_store_rs = std::fs::read_to_string(fused_dir.join("src/tier0_store.rs")).unwrap();
     assert!(tier0_store_rs.contains("pub struct GetItemRow"));
     assert!(tier0_store_rs.contains("pub note: Option<String>,"));
-    assert!(tier0_store_rs.contains("pub fn get_item(host: &dyn BoxHost, p1: i64) -> Result<Vec<GetItemRow>, String>"));
+    assert!(tier0_store_rs.contains(
+        "pub fn get_item(host: &dyn BoxHost, p1: i64) -> Result<Vec<GetItemRow>, String>"
+    ));
     assert!(tier0_store_rs.contains("pub fn insert_item(host: &dyn BoxHost, p1: i64, p2: &str, p3: &str, p4: i64) -> Result<u64, String>"));
 
     // Actually compile the synthesized crate with `cargo check` using the workspace target dir!
@@ -2855,7 +2996,9 @@ export function byCustomer(req: any, ctx: any) {
     )
     .expect("SimBox restart from crashed rodedb::SimDir");
 
-    let r1 = sim2.send("GET", "/orders/by-customer/alice", &[], None).await;
+    let r1 = sim2
+        .send("GET", "/orders/by-customer/alice", &[], None)
+        .await;
     assert_eq!(r1.status.as_u16(), 200);
     let rows1 = parse_json(&r1.body)["rows"].as_array().unwrap().clone();
     assert_eq!(
@@ -2896,10 +3039,16 @@ export function byCustomer(req: any, ctx: any) {
     )
     .expect("SimBox second restart after post-recovery write");
 
-    let r2 = sim3.send("GET", "/orders/by-customer/alice", &[], None).await;
+    let r2 = sim3
+        .send("GET", "/orders/by-customer/alice", &[], None)
+        .await;
     assert_eq!(r2.status.as_u16(), 200);
     let rows2 = parse_json(&r2.body)["rows"].as_array().unwrap().clone();
-    assert_eq!(rows2.len(), 3, "all 3 orders must survive second crash: {rows2:?}");
+    assert_eq!(
+        rows2.len(),
+        3,
+        "all 3 orders must survive second crash: {rows2:?}"
+    );
     assert_eq!(rows2[2]["id"], 3);
     assert_eq!(rows2[2]["total_cents"], 9900);
 }
@@ -2909,8 +3058,8 @@ export function byCustomer(req: any, ctx: any) {
 ///     search, surgical `ReadSetCache` hit, and atomic `ctx.multiCommit` checkout.
 #[tokio::test]
 async fn phase6_commerce_store_example_end_to_end() {
-    let example_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/commerce-store");
+    let example_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/commerce-store");
     let src = bebox_core::config::FsSource::new(&example_dir);
 
     let compiled = compile_project(&src, "bebox.toml").expect("compile commerce-store");
@@ -3020,12 +3169,20 @@ async fn phase6_commerce_store_example_end_to_end() {
             Some(json!({ "order_id": 501, "account_id": 1001, "product_id": 1 })),
         )
         .await;
-    assert_eq!(co.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&co.body));
+    assert_eq!(
+        co.status.as_u16(),
+        201,
+        "body={}",
+        String::from_utf8_lossy(&co.body)
+    );
     assert_eq!(parse_json(&co.body)["total_cents"], 1200);
 
     let orders = sim.send("GET", "/accounts/1001/orders", &auth, None).await;
     assert_eq!(orders.status.as_u16(), 200);
-    let orders_arr = parse_json(&orders.body)["orders"].as_array().unwrap().clone();
+    let orders_arr = parse_json(&orders.body)["orders"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(orders_arr.len(), 1);
     assert_eq!(orders_arr[0]["id"], 501);
     assert_eq!(orders_arr[0]["total_cents"], 1200);

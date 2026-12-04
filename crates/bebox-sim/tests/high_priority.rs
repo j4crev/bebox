@@ -96,7 +96,12 @@ respond = { status = 200, json = { ok = true } }
     );
     let sim_no_tok = SimBox::start(&no_tok_src, "bebox.toml", 1).expect("start");
     let empty_hdrs = http::HeaderMap::new();
-    assert!(sim_no_tok.engine.verify_admin_request(&empty_hdrs, loopback).is_ok());
+    assert!(
+        sim_no_tok
+            .engine
+            .verify_admin_request(&empty_hdrs, loopback)
+            .is_ok()
+    );
     let (status, _) = sim_no_tok
         .engine
         .verify_admin_request(&empty_hdrs, remote)
@@ -146,7 +151,12 @@ respond = { status = 200, json = { ok = true } }
         "authorization",
         "Bearer super-secret-admin-42".parse().unwrap(),
     );
-    assert!(sim_tok.engine.verify_admin_request(&good_hdrs, remote).is_ok());
+    assert!(
+        sim_tok
+            .engine
+            .verify_admin_request(&good_hdrs, remote)
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -167,8 +177,17 @@ async fn persisted_cartridge_survives_node_restart_via_system_db() {
     let outbound = Arc::clone(&sim1.outbound);
     drop(sim1);
 
-    let sim2 = SimBox::start_with_state(&src, "bebox.toml", 303, app_dir, sys_dir, None, clock, outbound)
-        .expect("restart");
+    let sim2 = SimBox::start_with_state(
+        &src,
+        "bebox.toml",
+        303,
+        app_dir,
+        sys_dir,
+        None,
+        clock,
+        outbound,
+    )
+    .expect("restart");
     assert_eq!(
         sim2.engine.active_version(),
         2,
@@ -346,9 +365,11 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
     // Revoke a key on the System Raft leader and verify EVERY node rejects it with 401.
     let sys_leader_eng = Arc::clone(&engines[sys_leader_idx]);
     tokio::task::spawn_blocking(move || {
-        sys_leader_eng
-            .system_db
-            .revoke_key("stolen-api-key", 1_700_000_000_000, "compromised in cluster test")
+        sys_leader_eng.system_db.revoke_key(
+            "stolen-api-key",
+            1_700_000_000_000,
+            "compromised in cluster test",
+        )
     })
     .await
     .unwrap()
@@ -407,7 +428,10 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
         assert!(
             Instant::now() < apply_deadline,
             "followers did not apply v2 over TCP Raft in time: versions={:?}",
-            engines.iter().map(|e| e.active_version()).collect::<Vec<_>>()
+            engines
+                .iter()
+                .map(|e| e.active_version())
+                .collect::<Vec<_>>()
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }

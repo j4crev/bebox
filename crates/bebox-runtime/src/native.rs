@@ -64,7 +64,9 @@ impl NativeHandlerRuntime {
                 .get(&key)
                 .or_else(|| guard.get(file))
                 .cloned()
-                .ok_or_else(|| format!("Tier 2 native handler `{key}` is not compiled into this binary"))?
+                .ok_or_else(|| {
+                    format!("Tier 2 native handler `{key}` is not compiled into this binary")
+                })?
         };
 
         let run = || catch_unwind(AssertUnwindSafe(|| (func)(req, host)));

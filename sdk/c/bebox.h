@@ -49,9 +49,12 @@ static uint32_t bebox_arena_off = 0;
 
 __attribute__((export_name("bebox_alloc")))
 uint32_t bebox_alloc(uint32_t len) {
+    if (len > BEBOX_ARENA_BYTES || bebox_arena_off > BEBOX_ARENA_BYTES - 7u) {
+        __builtin_trap();
+    }
     uint32_t aligned = (bebox_arena_off + 7u) & ~7u;
-    if (aligned + len > BEBOX_ARENA_BYTES) {
-        return 0;
+    if (len > BEBOX_ARENA_BYTES - aligned) {
+        __builtin_trap();
     }
     bebox_arena_off = aligned + len;
     return (uint32_t)(uintptr_t)&bebox_arena[aligned];
@@ -66,6 +69,9 @@ void bebox_reset(void) {
 __attribute__((export_name("bebox_alloc")))
 uint32_t bebox_alloc(uint32_t len) {
     void *p = malloc(len ? len : 1);
+    if (!p) {
+        __builtin_trap();
+    }
     return (uint32_t)(uintptr_t)p;
 }
 #endif

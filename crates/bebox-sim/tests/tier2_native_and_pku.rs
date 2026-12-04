@@ -89,8 +89,15 @@ async fn tier2_native_handler_read_set_cache_and_panic_containment() {
     );
 
     // 2. Read via Tier 2 Native Rust handler (zero IPC, zero Wasm/JS overhead, ReadSet cached!).
-    let r1 = sim.send("GET", "/accounts/1001/fast-audit", &auth, None).await;
-    assert_eq!(r1.status.as_u16(), 200, "body={}", String::from_utf8_lossy(&r1.body));
+    let r1 = sim
+        .send("GET", "/accounts/1001/fast-audit", &auth, None)
+        .await;
+    assert_eq!(
+        r1.status.as_u16(),
+        200,
+        "body={}",
+        String::from_utf8_lossy(&r1.body)
+    );
     let j1 = parse_json(&r1.body);
     assert_eq!(j1["tier"], "tier2-native-rust");
     assert_eq!(j1["balance"], 500);
@@ -104,7 +111,9 @@ async fn tier2_native_handler_read_set_cache_and_panic_containment() {
 
     // 3. Repeat GET hits cache; mutating account 1001 via TS surgically invalidates Tier 2 cache!
     sim.advance_ms(2_000);
-    let r1_hit = sim.send("GET", "/accounts/1001/fast-audit", &auth, None).await;
+    let r1_hit = sim
+        .send("GET", "/accounts/1001/fast-audit", &auth, None)
+        .await;
     assert!(r1_hit.steps.iter().any(|s| s.contains("Hit")));
 
     assert_eq!(
@@ -134,7 +143,9 @@ async fn tier2_native_handler_read_set_cache_and_panic_containment() {
     );
 
     // 5. Database & server survived the native panic with zero data loss and fresh invalidated read!
-    let r2 = sim.send("GET", "/accounts/1001/fast-audit", &auth, None).await;
+    let r2 = sim
+        .send("GET", "/accounts/1001/fast-audit", &auth, None)
+        .await;
     assert_eq!(r2.status.as_u16(), 200);
     assert!(r2.steps.iter().any(|s| s.contains("Miss")));
     let j2 = parse_json(&r2.body);
@@ -152,7 +163,9 @@ async fn pku_hardware_vault_locks_unlocks_trampoline_and_restores_on_panic() {
         "webhooks:authorization".to_string(),
         "Bearer hardware-protected-secret".to_string(),
     );
-    vault.store_secrets(&secrets).expect("store secrets in PKU vault");
+    vault
+        .store_secrets(&secrets)
+        .expect("store secrets in PKU vault");
 
     assert!(!vault.is_domain_locked_now());
 
@@ -223,7 +236,12 @@ async fn pku_hardware_vault_locks_unlocks_trampoline_and_restores_on_panic() {
         });
 
     let resp = sim
-        .send("GET", "/accounts/1/fast-audit", &[("x-api-key", "dev-key")], None)
+        .send(
+            "GET",
+            "/accounts/1/fast-audit",
+            &[("x-api-key", "dev-key")],
+            None,
+        )
         .await;
     assert_eq!(resp.status.as_u16(), 200);
     let body = parse_json(&resp.body);

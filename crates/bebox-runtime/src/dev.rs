@@ -37,7 +37,11 @@ pub struct DevReloader {
 }
 
 impl DevReloader {
-    pub fn new(root: impl Into<PathBuf>, config_file: impl Into<String>, engine: Arc<BeboxEngine>) -> Self {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        config_file: impl Into<String>,
+        engine: Arc<BeboxEngine>,
+    ) -> Self {
         let root = root.into();
         let last_snapshot = scan_project_files(&root);
         Self {
@@ -60,19 +64,17 @@ impl DevReloader {
         let source = FsSource::new(&self.root);
         let next_ver = self.engine.active_version() + 1;
         let now_ms = self.engine.clock.now_ms();
-        match pack_cartridge(&source, &self.config_file, next_ver, now_ms)
-            .and_then(|c| self.engine.apply_cartridge_op_checked(0, CartridgeOp::Deploy(c), true))
-        {
+        match pack_cartridge(&source, &self.config_file, next_ver, now_ms).and_then(|c| {
+            self.engine
+                .apply_cartridge_op_checked(0, CartridgeOp::Deploy(c), true)
+        }) {
             Ok(receipt) => ReloadOutcome::Reloaded(receipt),
             Err(e) => ReloadOutcome::Error(e),
         }
     }
 
     /// Spawns a background live-reload task on the Tokio runtime. Returns a stop handle.
-    pub fn spawn(
-        mut self,
-        interval: Duration,
-    ) -> Arc<AtomicBool> {
+    pub fn spawn(mut self, interval: Duration) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         tokio::spawn(async move {

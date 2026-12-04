@@ -3,14 +3,29 @@
 //! bundled assets inside `.cartridge` deploys, `boxc` standalone binaries, and `bebox-sim`.
 
 use std::collections::BTreeMap;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use bebox_core::config::ProjectSource;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use sha2::{Digest, Sha256};
-use unsworn_core::pipeline::{Body, Problem, Response as PipelineResponse, StaticRequest, problem_response};
+use unsworn_core::pipeline::{
+    Body, Problem, Response as PipelineResponse, StaticRequest, problem_response,
+};
 use unsworn_core::project::{Action, Project};
+
+const MAX_STATIC_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const SMALL_FILE_THRESHOLD: u64 = 2 * 1024 * 1024;
+
+enum ResolvedAsset {
+    InMemory(Bytes),
+    LargeDisk {
+        path: PathBuf,
+        len: usize,
+        etag: String,
+    },
+}
 
 /// Backing store for `static` route files on a [`crate::CartridgeSlot`].
 #[derive(Debug, Clone)]
@@ -74,7 +89,7 @@ impl StaticAssetSource {
         }
     }
 
-    fn read_file(&self, dir: &str, rel_file: &str) -> Option<Bytes> {
+    fn resolve_asset(&self, dir: &str, rel_file: &str) -> Option<ResolvedAsset> {
         let clean_dir = sanitize_subpath(dir)?;
         let clean_rel = sanitize_subpath(rel_file)?;
         if clean_rel.is_empty() {
@@ -87,17 +102,46 @@ impl StaticAssetSource {
                 // Prevent symlink escape outside the declared static directory.
                 let canon_base = base_dir.canonicalize().ok()?;
                 let canon_target = target.canonicalize().ok()?;
-                if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+                if !canon_target.starts_with(&canon_base) {
                     return None;
                 }
-                std::fs::read(&canon_target).ok().map(Bytes::from)
+                let meta = std::fs::metadata(&canon_target).ok()?;
+                if !meta.is_file() || meta.len() > MAX_STATIC_FILE_BYTES {
+                    return None;
+                }
+                if meta.len() <= SMALL_FILE_THRESHOLD {
+                    let bytes = std::fs::read(&canon_target).ok()?;
+                    Some(ResolvedAsset::InMemory(Bytes::from(bytes)))
+                } else {
+                    let len = usize::try_from(meta.len()).ok()?;
+                    let mtime_ns = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let etag = format!("W/\"{:x}-{:x}\"", len, mtime_ns);
+                    Some(ResolvedAsset::LargeDisk {
+                        path: canon_target,
+                        len,
+                        etag,
+                    })
+                }
             }
             Self::Bundled(map) => {
                 let key = join_key(&clean_dir, &clean_rel);
-                map.get(&key).cloned()
+                map.get(&key).cloned().map(ResolvedAsset::InMemory)
             }
         }
     }
+}
+
+fn read_disk_slice(path: &Path, start: usize, len: usize) -> Option<Bytes> {
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(start as u64)).ok()?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).ok()?;
+    Some(Bytes::from(buf))
 }
 
 /// Serves a `StaticRequest` against `assets` with MIME detection, strong SHA-256 `ETag`,
@@ -128,28 +172,32 @@ pub fn serve_static_asset(
     }
 
     let resolved = assets
-        .read_file(&req.dir, &candidate)
-        .map(|bytes| (candidate, bytes))
+        .resolve_asset(&req.dir, &candidate)
+        .map(|asset| (candidate, asset))
         .or_else(|| {
             let fallback = req.spa_fallback.as_ref()?;
-            let bytes = assets.read_file(&req.dir, fallback)?;
-            Some((fallback.clone(), bytes))
+            let asset = assets.resolve_asset(&req.dir, fallback)?;
+            Some((fallback.clone(), asset))
         });
 
-    let Some((served_path, full_bytes)) = resolved else {
+    let Some((served_path, asset)) = resolved else {
         return problem_response(Problem::new(
             StatusCode::NOT_FOUND,
             format!("/{} not found", req.rest),
         ));
     };
 
-    let etag = compute_etag(&full_bytes);
+    let (etag, total_len) = match &asset {
+        ResolvedAsset::InMemory(b) => (compute_etag(b), b.len()),
+        ResolvedAsset::LargeDisk { len, etag, .. } => (etag.clone(), *len),
+    };
     let content_type = guess_mime(&served_path);
 
     if if_none_match_matches(&req.headers, &etag) {
         let mut builder = http::Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, &etag);
+            .header(header::ETAG, &etag)
+            .header("x-content-type-options", "nosniff");
         if let Some(ref cc) = req.cache_control
             && let Ok(v) = HeaderValue::from_str(cc)
         {
@@ -158,7 +206,6 @@ pub fn serve_static_asset(
         return builder.body(Body::Empty).unwrap();
     }
 
-    let total_len = full_bytes.len();
     let is_head = req.method == "HEAD";
 
     // Handle single-range byte requests (`Range: bytes=start-end`) honoring `If-Range`.
@@ -174,6 +221,22 @@ pub fn serve_static_asset(
         return match parsed {
             Ok((start, end)) => {
                 let slice_len = end - start + 1;
+                let body = if is_head {
+                    Body::Empty
+                } else {
+                    match &asset {
+                        ResolvedAsset::InMemory(b) => Body::Bytes(b.slice(start..=end)),
+                        ResolvedAsset::LargeDisk { path, .. } => {
+                            let Some(chunk) = read_disk_slice(path, start, slice_len) else {
+                                return problem_response(Problem::new(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "failed reading static asset range",
+                                ));
+                            };
+                            Body::Bytes(chunk)
+                        }
+                    }
+                };
                 let mut builder = http::Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
                     .header(header::CONTENT_TYPE, content_type)
@@ -183,17 +246,13 @@ pub fn serve_static_asset(
                         format!("bytes {start}-{end}/{total_len}"),
                     )
                     .header(header::ACCEPT_RANGES, "bytes")
-                    .header(header::ETAG, &etag);
+                    .header(header::ETAG, &etag)
+                    .header("x-content-type-options", "nosniff");
                 if let Some(ref cc) = req.cache_control
                     && let Ok(v) = HeaderValue::from_str(cc)
                 {
                     builder = builder.header(header::CACHE_CONTROL, v);
                 }
-                let body = if is_head {
-                    Body::Empty
-                } else {
-                    Body::Bytes(full_bytes.slice(start..=end))
-                };
                 builder.body(body).unwrap()
             }
             Err(()) => http::Response::builder()
@@ -204,12 +263,37 @@ pub fn serve_static_asset(
         };
     }
 
+    let body = if is_head || total_len == 0 {
+        Body::Empty
+    } else {
+        match asset {
+            ResolvedAsset::InMemory(b) => Body::Bytes(b),
+            ResolvedAsset::LargeDisk { path, len, .. } => {
+                const MAX_FULL_GET_BYTES: usize = 64 * 1024 * 1024;
+                if len > MAX_FULL_GET_BYTES {
+                    return problem_response(Problem::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "static file exceeds 64 MiB single-GET limit; use HTTP Range requests",
+                    ));
+                }
+                let Some(bytes) = read_disk_slice(&path, 0, len) else {
+                    return problem_response(Problem::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "failed reading static asset",
+                    ));
+                };
+                Body::Bytes(bytes)
+            }
+        }
+    };
+
     let mut builder = http::Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, total_len.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ETAG, &etag);
+        .header(header::ETAG, &etag)
+        .header("x-content-type-options", "nosniff");
 
     if let Some(ref cc) = req.cache_control
         && let Ok(v) = HeaderValue::from_str(cc)
@@ -217,11 +301,6 @@ pub fn serve_static_asset(
         builder = builder.header(header::CACHE_CONTROL, v);
     }
 
-    let body = if is_head || full_bytes.is_empty() {
-        Body::Empty
-    } else {
-        Body::Bytes(full_bytes)
-    };
     builder.body(body).unwrap()
 }
 
@@ -334,11 +413,7 @@ fn parse_byte_range(raw: &str, total: usize) -> Option<Result<(usize, usize), ()
 }
 
 fn guess_mime(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",

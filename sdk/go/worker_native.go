@@ -23,7 +23,9 @@ type incomingMsg struct {
 func ServeWorker() error {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	enc := json.NewEncoder(os.Stdout)
+	ipcOut := os.Stdout
+	os.Stdout = os.Stderr
+	enc := json.NewEncoder(ipcOut)
 
 	nativeCaller := func(op string, arg any) (json.RawMessage, error) {
 		if err := enc.Encode(map[string]any{

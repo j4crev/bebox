@@ -249,12 +249,7 @@ pub struct OutboundResponse {
 /// deterministic simulator (`bebox-sim`) run the exact same handler bytecode.
 pub trait BoxHost: Send + Sync {
     fn db_get(&self, table: &str, key: &Value) -> Result<Option<Value>, String>;
-    fn db_list(
-        &self,
-        table: &str,
-        after: Option<&Value>,
-        limit: usize,
-    ) -> Result<Value, String>;
+    fn db_list(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String>;
     fn db_find(
         &self,
         table: &str,
@@ -262,12 +257,7 @@ pub trait BoxHost: Send + Sync {
         value: &Value,
         limit: usize,
     ) -> Result<Value, String>;
-    fn db_call(
-        &self,
-        command: &str,
-        request_id: u128,
-        args: &Value,
-    ) -> Result<Value, String>;
+    fn db_call(&self, command: &str, request_id: u128, args: &Value) -> Result<Value, String>;
     fn db_lookup(&self, request_id: u128) -> Result<Value, String>;
 
     // --- General-purpose `[store]` (`rodedb`) capabilities ---
@@ -374,7 +364,8 @@ const CARTRIDGE_OP_MAGIC: &[u8; 8] = b"BEBOXOP1";
 impl CartridgeOp {
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::from(&CARTRIDGE_OP_MAGIC[..]);
-        let json = serde_json::to_vec(self).map_err(|e| format!("cartridge op encode failed: {e}"))?;
+        let json =
+            serde_json::to_vec(self).map_err(|e| format!("cartridge op encode failed: {e}"))?;
         out.extend_from_slice(&json);
         Ok(out)
     }
@@ -540,8 +531,8 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
             host.multi_commit(db_command, request_id, &db_args, store_sql, &store_params)
         }
         "fetch" => {
-            let req: OutboundRequest =
-                serde_json::from_value(arg.clone()).map_err(|e| format!("invalid fetch arg: {e}"))?;
+            let req: OutboundRequest = serde_json::from_value(arg.clone())
+                .map_err(|e| format!("invalid fetch arg: {e}"))?;
             let resp = host.fetch(req)?;
             serde_json::to_value(resp).map_err(|e| e.to_string())
         }

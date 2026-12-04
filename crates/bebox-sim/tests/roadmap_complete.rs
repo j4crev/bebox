@@ -7,9 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bebox_core::config::{FsSource, MemorySource, TlsConfig};
 use bebox_core::{BuildOptimizers, generate_native_crate};
 use bebox_runtime::engine::NoopOutbound;
-use bebox_runtime::{
-    BeboxEngine, DevReloader, ReloadOutcome, SystemClock, SystemRng, TlsRuntime,
-};
+use bebox_runtime::{BeboxEngine, DevReloader, ReloadOutcome, SystemClock, SystemRng, TlsRuntime};
 use bebox_sim::SimBox;
 use bytes::Buf;
 use serde_json::Value;
@@ -126,7 +124,12 @@ handler = "workers/ml_worker.py#crash_once"
             Some(serde_json::json!({"account": 77, "balance": 900})),
         )
         .await;
-    assert_eq!(c.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&c.body));
+    assert_eq!(
+        c.status.as_u16(),
+        201,
+        "body={}",
+        String::from_utf8_lossy(&c.body)
+    );
     let cj = parse_json(&c.body);
     assert_eq!(cj["db"]["outcome"], "done");
     assert_eq!(cj["score"]["risk"], "low");
@@ -137,12 +140,19 @@ handler = "workers/ml_worker.py#crash_once"
     let g1j = parse_json(&g1.body);
     assert_eq!(g1j["balance"], 900);
     let first_pid = g1j["pid"].as_i64().unwrap();
-    assert!(!g1.read_set.rows.is_empty(), "Tier 3 Python worker db.get must populate ReadSet!");
+    assert!(
+        !g1.read_set.rows.is_empty(),
+        "Tier 3 Python worker db.get must populate ReadSet!"
+    );
 
     // 3. Mutate account 77 directly in `dimedb` -> ReadSet cache invalidates automatically!
     let db = sim.engine.db.as_ref().unwrap();
     let deb = db
-        .call_json("Debit", 9999, &serde_json::json!({"account": 77, "amount": 150}))
+        .call_json(
+            "Debit",
+            9999,
+            &serde_json::json!({"account": 77, "amount": 150}),
+        )
         .unwrap();
     assert_eq!(deb["outcome"], "done");
     // Give the change-feed thread a brief moment to invalidate the cache.
@@ -162,7 +172,11 @@ handler = "workers/ml_worker.py#crash_once"
 
     // Clear cache by mutating again so the next GET actually invokes the respawned Python worker!
     let _ = db
-        .call_json("Debit", 10000, &serde_json::json!({"account": 77, "amount": 50}))
+        .call_json(
+            "Debit",
+            10000,
+            &serde_json::json!({"account": 77, "amount": 50}),
+        )
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
@@ -316,9 +330,19 @@ handler = "handlers/go_handler.wasm#get"
                 Some(serde_json::json!({"account": 55, "balance": 1234})),
             )
             .await;
-        assert_eq!(c.status.as_u16(), 201, "body={}", String::from_utf8_lossy(&c.body));
+        assert_eq!(
+            c.status.as_u16(),
+            201,
+            "body={}",
+            String::from_utf8_lossy(&c.body)
+        );
         let g = sim.send("GET", "/go/accounts/55", &[], None).await;
-        assert_eq!(g.status.as_u16(), 200, "body={}", String::from_utf8_lossy(&g.body));
+        assert_eq!(
+            g.status.as_u16(),
+            200,
+            "body={}",
+            String::from_utf8_lossy(&g.body)
+        );
         assert_eq!(parse_json(&g.body)["balance"], 1234);
         assert_eq!(parse_json(&g.body)["lang"], "go-wasip1");
         outputs.push((c.body, g.body));
@@ -333,7 +357,8 @@ handler = "handlers/go_handler.wasm#get"
 
 #[test]
 fn tier0_boxc_synthesizes_and_compiles_native_rust_dimedb_engine() {
-    let example_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyglot-wallet");
+    let example_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/polyglot-wallet");
     let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let src = FsSource::new(&example_dir);
     let build_dir = unique_tmp_dir("bebox-tier0-boxc");
@@ -541,7 +566,9 @@ respond = { status = 200, json = { ok = true, transport = "http3" } }
     // 4. Connect a real `quinn` + `h3` HTTP/3 client over UDP and send `GET /health`!
     let mut roots = rustls::RootCertStore::empty();
     roots
-        .add(rustls::pki_types::CertificateDer::from(tls_live.cert_der.clone()))
+        .add(rustls::pki_types::CertificateDer::from(
+            tls_live.cert_der.clone(),
+        ))
         .unwrap();
     let mut client_tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)

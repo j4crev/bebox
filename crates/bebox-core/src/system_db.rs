@@ -36,6 +36,19 @@ pub struct StoredHttpRow {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub stored_at_ms: u64,
+    pub req_body_hash: Vec<u8>,
+}
+
+const MAX_SYSTEM_ROWS: usize = 16_384;
+
+/// Unambiguous length-prefixed composite key encoder (immune to NUL/delimiter injection).
+pub fn encode_composite_key(parts: &[&str]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(parts.iter().map(|p| p.len() + 6).sum());
+    for part in parts {
+        let _ = write!(out, "{}:{part};", part.len());
+    }
+    out
 }
 
 /// Revoked API key or token record.
@@ -79,15 +92,9 @@ pub enum SystemCommand {
         at_ms: u64,
     },
     #[dimedb(tag = 2)]
-    PutIdempotent {
-        key: String,
-        row: StoredHttpRow,
-    },
+    PutIdempotent { key: String, row: StoredHttpRow },
     #[dimedb(tag = 3)]
-    PutJournal {
-        key: String,
-        value: Vec<u8>,
-    },
+    PutJournal { key: String, value: Vec<u8> },
     #[dimedb(tag = 4)]
     RevokeKey {
         key: String,
@@ -95,14 +102,9 @@ pub enum SystemCommand {
         reason: String,
     },
     #[dimedb(tag = 5)]
-    UnrevokeKey {
-        key: String,
-    },
+    UnrevokeKey { key: String },
     #[dimedb(tag = 6)]
-    PinWorkflowVersion {
-        request_id: String,
-        version: u64,
-    },
+    PinWorkflowVersion { request_id: String, version: u64 },
     #[dimedb(tag = 7)]
     StoreCartridge {
         version: u64,
@@ -110,9 +112,7 @@ pub enum SystemCommand {
         activate: bool,
     },
     #[dimedb(tag = 8)]
-    ActivateCartridge {
-        version: u64,
-    },
+    ActivateCartridge { version: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -152,13 +152,17 @@ impl Program for SystemProgram {
             } => {
                 let cap_milli = u64::from(*requests).saturating_mul(1_000);
                 let per = (*per_ms).max(1);
-                let prev = state.rate_limits.get(key).copied().unwrap_or(RateBucketRow {
-                    tokens_milli: cap_milli,
-                    last_ms: *at_ms,
-                });
+                let prev = state
+                    .rate_limits
+                    .get(key)
+                    .copied()
+                    .unwrap_or(RateBucketRow {
+                        tokens_milli: cap_milli,
+                        last_ms: *at_ms,
+                    });
                 let elapsed = at_ms.saturating_sub(prev.last_ms);
-                let refill = ((elapsed as u128).saturating_mul(cap_milli as u128) / (per as u128))
-                    as u64;
+                let refill =
+                    ((elapsed as u128).saturating_mul(cap_milli as u128) / (per as u128)) as u64;
                 let mut tokens = prev.tokens_milli.saturating_add(refill).min(cap_milli);
 
                 let wait_ms = if tokens >= 1_000 {
@@ -166,7 +170,8 @@ impl Program for SystemProgram {
                     0
                 } else {
                     let deficit = 1_000 - tokens;
-                    let w = ((deficit as u128).saturating_mul(per as u128)
+                    let w = ((deficit as u128)
+                        .saturating_mul(per as u128)
                         .saturating_add(cap_milli.max(1) as u128 - 1)
                         / (cap_milli.max(1) as u128)) as u64;
                     w.max(1)
@@ -176,33 +181,42 @@ impl Program for SystemProgram {
                     tokens_milli: tokens,
                     last_ms: *at_ms,
                 };
-                Verdict::Accept(
-                    vec![
-                        meta_write,
-                        SystemWrite::RateLimits(Row::Put(key.clone(), row)),
-                    ],
-                    SystemReply::RateLimit { wait_ms },
-                )
+                let mut writes = vec![meta_write];
+                if !state.rate_limits.contains_key(key)
+                    && state.rate_limits.len() >= MAX_SYSTEM_ROWS
+                    && let Some((evict_k, _)) =
+                        state.rate_limits.iter().min_by_key(|(_, v)| v.last_ms)
+                {
+                    writes.push(SystemWrite::RateLimits(Row::Delete(evict_k.clone())));
+                }
+                writes.push(SystemWrite::RateLimits(Row::Put(key.clone(), row)));
+                Verdict::Accept(writes, SystemReply::RateLimit { wait_ms })
             }
             SystemCommand::PutIdempotent { key, row } => {
                 if state.idempotency.get(key).is_some() {
                     return Verdict::Accept(vec![meta_write], SystemReply::AlreadyStored);
                 }
-                Verdict::Accept(
-                    vec![
-                        meta_write,
-                        SystemWrite::Idempotency(Row::Put(key.clone(), row.clone())),
-                    ],
-                    SystemReply::Ok,
-                )
+                let mut writes = vec![meta_write];
+                if state.idempotency.len() >= MAX_SYSTEM_ROWS
+                    && let Some((evict_k, _)) =
+                        state.idempotency.iter().min_by_key(|(_, v)| v.stored_at_ms)
+                {
+                    writes.push(SystemWrite::Idempotency(Row::Delete(evict_k.clone())));
+                }
+                writes.push(SystemWrite::Idempotency(Row::Put(key.clone(), row.clone())));
+                Verdict::Accept(writes, SystemReply::Ok)
             }
-            SystemCommand::PutJournal { key, value } => Verdict::Accept(
-                vec![
-                    meta_write,
-                    SystemWrite::Journal(Row::Put(key.clone(), value.clone())),
-                ],
-                SystemReply::Ok,
-            ),
+            SystemCommand::PutJournal { key, value } => {
+                let mut writes = vec![meta_write];
+                if !state.journal.contains_key(key)
+                    && state.journal.len() >= MAX_SYSTEM_ROWS
+                    && let Some((evict_k, _)) = state.journal.iter().next()
+                {
+                    writes.push(SystemWrite::Journal(Row::Delete(evict_k.clone())));
+                }
+                writes.push(SystemWrite::Journal(Row::Put(key.clone(), value.clone())));
+                Verdict::Accept(writes, SystemReply::Ok)
+            }
             SystemCommand::RevokeKey { key, at_ms, reason } => Verdict::Accept(
                 vec![
                     meta_write,
@@ -227,13 +241,17 @@ impl Program for SystemProgram {
                 if let Some(&existing) = state.workflow_versions.get(request_id) {
                     return Verdict::Accept(vec![meta_write], SystemReply::PinnedVersion(existing));
                 }
-                Verdict::Accept(
-                    vec![
-                        meta_write,
-                        SystemWrite::WorkflowVersions(Row::Put(request_id.clone(), *version)),
-                    ],
-                    SystemReply::PinnedVersion(*version),
-                )
+                let mut writes = vec![meta_write];
+                if state.workflow_versions.len() >= MAX_SYSTEM_ROWS
+                    && let Some((evict_k, _)) = state.workflow_versions.iter().next()
+                {
+                    writes.push(SystemWrite::WorkflowVersions(Row::Delete(evict_k.clone())));
+                }
+                writes.push(SystemWrite::WorkflowVersions(Row::Put(
+                    request_id.clone(),
+                    *version,
+                )));
+                Verdict::Accept(writes, SystemReply::PinnedVersion(*version))
             }
             SystemCommand::StoreCartridge {
                 version,
@@ -295,12 +313,8 @@ impl SystemDb {
         opts.log_size = 4 << 20; // compact 4 MiB WAL segments for system metadata
         opts.abort_on_writer_panic = true;
         let engine = Engine::<SystemProgram>::start(dir, opts).map_err(|e| e.to_string())?;
-        let (recovered_seq, has_revoked) = engine.read(|s| {
-            (
-                s.meta.get(&()).copied().unwrap_or(0),
-                !s.revoked.is_empty(),
-            )
-        });
+        let (recovered_seq, has_revoked) =
+            engine.read(|s| (s.meta.get(&()).copied().unwrap_or(0), !s.revoked.is_empty()));
         Ok(Arc::new(Self {
             backend: SystemBackend::Local(engine),
             node_id: 0,
@@ -368,10 +382,38 @@ impl SystemDb {
         }
     }
 
+    /// Wait-free principal-scoped lookup for a previously committed HTTP `Idempotency-Key` response.
+    pub fn get_idempotent_scoped(
+        &self,
+        scope: &str,
+        method: &str,
+        path: &str,
+        key: &str,
+    ) -> Option<StoredHttpRow> {
+        let composite = encode_composite_key(&[scope, method, path, key]);
+        self.read_state(|s| s.idempotency.get(&composite).cloned())
+    }
+
     /// Wait-free lookup for a previously committed HTTP `Idempotency-Key` response.
     pub fn get_idempotent(&self, method: &str, path: &str, key: &str) -> Option<StoredHttpRow> {
-        let composite = format!("{method}\0{path}\0{key}");
-        self.read_state(|s| s.idempotency.get(&composite).cloned())
+        self.get_idempotent_scoped("default", method, path, key)
+    }
+
+    /// Durably stores a principal-scoped HTTP response for router-level `Idempotency-Key` short-circuiting.
+    pub fn put_idempotent_scoped(
+        &self,
+        scope: &str,
+        method: &str,
+        path: &str,
+        key: &str,
+        row: StoredHttpRow,
+    ) -> Result<(), String> {
+        let composite = encode_composite_key(&[scope, method, path, key]);
+        self.call_cmd(SystemCommand::PutIdempotent {
+            key: composite,
+            row,
+        })?;
+        Ok(())
     }
 
     /// Durably stores an HTTP response for router-level `Idempotency-Key` short-circuiting.
@@ -382,24 +424,24 @@ impl SystemDb {
         key: &str,
         row: StoredHttpRow,
     ) -> Result<(), String> {
-        let composite = format!("{method}\0{path}\0{key}");
-        self.call_cmd(SystemCommand::PutIdempotent {
-            key: composite,
-            row,
-        })?;
-        Ok(())
+        self.put_idempotent_scoped("default", method, path, key, row)
     }
 
     /// Wait-free lookup of a durable execution step journal entry.
     pub fn journal_get(&self, request_id: &str, step_key: &str) -> Option<Value> {
-        let composite = format!("{request_id}\0{step_key}");
+        let composite = encode_composite_key(&[request_id, step_key]);
         let bytes = self.read_state(|s| s.journal.get(&composite).cloned())?;
         serde_json::from_slice(&bytes).ok()
     }
 
     /// Durably writes a completed execution step to the `SystemDb` WAL.
-    pub fn journal_put(&self, request_id: &str, step_key: &str, value: &Value) -> Result<(), String> {
-        let composite = format!("{request_id}\0{step_key}");
+    pub fn journal_put(
+        &self,
+        request_id: &str,
+        step_key: &str,
+        value: &Value,
+    ) -> Result<(), String> {
+        let composite = encode_composite_key(&[request_id, step_key]);
         let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         self.call_cmd(SystemCommand::PutJournal {
             key: composite,
@@ -426,7 +468,12 @@ impl SystemDb {
     }
 
     /// Durably revokes an API key or token identifier (takes effect immediately across the box).
-    pub fn revoke_key(&self, key: &str, at_ms: u64, reason: impl Into<String>) -> Result<(), String> {
+    pub fn revoke_key(
+        &self,
+        key: &str,
+        at_ms: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), String> {
         self.local_has_revocations.store(true, Ordering::Release);
         self.call_cmd(SystemCommand::RevokeKey {
             key: key.to_string(),
@@ -445,12 +492,38 @@ impl SystemDb {
         match &self.backend {
             SystemBackend::Local(engine) => {
                 let any_left = engine.read(|s| !s.revoked.is_empty());
-                self.local_has_revocations.store(any_left, Ordering::Release);
+                self.local_has_revocations
+                    .store(any_left, Ordering::Release);
             }
             #[cfg(feature = "cluster")]
             SystemBackend::Cluster(_) => {}
         }
         Ok(())
+    }
+
+    /// Wait-free lookup of the Cartridge version pinned to a scoped workflow key.
+    pub fn get_workflow_version_scoped(
+        &self,
+        scope: &str,
+        method: &str,
+        path: &str,
+        key: &str,
+    ) -> Option<u64> {
+        let composite = encode_composite_key(&[scope, method, path, key]);
+        self.read_state(|s| s.workflow_versions.get(&composite).copied())
+    }
+
+    /// Durably pins `(scope, method, path, key)` to `version` if not already pinned.
+    pub fn pin_workflow_version_scoped(
+        &self,
+        scope: &str,
+        method: &str,
+        path: &str,
+        key: &str,
+        version: u64,
+    ) -> Result<u64, String> {
+        let composite = encode_composite_key(&[scope, method, path, key]);
+        self.pin_workflow_version(&composite, version)
     }
 
     /// Wait-free lookup of the Cartridge version pinned to `request_id`.

@@ -168,8 +168,8 @@ impl HyperOutbound {
     /// Creates an HTTP + HTTPS outbound client trusting Mozilla's `webpki-roots`
     /// (plus `BEBOX_CA_CERT` if set in the environment).
     pub fn new(handle: tokio::runtime::Handle) -> Self {
-        let client = build_https_client(&[], false)
-            .expect("failed to initialize hyper-rustls HTTPS client");
+        let client =
+            build_https_client(&[], false).expect("failed to initialize hyper-rustls HTTPS client");
         Self { client, handle }
     }
 
@@ -197,6 +197,87 @@ impl HyperOutbound {
     }
 }
 
+pub fn validate_outbound_target_and_headers(
+    service_url: &str,
+    injected_headers: &BTreeMap<String, String>,
+    req: &OutboundRequest,
+) -> Result<(http::Uri, http::HeaderMap), String> {
+    let base = service_url.trim_end_matches('/');
+    let base_uri: http::Uri = base
+        .parse()
+        .map_err(|e| format!("invalid outbound service base URL `{service_url}`: {e}"))?;
+    let raw_path = req.path.as_str();
+    if raw_path.starts_with("//")
+        || raw_path.contains('\\')
+        || raw_path.contains('#')
+        || raw_path.chars().any(|c| c.is_control())
+    {
+        return Err(format!("unsafe outbound request path `{raw_path}`"));
+    }
+    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    for seg in path_only.split('/') {
+        if seg == ".." || seg.eq_ignore_ascii_case("%2e%2e") {
+            return Err(format!(
+                "path traversal `..` is forbidden in outbound path `{raw_path}`"
+            ));
+        }
+    }
+    let path = if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        format!("/{raw_path}")
+    };
+    let full_url = format!("{base}{path}");
+    let full_uri: http::Uri = full_url
+        .parse()
+        .map_err(|e| format!("invalid outbound URL `{full_url}`: {e}"))?;
+    if full_uri.scheme() != base_uri.scheme() || full_uri.authority() != base_uri.authority() {
+        return Err(format!(
+            "outbound path `{raw_path}` attempted to redirect authority away from `{base}`"
+        ));
+    }
+
+    let mut hdrs = http::HeaderMap::new();
+    for (k, v) in &req.headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+        ) {
+            continue;
+        }
+        if injected_headers
+            .keys()
+            .any(|ik| ik.eq_ignore_ascii_case(&lower))
+        {
+            continue;
+        }
+        let hn = http::header::HeaderName::from_bytes(lower.as_bytes())
+            .map_err(|e| format!("invalid outbound header name `{k}`: {e}"))?;
+        let hv = http::HeaderValue::from_str(v)
+            .map_err(|e| format!("invalid outbound header value for `{k}`: {e}"))?;
+        hdrs.insert(hn, hv);
+    }
+    // Host-injected PKU credentials unconditionally overwrite via `insert`!
+    for (k, v) in injected_headers {
+        let hn = http::header::HeaderName::from_bytes(k.trim().as_bytes())
+            .map_err(|e| format!("invalid injected header name `{k}`: {e}"))?;
+        let hv = http::HeaderValue::from_str(v)
+            .map_err(|e| format!("invalid injected header value for `{k}`: {e}"))?;
+        hdrs.insert(hn, hv);
+    }
+    Ok((full_uri, hdrs))
+}
+
 impl OutboundExecutor for HyperOutbound {
     fn execute(
         &self,
@@ -204,68 +285,89 @@ impl OutboundExecutor for HyperOutbound {
         injected_headers: &BTreeMap<String, String>,
         req: &OutboundRequest,
     ) -> Result<OutboundResponse, String> {
-        let base = service_url.trim_end_matches('/');
-        let path = if req.path.starts_with('/') {
-            req.path.clone()
-        } else {
-            format!("/{}", req.path)
-        };
-        let full_url = format!("{base}{path}");
+        self.execute_with_limits(
+            service_url,
+            injected_headers,
+            req,
+            Duration::from_secs(30),
+            16 * 1024 * 1024,
+        )
+    }
+
+    fn execute_with_limits(
+        &self,
+        service_url: &str,
+        injected_headers: &BTreeMap<String, String>,
+        req: &OutboundRequest,
+        timeout: Duration,
+        max_response: usize,
+    ) -> Result<OutboundResponse, String> {
+        let (full_uri, mut hdrs) =
+            validate_outbound_target_and_headers(service_url, injected_headers, req)?;
+        let full_url = full_uri.to_string();
         let method = Method::from_bytes(req.method.as_bytes())
             .map_err(|e| format!("invalid outbound HTTP method `{}`: {e}", req.method))?;
 
-        let mut builder = http::Request::builder().method(method).uri(&full_url);
-        for (k, v) in &req.headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-        // Host-injected credentials always override handler-supplied headers.
-        for (k, v) in injected_headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-
         let body_bytes = match &req.body {
             Some(v) if !v.is_null() => {
-                builder = builder.header("content-type", "application/json");
+                if !hdrs.contains_key(http::header::CONTENT_TYPE) {
+                    hdrs.insert(
+                        http::header::CONTENT_TYPE,
+                        http::HeaderValue::from_static("application/json"),
+                    );
+                }
                 Bytes::from(serde_json::to_vec(v).map_err(|e| e.to_string())?)
             }
             _ => Bytes::new(),
         };
 
-        let http_req = builder
+        let mut http_req = http::Request::builder()
+            .method(method)
+            .uri(full_uri)
             .body(Full::new(body_bytes))
             .map_err(|e| format!("failed to build outbound request: {e}"))?;
+        *http_req.headers_mut() = hdrs;
 
         let client = self.client.clone();
         let handle = self.handle.clone();
+        let cap = max_response.max(1024);
+        let dur = timeout.max(Duration::from_millis(50));
         let fut = async move {
-            let resp = client
-                .request(http_req)
-                .await
-                .map_err(|e| format!("outbound HTTP call to `{full_url}` failed: {e}"))?;
-            let status = resp.status().as_u16();
-            let mut headers = BTreeMap::new();
-            for (k, v) in resp.headers() {
-                if let Ok(s) = v.to_str() {
-                    headers.insert(k.as_str().to_string(), s.to_string());
+            let call = async {
+                let resp = client
+                    .request(http_req)
+                    .await
+                    .map_err(|e| format!("outbound HTTP call to `{full_url}` failed: {e}"))?;
+                let status = resp.status().as_u16();
+                let mut headers = BTreeMap::new();
+                for (k, v) in resp.headers() {
+                    if let Ok(s) = v.to_str() {
+                        headers.insert(k.as_str().to_string(), s.to_string());
+                    }
                 }
-            }
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| format!("failed reading outbound response body: {e}"))?
-                .to_bytes();
-            let body = if bytes.is_empty() {
-                Value::Null
-            } else {
-                serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).to_string()))
+                let bytes = Limited::new(resp.into_body(), cap)
+                    .collect()
+                    .await
+                    .map_err(|e| {
+                        format!("failed reading outbound response body (max {cap} bytes): {e}")
+                    })?
+                    .to_bytes();
+                let body = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                        Value::String(String::from_utf8_lossy(&bytes).to_string())
+                    })
+                };
+                Ok(OutboundResponse {
+                    status,
+                    headers,
+                    body,
+                })
             };
-            Ok(OutboundResponse {
-                status,
-                headers,
-                body,
-            })
+            tokio::time::timeout(dur, call)
+                .await
+                .map_err(|_| format!("outbound HTTP call to `{full_url}` timed out"))?
         };
 
         if let Ok(cur) = tokio::runtime::Handle::try_current() {
@@ -319,7 +421,7 @@ impl OutboundExecutor for HyperOutbound {
                     .await
                     .map_err(|e| e.to_string())?;
                 let (parts, body) = resp.into_parts();
-                let bytes = body
+                let bytes = Limited::new(body, 64 * 1024 * 1024)
                     .collect()
                     .await
                     .map_err(|e| format!("failed reading upstream response body: {e}"))?

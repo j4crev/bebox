@@ -128,41 +128,29 @@ impl WasmHandlerRuntime {
         }
     }
 
-    /// Registers a `.wasm` bytecode module or AOT-precompiled `BEBOXCW1` blob,
-    /// pre-linking all WASI and `bebox` host imports once via [`InstancePre`].
+    /// Registers a portable `.wasm` bytecode module, pre-linking all WASI and `bebox`
+    /// host imports once via [`InstancePre`].
+    ///
+    /// Rejects precompiled `BEBOXCW1` (`.cwasm`) native machine-code payloads on all
+    /// runtime Cartridge paths (`BBX-03`); static `boxc` binaries use
+    /// [`Self::register_embedded_aot`] exclusively.
     pub fn register_module(&self, path: &str, wasm_bytes: &[u8]) -> Result<(), String> {
         #[cfg(feature = "wasm")]
         {
-            let module = if let Some(aot_bytes) = wasm_bytes.strip_prefix(PRECOMPILED_WASM_MAGIC) {
-                // SAFETY: `aot_bytes` were produced by `boxc` using the matching `wasmtime`
-                // version and embedded directly inside this binary's Cartridge.
-                unsafe { Module::deserialize(&self.engine, aot_bytes) }
-                    .map_err(|e| format!("failed to load AOT Wasm handler `{path}`: {e}"))?
-            } else {
-                #[cfg(feature = "wasm-jit")]
-                {
-                    Module::new(&self.engine, wasm_bytes)
-                        .map_err(|e| format!("failed to compile Wasm handler `{path}`: {e}"))?
-                }
-                #[cfg(not(feature = "wasm-jit"))]
-                {
-                    return Err(format!(
-                        "Wasm handler `{path}` is uncompiled bytecode, but this slim binary was built without `wasm-jit` (Cranelift)"
-                    ));
-                }
-            };
-            let instance_pre = self
-                .linker
-                .instantiate_pre(&module)
-                .map_err(|e| format!("failed to pre-link Wasm handler `{path}`: {e}"))?;
-            self.modules.write().unwrap().insert(
-                path.to_string(),
-                Arc::new(LoadedModule {
-                    instance_pre,
-                    pool: Mutex::new(Vec::new()),
-                }),
-            );
-            Ok(())
+            if wasm_bytes.starts_with(PRECOMPILED_WASM_MAGIC) {
+                return Err(format!(
+                    "precompiled AOT `.cwasm` payload (`BEBOXCW1`) is forbidden in runtime Cartridge handler `{path}`; deploy portable `.wasm` bytecode instead"
+                ));
+            }
+            #[cfg(feature = "wasm-jit")]
+            let module = Module::new(&self.engine, wasm_bytes)
+                .map_err(|e| format!("failed to compile Wasm handler `{path}`: {e}"))?;
+            #[cfg(not(feature = "wasm-jit"))]
+            let module: Module = return Err(format!(
+                "Wasm handler `{path}` is uncompiled bytecode, but this slim binary was built without `wasm-jit` (Cranelift)"
+            ));
+
+            self.insert_compiled_module(path, module)
         }
         #[cfg(not(feature = "wasm"))]
         {
@@ -171,6 +159,55 @@ impl WasmHandlerRuntime {
                 "cannot load Wasm handler `{path}`: binary was built without `wasm` feature"
             ))
         }
+    }
+
+    /// Registers an AOT-precompiled `BEBOXCW1` (`.cwasm`) module statically embedded inside
+    /// a `boxc` binary (`include_bytes!("embedded.cartridge")`).
+    ///
+    /// # Safety
+    /// Caller must ensure `wasm_bytes` originates from trusted `boxc` static binary data
+    /// compiled with the matching `wasmtime` version, never from an untrusted network Cartridge.
+    pub unsafe fn register_embedded_aot(
+        &self,
+        path: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<(), String> {
+        #[cfg(feature = "wasm")]
+        {
+            if let Some(aot_bytes) = wasm_bytes.strip_prefix(PRECOMPILED_WASM_MAGIC) {
+                // SAFETY: Guaranteed by caller (`CartridgeSource::new_embedded` in `boxc`).
+                let module =
+                    unsafe { Module::deserialize(&self.engine, aot_bytes) }.map_err(|e| {
+                        format!("failed to load embedded AOT Wasm handler `{path}`: {e}")
+                    })?;
+                self.insert_compiled_module(path, module)
+            } else {
+                self.register_module(path, wasm_bytes)
+            }
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = wasm_bytes;
+            Err(format!(
+                "cannot load Wasm handler `{path}`: binary was built without `wasm` feature"
+            ))
+        }
+    }
+
+    #[cfg(feature = "wasm")]
+    fn insert_compiled_module(&self, path: &str, module: Module) -> Result<(), String> {
+        let instance_pre = self
+            .linker
+            .instantiate_pre(&module)
+            .map_err(|e| format!("failed to pre-link Wasm handler `{path}`: {e}"))?;
+        self.modules.write().unwrap().insert(
+            path.to_string(),
+            Arc::new(LoadedModule {
+                instance_pre,
+                pool: Mutex::new(Vec::new()),
+            }),
+        );
+        Ok(())
     }
 
     pub fn has_module(&self, path: &str) -> bool {
@@ -219,9 +256,9 @@ impl WasmHandlerRuntime {
         let mut has_reactor_init = false;
         if let Ok(init_fn) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
             has_reactor_init = true;
-            init_fn
-                .call(&mut store, ())
-                .map_err(|e| format!("WASI reactor `_initialize` failed in `{module_path}`: {e}"))?;
+            init_fn.call(&mut store, ()).map_err(|e| {
+                format!("WASI reactor `_initialize` failed in `{module_path}`: {e}")
+            })?;
         }
 
         let memory = instance
@@ -230,16 +267,15 @@ impl WasmHandlerRuntime {
         let alloc_fn: TypedFunc<u32, u32> = instance
             .get_typed_func(&mut store, WASM_GUEST_ALLOC)
             .map_err(|e| {
-                format!("Wasm handler `{module_path}` missing `{WASM_GUEST_ALLOC}`: {e}")
-            })?;
+            format!("Wasm handler `{module_path}` missing `{WASM_GUEST_ALLOC}`: {e}")
+        })?;
         let handle_fn: TypedFunc<(u32, u32, u32, u32), u64> = instance
             .get_typed_func(&mut store, WASM_GUEST_HANDLE)
             .map_err(|e| {
                 format!("Wasm handler `{module_path}` missing `{WASM_GUEST_HANDLE}`: {e}")
             })?;
-        let reset_fn: Option<TypedFunc<(), ()>> = instance
-            .get_typed_func(&mut store, WASM_GUEST_RESET)
-            .ok();
+        let reset_fn: Option<TypedFunc<(), ()>> =
+            instance.get_typed_func(&mut store, WASM_GUEST_RESET).ok();
 
         Ok(PooledInstance {
             store,
@@ -300,6 +336,9 @@ impl WasmHandlerRuntime {
                     .alloc_fn
                     .call(&mut inst.store, h_bytes.len() as u32)
                     .map_err(|e| format!("guest alloc failed: {e}"))?;
+                if !h_bytes.is_empty() && h_ptr == 0 {
+                    return Err("guest bebox_alloc returned null pointer (out of memory)".into());
+                }
                 inst.memory
                     .write(&mut inst.store, h_ptr as usize, h_bytes)
                     .map_err(|e| format!("guest memory write failed: {e}"))?;
@@ -308,6 +347,9 @@ impl WasmHandlerRuntime {
                     .alloc_fn
                     .call(&mut inst.store, req_bytes.len() as u32)
                     .map_err(|e| format!("guest alloc failed: {e}"))?;
+                if !req_bytes.is_empty() && req_ptr == 0 {
+                    return Err("guest bebox_alloc returned null pointer (out of memory)".into());
+                }
                 inst.memory
                     .write(&mut inst.store, req_ptr as usize, &req_bytes)
                     .map_err(|e| format!("guest memory write failed: {e}"))?;
@@ -329,9 +371,9 @@ impl WasmHandlerRuntime {
                     .ok_or_else(|| "Wasm handler response slice overflow".to_string())?;
                 let parsed = {
                     let mem_data = inst.memory.data(&inst.store);
-                    let out_slice = mem_data.get(out_start..out_end).ok_or_else(|| {
-                        "Wasm handler response slice out of bounds".to_string()
-                    })?;
+                    let out_slice = mem_data
+                        .get(out_start..out_end)
+                        .ok_or_else(|| "Wasm handler response slice out of bounds".to_string())?;
                     serde_json::from_slice::<HandlerResponse>(out_slice)
                         .map_err(|e| format!("invalid JSON response from Wasm handler: {e}"))?
                 };
@@ -351,8 +393,7 @@ impl WasmHandlerRuntime {
                 inst.uses += 1;
                 let mem_ok =
                     inst.memory.data_size(&inst.store) <= self.config.max_pooled_memory_bytes;
-                let arena_ok =
-                    inst.reset_fn.is_some() || inst.has_reactor_init || inst.uses < 256;
+                let arena_ok = inst.reset_fn.is_some() || inst.has_reactor_init || inst.uses < 256;
                 if mem_ok && arena_ok {
                     let mut pool = loaded.pool.lock().unwrap();
                     if pool.len() < self.config.max_pooled_instances {
@@ -426,6 +467,9 @@ fn build_shared_linker(engine: &Engine) -> Result<Linker<GuestState>, String> {
 
 #[cfg(feature = "wasm")]
 fn write_guest_allocated(caller: &mut Caller<'_, GuestState>, bytes: &[u8]) -> Result<u64, String> {
+    if bytes.is_empty() {
+        return Ok(pack_ptr_len(0, 0));
+    }
     let alloc_fn = caller
         .get_export(WASM_GUEST_ALLOC)
         .and_then(|e| e.into_func())
@@ -434,6 +478,9 @@ fn write_guest_allocated(caller: &mut Caller<'_, GuestState>, bytes: &[u8]) -> R
     let ptr = alloc
         .call(&mut *caller, bytes.len() as u32)
         .map_err(|e| e.to_string())?;
+    if ptr == 0 {
+        return Err("guest bebox_alloc returned null pointer".to_string());
+    }
     let mem = caller
         .get_export("memory")
         .and_then(|e| e.into_memory())
@@ -441,6 +488,20 @@ fn write_guest_allocated(caller: &mut Caller<'_, GuestState>, bytes: &[u8]) -> R
     mem.write(caller, ptr as usize, bytes)
         .map_err(|e| e.to_string())?;
     Ok(pack_ptr_len(ptr, bytes.len() as u32))
+}
+
+#[cfg(feature = "wasm")]
+fn charge_wasi_fuel(c: &mut Caller<'_, GuestState>, bytes: usize) -> bool {
+    let Ok(cur) = c.get_fuel() else {
+        return true;
+    };
+    let cost = 16u64.saturating_add((bytes as u64) / 8);
+    if cur < cost {
+        let _ = c.set_fuel(0);
+        return false;
+    }
+    let _ = c.set_fuel(cur - cost);
+    true
 }
 
 /// Deterministic WASI Preview 1 host shims wired directly to [`BoxHost`].
@@ -521,18 +582,46 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
             WASI,
             "random_get",
             |mut c: Caller<'_, GuestState>, buf_ptr: u32, buf_len: u32| -> i32 {
-                let mut out = vec![0u8; buf_len as usize];
-                if let Some(host) = c.data().host.as_ref() {
-                    let mut i = 0;
-                    while i < out.len() {
-                        let r = host.rand_u64().to_le_bytes();
-                        let n = (out.len() - i).min(8);
-                        out[i..i + n].copy_from_slice(&r[..n]);
-                        i += n;
-                    }
+                const EFAULT: i32 = 21;
+                const EINVAL: i32 = 28;
+                const MAX_RANDOM_LEN: usize = 1024 * 1024;
+                let len = buf_len as usize;
+                if len > MAX_RANDOM_LEN {
+                    return EINVAL;
                 }
-                if let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) {
-                    let _ = m.write(&mut c, buf_ptr as usize, &out);
+                let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return EFAULT;
+                };
+                let start = buf_ptr as usize;
+                let Some(end) = start.checked_add(len) else {
+                    return EFAULT;
+                };
+                if end > m.data_size(&c) {
+                    return EFAULT;
+                }
+                if !charge_wasi_fuel(&mut c, len) {
+                    return EINVAL;
+                }
+                let host_opt = c.data().host.clone();
+                let mut offset = 0usize;
+                let mut chunk = [0u8; 256];
+                while offset < len {
+                    let step = (len - offset).min(chunk.len());
+                    if let Some(ref host) = host_opt {
+                        let mut i = 0usize;
+                        while i < step {
+                            let r = host.rand_u64().to_le_bytes();
+                            let n = (step - i).min(8);
+                            chunk[i..i + n].copy_from_slice(&r[..n]);
+                            i += n;
+                        }
+                    } else {
+                        chunk[..step].fill(0);
+                    }
+                    if m.write(&mut c, start + offset, &chunk[..step]).is_err() {
+                        return EFAULT;
+                    }
+                    offset += step;
                 }
                 0
             },
@@ -548,22 +637,50 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
              iovs_len: u32,
              nwritten_ptr: u32|
              -> i32 {
+                const EFAULT: i32 = 21;
+                const EINVAL: i32 = 28;
+                const MAX_IOVS: u32 = 64;
+                const MAX_LOG_BYTES: usize = 64 * 1024;
+                if iovs_len > MAX_IOVS {
+                    return EINVAL;
+                }
                 let Some(m) = c.get_export("memory").and_then(|e| e.into_memory()) else {
                     return EBADF;
                 };
+                if !charge_wasi_fuel(&mut c, (iovs_len as usize).saturating_mul(16)) {
+                    return EINVAL;
+                }
                 let mut total = 0u32;
                 let mut text = Vec::new();
                 for idx in 0..iovs_len {
+                    let Some(byte_off) = idx
+                        .checked_mul(8)
+                        .and_then(|o| iovs_ptr.checked_add(o))
+                        .map(|v| v as usize)
+                    else {
+                        return EFAULT;
+                    };
                     let mut entry = [0u8; 8];
-                    if m.read(&c, (iovs_ptr + idx * 8) as usize, &mut entry).is_err() {
-                        break;
+                    if m.read(&c, byte_off, &mut entry).is_err() {
+                        return EFAULT;
                     }
-                    let ptr = u32::from_le_bytes(entry[0..4].try_into().unwrap());
-                    let len = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-                    let mut chunk = vec![0u8; len as usize];
-                    if m.read(&c, ptr as usize, &mut chunk).is_ok() {
-                        total = total.saturating_add(len);
-                        text.extend_from_slice(&chunk);
+                    let ptr = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+                    let len = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
+                    let Some(end) = ptr.checked_add(len) else {
+                        return EFAULT;
+                    };
+                    if end > m.data_size(&c) {
+                        return EFAULT;
+                    }
+                    if !charge_wasi_fuel(&mut c, len) {
+                        return EINVAL;
+                    }
+                    total = total.saturating_add(len as u32);
+                    if (fd == 1 || fd == 2) && text.len() < MAX_LOG_BYTES {
+                        let keep = len.min(MAX_LOG_BYTES - text.len());
+                        if let Some(slice) = m.data(&c).get(ptr..ptr + keep) {
+                            text.extend_from_slice(slice);
+                        }
                     }
                 }
                 if !text.is_empty()
@@ -573,7 +690,11 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
                     let level = if fd == 2 { "warn" } else { "info" };
                     host.log(level, String::from_utf8_lossy(&text).trim_end());
                 }
-                let _ = m.write(&mut c, nwritten_ptr as usize, &total.to_le_bytes());
+                if m.write(&mut c, nwritten_ptr as usize, &total.to_le_bytes())
+                    .is_err()
+                {
+                    return EFAULT;
+                }
                 0
             },
         )
@@ -622,11 +743,9 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
         .func_wrap(WASI, "fd_sync", |_: u32| -> i32 { 0 })
         .map_err(|e| e.to_string())?;
     linker
-        .func_wrap(
-            WASI,
-            "fd_seek",
-            |_: u32, _: i64, _: u32, _: u32| -> i32 { EBADF },
-        )
+        .func_wrap(WASI, "fd_seek", |_: u32, _: i64, _: u32, _: u32| -> i32 {
+            EBADF
+        })
         .map_err(|e| e.to_string())?;
     linker
         .func_wrap(WASI, "fd_filestat_get", |_: u32, _: u32| -> i32 { EBADF })

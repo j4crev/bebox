@@ -122,6 +122,19 @@ impl PkuVault {
         })
     }
 
+    /// Merges new or updated secret entries into the PKU-protected memory domain
+    /// (used on hot-deploy so version-pinned workflows keep their prior secrets too).
+    pub fn upsert_secrets(&self, extra: &BTreeMap<String, String>) -> Result<(), String> {
+        if extra.is_empty() {
+            return Ok(());
+        }
+        let mut merged = self.read_all_secrets();
+        for (k, v) in extra {
+            merged.insert(k.clone(), v.clone());
+        }
+        self.store_secrets(&merged)
+    }
+
     /// Reads all secrets from the PKU-protected vault (briefly unlocking PKRU
     /// inside the host trampoline and restoring it on return).
     pub fn read_all_secrets(&self) -> BTreeMap<String, String> {

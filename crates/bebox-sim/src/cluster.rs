@@ -249,8 +249,7 @@ impl SimCluster {
             self.tick_all()?;
             self.deliver_all()?;
             let all_connected_applied = self.nodes.values().all(|n| {
-                self.partitioned.contains(&n.id)
-                    || n.applied_store_indices.contains(&raft_idx)
+                self.partitioned.contains(&n.id) || n.applied_store_indices.contains(&raft_idx)
             });
             if all_connected_applied {
                 return Ok(());
@@ -328,9 +327,8 @@ impl SimCluster {
                         if let Some(ref db) = node.box_node.engine.db
                             && !batch.payload.is_empty()
                         {
-                            let v: Value = serde_json::from_slice(&batch.payload).map_err(|e| {
-                                format!("invalid MultiCommit db command JSON: {e}")
-                            })?;
+                            let v: Value = serde_json::from_slice(&batch.payload)
+                                .map_err(|e| format!("invalid MultiCommit db command JSON: {e}"))?;
                             let name = v
                                 .get("command")
                                 .and_then(Value::as_str)

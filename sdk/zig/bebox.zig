@@ -90,7 +90,7 @@ pub fn multiCommit(arg_json: []const u8) []const u8 {
 /// Exported allocator required by `bebox-runtime`'s Tier 1A Wasm ABI.
 pub export fn bebox_alloc(len: u32) u32 {
     const n = if (len == 0) 1 else len;
-    const slice = allocator().alloc(u8, n) catch return 0;
+    const slice = allocator().alloc(u8, n) catch @trap();
     return @intCast(@intFromPtr(slice.ptr));
 }
 

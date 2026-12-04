@@ -13,6 +13,7 @@
 //!    with RPO=0, unified leader election, and unified `ReadIndex`.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -27,6 +28,7 @@ use dimedb_consensus::{
 use dimedb_wasm::WasmConfig;
 use dimedb_wasm::dynamic::{DynamicClusterConfig, DynamicClusterNode};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::engine::{
     AppDb, BeboxEngine, BoxClock, BoxRng, DeployReceipt, OutboundExecutor, run_cluster_fut,
@@ -112,6 +114,7 @@ impl StoreReplicator for SysClusterStoreReplicator {
 pub struct BeboxClusterNode {
     node_id: NodeId,
     forward_to_leader: bool,
+    forward_hmac_key: [u8; 32],
     peer_urls: HashMap<NodeId, String>,
     sys_consensus: Arc<ConsensusNode<SystemProgram>>,
     app_cluster: Option<Arc<DynamicClusterNode>>,
@@ -136,6 +139,16 @@ impl BeboxClusterNode {
         // Compile initial config first so we know whether `[db]` and/or `[store]` are configured
         // and can open the per-node `rodedb` store BEFORE Raft starts replaying committed entries.
         let compiled = bebox_core::compile_project(source, config_file)?;
+        let db_listen = cfg.effective_db_listen();
+        if (!is_strict_loopback(&cfg.listen) || !is_strict_loopback(&db_listen))
+            && cfg.auth_token.as_deref().unwrap_or("").is_empty()
+        {
+            return Err(format!(
+                "[cluster] binds non-loopback address (`listen = {}`, `db_listen = {db_listen}`) without `[cluster].auth_token`",
+                cfg.listen
+            ));
+        }
+        let forward_hmac_key = derive_forward_hmac_key(cfg, &compiled.app.name);
         let read_consistency = match cfg.read_consistency.as_str() {
             "local" => ReadConsistency::Local,
             _ => ReadConsistency::Linearizable,
@@ -205,9 +218,7 @@ impl BeboxClusterNode {
         // When `[store]` is configured without `[db]`, `sys_consensus` owns `[store]` replication
         // and bundles `rodedb` CoW snapshots into Raft `InstallSnapshot`.
         let sys_store_for_blob = if !has_app_db { app_store.clone() } else { None };
-        if !has_app_db
-            && let Some(ref st) = app_store
-        {
+        if !has_app_db && let Some(ref st) = app_store {
             let st_exp = Arc::clone(st);
             sys_raft_cfg.on_export_app_snapshot =
                 Some(Arc::new(move || st_exp.export_snapshot_bytes()));
@@ -258,6 +269,14 @@ impl BeboxClusterNode {
             }
         }));
 
+        let engine_slot_sys_snap = Arc::clone(&engine_slot);
+        sys_raft_cfg.on_snapshot_installed = Some(Arc::new(move |_idx| {
+            if let Some(eng) = engine_slot_sys_snap.get().and_then(Weak::upgrade) {
+                eng.cache.clear();
+                eng.reconcile_projections_now();
+            }
+        }));
+
         let sys_consensus = Arc::new(
             ConsensusNode::open(&sys_raft_dir, sys_raft_cfg)
                 .map_err(|e| format!("failed to start SystemDb Raft ConsensusNode: {e}"))?,
@@ -270,7 +289,10 @@ impl BeboxClusterNode {
             (Some(db_cfg), Some(schema)) => {
                 let db_raft_dir = base_dir.join(format!("db_raft_{}", cfg.node_id));
                 std::fs::create_dir_all(&db_raft_dir).map_err(|e| {
-                    format!("failed to create db raft dir `{}`: {e}", db_raft_dir.display())
+                    format!(
+                        "failed to create db raft dir `{}`: {e}",
+                        db_raft_dir.display()
+                    )
                 })?;
                 let mut opts = Options::default();
                 opts.limits.retry_window_ms = db_cfg.retry_window_ms;
@@ -307,6 +329,15 @@ impl BeboxClusterNode {
                         None => (None, None, None),
                     };
 
+                let engine_slot_app_snap = Arc::clone(&engine_slot);
+                let on_snapshot_installed: dimedb_consensus::SnapshotInstalledHandler =
+                    Arc::new(move |_idx| {
+                        if let Some(eng) = engine_slot_app_snap.get().and_then(Weak::upgrade) {
+                            eng.cache.clear();
+                            eng.reconcile_projections_now();
+                        }
+                    });
+
                 let dyn_cfg = DynamicClusterConfig {
                     node_id: cfg.node_id,
                     listen_addr: cfg.effective_db_listen(),
@@ -320,6 +351,7 @@ impl BeboxClusterNode {
                     on_app_blob,
                     on_export_app_snapshot,
                     on_install_app_snapshot,
+                    on_snapshot_installed: Some(on_snapshot_installed),
                 };
                 let node = DynamicClusterNode::open_with_rules(
                     &db_raft_dir,
@@ -364,6 +396,7 @@ impl BeboxClusterNode {
         let cluster_node = Arc::new(Self {
             node_id: cfg.node_id,
             forward_to_leader: cfg.forward_to_leader,
+            forward_hmac_key,
             peer_urls,
             sys_consensus,
             app_cluster,
@@ -371,6 +404,61 @@ impl BeboxClusterNode {
             last_applied,
         });
         Ok((engine, cluster_node))
+    }
+
+    /// Computes an HMAC-SHA256 tag binding `(method, path, query, client_ip)` so
+    /// external clients cannot spoof `x-bebox-forwarded` or forge client IP headers
+    /// across follower -> leader forwarding.
+    pub fn sign_forward_header(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        client_ip: IpAddr,
+    ) -> String {
+        let ip_s = client_ip.to_string();
+        let mac = hmac_sha256(
+            &self.forward_hmac_key,
+            &[
+                method.as_bytes(),
+                b"\n",
+                path.as_bytes(),
+                b"\n",
+                query.as_bytes(),
+                b"\n",
+                ip_s.as_bytes(),
+            ],
+        );
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for b in mac {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    /// Verifies `x-bebox-forwarded-sig` + `x-bebox-client-ip` in constant time,
+    /// returning the original client `IpAddr` when valid.
+    pub fn verify_forward_header(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &http::HeaderMap,
+    ) -> Option<IpAddr> {
+        let sig = headers.get("x-bebox-forwarded-sig")?.to_str().ok()?;
+        let ip_str = headers.get("x-bebox-client-ip")?.to_str().ok()?;
+        let parsed_ip: IpAddr = ip_str.parse().ok()?;
+        let expected = self.sign_forward_header(method, path, query, parsed_ip);
+        if sig.len() != expected.len() {
+            return None;
+        }
+        let mut diff = 0u8;
+        for (&a, &b) in sig.as_bytes().iter().zip(expected.as_bytes().iter()) {
+            diff |= a ^ b;
+        }
+        (diff == 0).then_some(parsed_ip)
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -506,4 +594,65 @@ impl BeboxClusterNode {
             inner.close();
         }
     }
+}
+
+fn is_strict_loopback(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return sa.ip().to_canonical().is_loopback();
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && port.parse::<u16>().is_ok()
+    {
+        let host_clean = host.trim_start_matches('[').trim_end_matches(']');
+        if host_clean.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Ok(ip) = host_clean.parse::<IpAddr>() {
+            return ip.to_canonical().is_loopback();
+        }
+    }
+    false
+}
+
+fn derive_forward_hmac_key(cfg: &ClusterConfig, app_name: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"bebox-cluster-forward-v1:");
+    if let Some(tok) = cfg.auth_token.as_deref().filter(|s| !s.is_empty()) {
+        hasher.update(tok.as_bytes());
+    } else {
+        hasher.update(app_name.as_bytes());
+        let mut peers: Vec<(u64, &str, &str)> = cfg
+            .peers
+            .iter()
+            .map(|p| (p.id, p.addr.as_str(), p.url.as_str()))
+            .collect();
+        peers.sort_unstable();
+        for (id, addr, url) in peers {
+            hasher.update(b"|");
+            hasher.update(&id.to_le_bytes());
+            hasher.update(addr.as_bytes());
+            hasher.update(url.as_bytes());
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn hmac_sha256(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    for c in chunks {
+        inner.update(c);
+    }
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
 }

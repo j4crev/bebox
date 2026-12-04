@@ -15,11 +15,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "js")]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "js")]
 use std::sync::{Mutex, RwLock};
+#[cfg(feature = "js")]
+use std::time::{Duration, Instant};
 
-use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 #[cfg(feature = "js")]
 use bebox_abi::dispatch_host_op;
+use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 #[cfg(feature = "js")]
 use rquickjs::{Context, Function, Runtime};
 #[cfg(feature = "js")]
@@ -38,6 +42,7 @@ pub struct JsHandlerConfig {
     pub memory_limit_bytes: usize,
     pub max_stack_bytes: usize,
     pub max_pooled_isolates: usize,
+    pub max_exec_ms: u64,
 }
 
 impl Default for JsHandlerConfig {
@@ -46,6 +51,7 @@ impl Default for JsHandlerConfig {
             memory_limit_bytes: 16 * 1024 * 1024,
             max_stack_bytes: 1024 * 1024,
             max_pooled_isolates: 64,
+            max_exec_ms: 5_000,
         }
     }
 }
@@ -58,6 +64,8 @@ struct PooledIsolate {
     ctx: Context,
     rt: Runtime,
     host_slot: HostSlot,
+    epoch: Instant,
+    deadline_ns: Arc<AtomicU64>,
     uses: u64,
 }
 
@@ -67,16 +75,18 @@ struct LoadedJsModule {
     pool: Mutex<Vec<PooledIsolate>>,
 }
 
-/// Guard that unconditionally detaches the per-request [`BoxHost`] from a pooled
-/// QuickJS isolate before it returns to the pool (preventing `Arc` cycles).
+/// Guard that unconditionally detaches the per-request [`BoxHost`] and clears
+/// the CPU interrupt deadline before a QuickJS isolate returns to the pool.
 #[cfg(feature = "js")]
 struct HostSlotGuard<'a> {
     slot: &'a HostSlot,
+    deadline_ns: &'a AtomicU64,
 }
 
 #[cfg(feature = "js")]
 impl Drop for HostSlotGuard<'_> {
     fn drop(&mut self) {
+        self.deadline_ns.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.slot.lock() {
             *g = None;
         }
@@ -170,12 +180,25 @@ impl JsHandlerRuntime {
         let rt = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
         rt.set_memory_limit(self.config.memory_limit_bytes);
         rt.set_max_stack_size(self.config.max_stack_bytes);
+        let epoch = Instant::now();
+        let deadline_ns = Arc::new(AtomicU64::new(0));
+        let dl_for_cb = Arc::clone(&deadline_ns);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            let dl = dl_for_cb.load(Ordering::Relaxed);
+            dl != 0 && (epoch.elapsed().as_nanos() as u64) >= dl
+        })));
         let ctx = Context::full(&rt).map_err(|e| format!("QuickJS context init failed: {e}"))?;
 
         let host_slot: HostSlot = Arc::new(Mutex::new(initial_host));
         let slot_for_bridge = Arc::clone(&host_slot);
 
-        ctx.with(|js| -> Result<(), String> {
+        let init_deadline = epoch
+            .elapsed()
+            .saturating_add(Duration::from_millis(self.config.max_exec_ms.max(50)))
+            .as_nanos() as u64;
+        deadline_ns.store(init_deadline.max(1), Ordering::Relaxed);
+
+        let init_res = ctx.with(|js| -> Result<(), String> {
             let globals = js.globals();
             let bridge = Function::new(js.clone(), move |op: String, arg_json: String| -> String {
                 let host_opt = slot_for_bridge.lock().unwrap().clone();
@@ -205,12 +228,16 @@ impl JsHandlerRuntime {
                 return Err(format!("JS module `{module_path}` init failed: {detail}"));
             }
             Ok(())
-        })?;
+        });
+        deadline_ns.store(0, Ordering::Relaxed);
+        init_res?;
 
         Ok(PooledIsolate {
             ctx,
             rt,
             host_slot,
+            epoch,
+            deadline_ns,
             uses: 0,
         })
     }
@@ -246,8 +273,15 @@ impl JsHandlerRuntime {
             };
 
             let call_res: Result<String, String> = {
+                let call_dl = isolate
+                    .epoch
+                    .elapsed()
+                    .saturating_add(Duration::from_millis(self.config.max_exec_ms.max(10)))
+                    .as_nanos() as u64;
+                isolate.deadline_ns.store(call_dl.max(1), Ordering::Relaxed);
                 let _guard = HostSlotGuard {
                     slot: &isolate.host_slot,
+                    deadline_ns: &isolate.deadline_ns,
                 };
                 isolate.ctx.with(|js| -> Result<String, String> {
                     let dispatch: Function = js.globals().get("__bebox_dispatch").map_err(|e| {
@@ -306,8 +340,11 @@ fn build_module_init_script(transformed: &str) -> String {
     format!(
         r#"
 (function() {{
+  const __rawHostCall = globalThis.__bebox_host_call;
+  delete globalThis.__bebox_host_call;
+
   function hostCall(op, arg) {{
-    const raw = __bebox_host_call(op, JSON.stringify(arg === undefined ? null : arg));
+    const raw = __rawHostCall(op, JSON.stringify(arg === undefined ? null : arg));
     const parsed = JSON.parse(raw);
     if (parsed && parsed.err !== undefined) {{
       throw new Error(String(parsed.err));
@@ -404,49 +441,66 @@ fn build_module_init_script(transformed: &str) -> String {
     return fn;
   }}
 
-  globalThis.__bebox_dispatch = function(__handlerName, __reqJson) {{
-    const fn = resolveExport(__handlerName);
-    if (typeof fn !== "function") {{
-      throw new Error("handler export `" + __handlerName + "` not found in module");
-    }}
-    const __req = JSON.parse(__reqJson);
-    const __ctx = {{
-      requestId: __req.request_id,
-      auth: __req.auth,
-      nowMs: nowMsFn,
-      rand: randFn,
-      log: logFn,
-      db: dbApi,
-      store: storeApi,
-      multiCommit: multiCommitFn,
-      fetch: fetchFn,
-      call: callFn,
-      journal: (step, stepFn) => {{
-        const stepKey = String(step);
-        const cached = hostCall("journal.get", {{ request_id: __req.request_id, step: stepKey }});
-        if (cached && cached.hit) {{
-          return cached.value;
-        }}
-        const val = stepFn();
-        hostCall("journal.put", {{ request_id: __req.request_id, step: stepKey, value: val }});
-        return val;
-      }},
-    }};
-
-    const out = fn(__req, __ctx);
-    if (out === undefined || out === null) {{
-      return '{{"status":204}}';
-    }}
-    if (typeof out === "object" && ("status" in out || "json" in out || "text" in out)) {{
-      return JSON.stringify({{
-        status: out.status || 200,
-        headers: out.headers || {{}},
-        json: out.json !== undefined ? out.json : null,
-        text: out.text !== undefined ? String(out.text) : null,
+  Object.defineProperty(globalThis, "__bebox_dispatch", {{
+    value: function(__handlerName, __reqJson) {{
+      const fn = resolveExport(__handlerName);
+      if (typeof fn !== "function") {{
+        throw new Error("handler export `" + __handlerName + "` not found in module");
+      }}
+      const __req = JSON.parse(__reqJson);
+      const __ctx = Object.freeze({{
+        requestId: __req.request_id,
+        auth: __req.auth,
+        nowMs: nowMsFn,
+        rand: randFn,
+        log: logFn,
+        db: dbApi,
+        store: storeApi,
+        multiCommit: multiCommitFn,
+        fetch: fetchFn,
+        call: callFn,
+        journal: (step, stepFn) => {{
+          const stepKey = String(step);
+          const cached = hostCall("journal.get", {{ request_id: __req.request_id, step: stepKey }});
+          if (cached && cached.hit) {{
+            return cached.value;
+          }}
+          const val = stepFn();
+          hostCall("journal.put", {{ request_id: __req.request_id, step: stepKey, value: val }});
+          return val;
+        }},
       }});
-    }}
-    return JSON.stringify({{ status: 200, headers: {{}}, json: out }});
-  }};
+
+      const out = fn(__req, __ctx);
+      if (out === undefined || out === null) {{
+        return '{{"status":204}}';
+      }}
+      if (typeof out === "object" && ("status" in out || "json" in out || "text" in out)) {{
+        return JSON.stringify({{
+          status: out.status || 200,
+          headers: out.headers || {{}},
+          json: out.json !== undefined ? out.json : null,
+          text: out.text !== undefined ? String(out.text) : null,
+        }});
+      }}
+      return JSON.stringify({{ status: 200, headers: {{}}, json: out }});
+    }},
+    writable: false,
+    configurable: false,
+    enumerable: false,
+  }});
+
+  Object.freeze(dbApi);
+  Object.freeze(storeApi);
+  Object.freeze(Object.prototype);
+  Object.freeze(Array.prototype);
+  Object.freeze(Function.prototype);
+  Object.freeze(String.prototype);
+  Object.freeze(RegExp.prototype);
+  Object.freeze(Promise.prototype);
+  Object.freeze(JSON);
+  Object.freeze(Math);
+  Object.freeze(Date);
 }})();
 "#
     )

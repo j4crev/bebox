@@ -117,7 +117,14 @@ async fn raft_cluster_atomic_cartridge_deploy_partition_catchup_and_instant_roll
     assert_eq!(acct.cartridge_version, 2);
 
     // Partitioned follower is still cleanly on v1.
-    assert_eq!(cluster.node(partitioned_id).box_node.engine.active_version(), 1);
+    assert_eq!(
+        cluster
+            .node(partitioned_id)
+            .box_node
+            .engine
+            .active_version(),
+        1
+    );
     let old_ping = cluster
         .node(partitioned_id)
         .box_node
@@ -254,10 +261,15 @@ async fn live_in_process_shadow_testing_and_promotion() {
     let auth = [("x-api-key", "dev-key")];
 
     assert_eq!(
-        sim.send("POST", "/accounts", &auth, Some(json!({ "account": 1001, "balance": 500 })))
-            .await
-            .status
-            .as_u16(),
+        sim.send(
+            "POST",
+            "/accounts",
+            &auth,
+            Some(json!({ "account": 1001, "balance": 500 }))
+        )
+        .await
+        .status
+        .as_u16(),
         201
     );
 

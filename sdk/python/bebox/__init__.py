@@ -275,8 +275,16 @@ def dispatch(
 
 def serve_worker() -> None:
     """Runs the Tier 3 supervised stdio NDJSON RPC event loop."""
+    import os
+
     stdin = sys.stdin
-    stdout = sys.stdout
+    # Duplicate fd 1 for dedicated NDJSON RPC framing and redirect application
+    # stdout (fd 1 & sys.stdout) to stderr so `print()` or native C library writes
+    # can never inject forged `host_call` frames onto the IPC pipe.
+    ipc_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    stdout = os.fdopen(ipc_fd, "w", encoding="utf-8", buffering=1)
 
     def stdio_caller(op: str, arg: Dict[str, Any]) -> Any:
         stdout.write(json.dumps({"type": "host_call", "op": op, "arg": arg}) + "\n")

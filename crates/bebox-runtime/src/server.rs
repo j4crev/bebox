@@ -17,7 +17,7 @@ use bebox_core::CompiledBebox;
 use bebox_core::config::ProjectSource;
 use bytes::Bytes;
 use http::StatusCode;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited, StreamBody};
 use hyper::body::Frame;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -132,7 +132,12 @@ pub async fn open_and_serve(
                 .db_config
                 .as_ref()
                 .map(|c| c.dir.as_str())
-                .or_else(|| initial_compiled.store_config.as_ref().map(|c| c.dir.as_str()))
+                .or_else(|| {
+                    initial_compiled
+                        .store_config
+                        .as_ref()
+                        .map(|c| c.dir.as_str())
+                })
                 .unwrap_or("data");
             let raft_base = Path::new(base).join("__bebox_cluster");
             let (eng, node) = BeboxClusterNode::start_node(
@@ -211,7 +216,10 @@ pub async fn serve_engine(
     if let Some(ref tcfg) = compiled.tls
         && (tcfg.enabled || tcfg.self_signed || tcfg.cert.is_some() || !tcfg.domains.is_empty())
     {
-        return Err("`[tls]` is enabled in bebox.toml, but this binary was built without the `tls` feature".into());
+        return Err(
+            "`[tls]` is enabled in bebox.toml, but this binary was built without the `tls` feature"
+                .into(),
+        );
     }
 
     #[cfg(feature = "tls")]
@@ -269,7 +277,7 @@ pub async fn serve_engine(
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                         let st = Arc::clone(&st);
-                        async move { Ok::<_, Infallible>(serve_admin(st, req, peer_ip).await) }
+                        async move { Ok::<_, Infallible>(serve_admin(st, req, peer_ip, true).await) }
                     });
                     let _ = ConnBuilder::new(TokioExecutor::new())
                         .serve_connection(io, svc)
@@ -323,9 +331,7 @@ pub async fn serve_engine(
                         let io = TokioIo::new(tls_stream);
                         let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                             let st = Arc::clone(&st);
-                            async move {
-                                Ok::<_, Infallible>(serve_one(st, req, peer_ip, true).await)
-                            }
+                            async move { Ok::<_, Infallible>(serve_one(st, req, peer_ip, true).await) }
                         });
                         let _ = ConnBuilder::new(TokioExecutor::new())
                             .serve_connection(io, svc)
@@ -382,7 +388,9 @@ async fn serve_one(
     }
 
     // 2. Cloud load-balancer & container healthcheck (`GET /_bebox/health` — unauthenticated).
-    if path == "/_bebox/health" && (req.method() == http::Method::GET || req.method() == http::Method::HEAD) {
+    if path == "/_bebox/health"
+        && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
+    {
         return json_resp(
             StatusCode::OK,
             serde_json::json!({
@@ -397,8 +405,7 @@ async fn serve_one(
     // 3. Authenticated `/_bebox/*` admin control plane.
     if path.starts_with("/_bebox/") {
         if state.admin_on_main_port {
-            let resolved_ip = state.engine.active_slot().client_ip.resolve(peer_ip, req.headers());
-            return serve_admin(state, req, resolved_ip).await;
+            return serve_admin(state, req, peer_ip, false).await;
         }
         return json_resp(
             StatusCode::NOT_FOUND,
@@ -406,7 +413,8 @@ async fn serve_one(
         );
     }
 
-    // 4. Reactive `[[stream]]` SSE endpoints fed directly by `dimedb`'s change feed.
+    // 4. Reactive `[[stream]]` SSE endpoints fed directly by `dimedb` / `rodedb` change feeds,
+    //    authorized through the full `unsworn` auth/IP/CORS/rate-limit pipeline (`BBX-01`).
     if req.method() == http::Method::GET
         && let Some(stream_cfg) = state
             .engine
@@ -416,36 +424,91 @@ async fn serve_one(
             .find(|s| s.path == path)
             .cloned()
     {
-        let query = req.uri().query().unwrap_or("").to_string();
-        return serve_sse(Arc::clone(&state.engine), stream_cfg, &query);
+        use hyper::body::Body as _;
+        let (parts, incoming) = req.into_parts();
+        if !incoming.is_end_stream() {
+            match Limited::new(incoming, 1024).collect().await {
+                Ok(c) => {
+                    if !c.to_bytes().is_empty() {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "error": "GET SSE stream request must not include a body" }),
+                        );
+                    }
+                }
+                Err(_) => {
+                    return json_resp(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        serde_json::json!({ "error": "GET SSE stream request must not include a body" }),
+                    );
+                }
+            }
+        }
+        let preflight_req = http::Request::from_parts(parts, Bytes::new());
+        return match state
+            .engine
+            .authorize_stream_request(&stream_cfg, preflight_req, peer_ip, is_tls)
+            .await
+        {
+            Ok((filter_key, preflight_headers)) => serve_sse(
+                Arc::clone(&state.engine),
+                stream_cfg,
+                filter_key,
+                &preflight_headers,
+            ),
+            Err(handled) => {
+                let mut builder = http::Response::builder().status(handled.status);
+                for (k, v) in &handled.headers {
+                    builder = builder.header(k, v);
+                }
+                builder.body(full_body(handled.body)).unwrap()
+            }
+        };
     }
 
     use hyper::body::Body as _;
-    let (parts, incoming) = req.into_parts();
+    let max_body = state.engine.max_request_body_bytes();
+    let (mut parts, incoming) = req.into_parts();
     let collected = if incoming.is_end_stream() {
         Bytes::new()
     } else {
-        match incoming.collect().await {
+        match Limited::new(incoming, max_body).collect().await {
             Ok(c) => c.to_bytes(),
-            Err(_) => {
+            Err(err) => {
+                if err.downcast_ref::<LengthLimitError>().is_some() {
+                    return json_resp(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        serde_json::json!({ "error": "payload too large" }),
+                    );
+                }
                 return http::Response::builder()
                     .status(StatusCode::BAD_REQUEST)
-                    .body(full_body(Bytes::from_static(b"failed to read request body")))
+                    .body(full_body(Bytes::from_static(
+                        b"failed to read request body",
+                    )))
                     .unwrap();
             }
         }
     };
 
     // 5. Transparent follower -> leader HTTP/HTTPS forwarding when clustered.
+    let mut effective_peer_ip = peer_ip;
     #[cfg(feature = "cluster")]
     {
-        let is_mutating = matches!(
-            parts.method.as_str(),
-            "POST" | "PUT" | "PATCH" | "DELETE"
-        );
-        let already_forwarded = parts.headers.contains_key("x-bebox-forwarded");
+        let query_str = parts.uri.query().unwrap_or("");
+        let verified_forward_ip = state.cluster.as_ref().and_then(|c| {
+            c.verify_forward_header(parts.method.as_str(), &path, query_str, &parts.headers)
+        });
+        parts.headers.remove("x-bebox-forwarded");
+        parts.headers.remove("x-bebox-forwarded-sig");
+        parts.headers.remove("x-bebox-client-ip");
+        if let Some(orig_ip) = verified_forward_ip {
+            effective_peer_ip = orig_ip;
+        }
+
+        let is_mutating = matches!(parts.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
         if is_mutating
-            && !already_forwarded
+            && verified_forward_ip.is_none()
             && let Some(cluster) = &state.cluster
             && cluster.forward_to_leader()
         {
@@ -455,25 +518,34 @@ async fn serve_one(
                 cluster.leader_url()
             };
             if let Some(leader_url) = target_leader {
-                let query = parts.uri.query().unwrap_or("");
+                let sig =
+                    cluster.sign_forward_header(parts.method.as_str(), &path, query_str, peer_ip);
                 return forward_http_to_leader(
                     &state.client,
                     &leader_url,
                     &path,
-                    query,
+                    query_str,
                     &parts.method,
                     &parts.headers,
+                    peer_ip,
+                    &sig,
                     collected,
                 )
                 .await;
             }
         }
     }
+    #[cfg(not(feature = "cluster"))]
+    {
+        parts.headers.remove("x-bebox-forwarded");
+        parts.headers.remove("x-bebox-forwarded-sig");
+        parts.headers.remove("x-bebox-client-ip");
+    }
 
     let req_bytes = http::Request::from_parts(parts, collected);
     let handled = state
         .engine
-        .handle_request_with_tls(req_bytes, peer_ip, is_tls)
+        .handle_request_with_tls(req_bytes, effective_peer_ip, is_tls)
         .await;
 
     let mut builder = http::Response::builder().status(handled.status);
@@ -489,10 +561,13 @@ async fn serve_one(
 async fn serve_admin(
     state: Arc<ServerState>,
     req: http::Request<hyper::body::Incoming>,
-    client_ip: IpAddr,
+    peer_ip: IpAddr,
+    dedicated_admin_port: bool,
 ) -> http::Response<BoxBody> {
     let path = req.uri().path().to_string();
-    if path == "/_bebox/health" && (req.method() == http::Method::GET || req.method() == http::Method::HEAD) {
+    if path == "/_bebox/health"
+        && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
+    {
         return json_resp(
             StatusCode::OK,
             serde_json::json!({
@@ -504,11 +579,25 @@ async fn serve_admin(
         );
     }
 
-    if let Err((status, msg)) = state.engine.verify_admin_request(req.headers(), client_ip) {
+    let query = req.uri().query().unwrap_or("").to_string();
+    #[cfg(feature = "cluster")]
+    let verified_forward_ip = state
+        .cluster
+        .as_ref()
+        .and_then(|c| c.verify_forward_header(req.method().as_str(), &path, &query, req.headers()));
+    #[cfg(feature = "cluster")]
+    let check_ip = verified_forward_ip.unwrap_or(peer_ip);
+    #[cfg(not(feature = "cluster"))]
+    let check_ip = peer_ip;
+
+    if let Err((status, msg)) =
+        state
+            .engine
+            .verify_admin_request_on_port(req.headers(), check_ip, dedicated_admin_port)
+    {
         return json_resp(status, serde_json::json!({ "error": msg }));
     }
 
-    let query = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
     let headers_clone = req.headers().clone();
     let allow_looser = query.contains("allow_looser=true")
@@ -546,9 +635,18 @@ async fn serve_admin(
         );
     }
 
-    let body_bytes = match req.into_body().collect().await {
+    let body_bytes = match Limited::new(req.into_body(), 64 * 1024 * 1024)
+        .collect()
+        .await
+    {
         Ok(c) => c.to_bytes(),
-        Err(_) => {
+        Err(err) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                return json_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({ "error": "admin request body exceeds 64 MiB limit" }),
+                );
+            }
             return json_resp(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({ "error": "failed to read admin request body" }),
@@ -560,9 +658,10 @@ async fn serve_admin(
     #[cfg(feature = "cluster")]
     if let Some(cluster) = &state.cluster
         && cluster.forward_to_leader()
-        && !headers_clone.contains_key("x-bebox-forwarded")
+        && verified_forward_ip.is_none()
         && let Some(leader_url) = cluster.leader_url()
     {
+        let sig = cluster.sign_forward_header(method.as_str(), &path, &query, check_ip);
         return forward_http_to_leader(
             &state.client,
             &leader_url,
@@ -570,6 +669,8 @@ async fn serve_admin(
             &query,
             &method,
             &headers_clone,
+            check_ip,
+            &sig,
             body_bytes,
         )
         .await;
@@ -711,6 +812,7 @@ fn execute_cartridge_op(
 }
 
 #[cfg(feature = "cluster")]
+#[allow(clippy::too_many_arguments)]
 async fn forward_http_to_leader(
     client: &HttpsClient,
     leader_url: &str,
@@ -718,6 +820,8 @@ async fn forward_http_to_leader(
     query: &str,
     method: &http::Method,
     headers: &http::HeaderMap,
+    client_ip: IpAddr,
+    forward_sig: &str,
     body: Bytes,
 ) -> http::Response<BoxBody> {
     let q = if query.is_empty() {
@@ -729,7 +833,9 @@ async fn forward_http_to_leader(
     let mut b = http::Request::builder()
         .method(method.clone())
         .uri(&uri)
-        .header("x-bebox-forwarded", "1");
+        .header("x-bebox-forwarded", "1")
+        .header("x-bebox-client-ip", client_ip.to_string())
+        .header("x-bebox-forwarded-sig", forward_sig);
     for (k, v) in headers {
         let name = k.as_str();
         if matches!(
@@ -740,6 +846,9 @@ async fn forward_http_to_leader(
                 | "transfer-encoding"
                 | "upgrade"
                 | "content-length"
+                | "x-bebox-forwarded"
+                | "x-bebox-forwarded-sig"
+                | "x-bebox-client-ip"
         ) {
             continue;
         }
@@ -754,11 +863,15 @@ async fn forward_http_to_leader(
     match client.request(req).await {
         Ok(resp) => {
             let (parts, incoming) = resp.into_parts();
-            let bytes = incoming
-                .collect()
-                .await
-                .map(|c| c.to_bytes())
-                .unwrap_or_default();
+            let bytes = match Limited::new(incoming, 64 * 1024 * 1024).collect().await {
+                Ok(c) => c.to_bytes(),
+                Err(_) => {
+                    return json_resp(
+                        StatusCode::BAD_GATEWAY,
+                        serde_json::json!({ "error": "leader response exceeded 64 MiB limit" }),
+                    );
+                }
+            };
             let mut out = http::Response::builder().status(parts.status);
             for (k, v) in &parts.headers {
                 let name = k.as_str();
@@ -787,17 +900,26 @@ fn json_resp(status: StatusCode, val: serde_json::Value) -> http::Response<BoxBo
         .unwrap()
 }
 
+struct StreamCountGuard(Arc<BeboxEngine>);
+
+impl Drop for StreamCountGuard {
+    fn drop(&mut self) {
+        self.0
+            .active_streams
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn serve_sse(
     engine: Arc<BeboxEngine>,
     stream_cfg: bebox_core::StreamRoute,
-    query: &str,
+    filter_key: Option<String>,
+    preflight_headers: &http::HeaderMap,
 ) -> http::Response<BoxBody> {
-    let filter_key = stream_cfg.key_query.as_deref().and_then(|param| {
-        query.split('&').find_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == param).then(|| v.to_string())
-        })
-    });
+    engine
+        .active_streams
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let guard = StreamCountGuard(Arc::clone(&engine));
 
     let (tx, rx_frames) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
 
@@ -852,8 +974,7 @@ fn serve_sse(
                         let key_ok = match &filter_key {
                             None => true,
                             Some(fk) => {
-                                c.key.as_str() == Some(fk.as_str())
-                                    || c.key.to_string() == *fk
+                                c.key.as_str() == Some(fk.as_str()) || c.key.to_string() == *fk
                             }
                         };
                         table_ok && key_ok
@@ -875,16 +996,32 @@ fn serve_sse(
         });
     }
 
-    let stream = ReceiverStream(rx_frames);
-    http::Response::builder()
+    let stream = ReceiverStream(rx_frames, guard);
+    let mut rb = http::Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
-        .body(StreamBody::new(stream).boxed())
-        .unwrap()
+        .header("x-content-type-options", "nosniff");
+    for (k, v) in preflight_headers {
+        if matches!(
+            k.as_str(),
+            "content-type"
+                | "content-length"
+                | "transfer-encoding"
+                | "cache-control"
+                | "x-content-type-options"
+        ) {
+            continue;
+        }
+        rb = rb.header(k, v);
+    }
+    rb.body(StreamBody::new(stream).boxed()).unwrap()
 }
 
-struct ReceiverStream(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>);
+struct ReceiverStream(
+    mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
+    #[allow(dead_code)] StreamCountGuard,
+);
 
 impl futures_core::Stream for ReceiverStream {
     type Item = Result<Frame<Bytes>, Infallible>;

@@ -18,16 +18,14 @@ use std::time::Duration;
 
 use bebox_abi::{OutboundRequest, OutboundResponse};
 use bebox_core::config::ProjectSource;
-use bebox_runtime::{
-    AppStore, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor,
-};
+use bebox_runtime::{AppStore, BeboxEngine, BoxClock, BoxRng, HandledResponse, OutboundExecutor};
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use unsworn_core::pipeline::FetchError;
 pub use cluster::{SimCluster, SimNode};
 pub use rodedb::SimDir as StoreSimDir;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 pub use sim_dir::SimDir;
+use unsworn_core::pipeline::FetchError;
 
 /// Controllable deterministic virtual clock.
 pub struct SimClock {
@@ -95,8 +93,11 @@ pub struct RecordedOutbound {
     pub body: Option<Value>,
 }
 
-type OutboundResponder =
-    Box<dyn Fn(&str, &BTreeMap<String, String>, &OutboundRequest) -> Result<OutboundResponse, String> + Send + Sync>;
+type OutboundResponder = Box<
+    dyn Fn(&str, &BTreeMap<String, String>, &OutboundRequest) -> Result<OutboundResponse, String>
+        + Send
+        + Sync,
+>;
 
 type RawHttpMock =
     Box<dyn Fn(&http::Request<Bytes>) -> Result<http::Response<Bytes>, String> + Send + Sync>;
@@ -130,7 +131,11 @@ impl MockOutbound {
 
     pub fn set_responder<F>(&self, f: F)
     where
-        F: Fn(&str, &BTreeMap<String, String>, &OutboundRequest) -> Result<OutboundResponse, String>
+        F: Fn(
+                &str,
+                &BTreeMap<String, String>,
+                &OutboundRequest,
+            ) -> Result<OutboundResponse, String>
             + Send
             + Sync
             + 'static,
@@ -142,7 +147,10 @@ impl MockOutbound {
     /// remote JWKS `[auth.jwt] url = "https://..."` and `proxy` routes inside `SimBox`).
     pub fn register_http_mock<F>(&self, url_prefix: impl Into<String>, handler: F)
     where
-        F: Fn(&http::Request<Bytes>) -> Result<http::Response<Bytes>, String> + Send + Sync + 'static,
+        F: Fn(&http::Request<Bytes>) -> Result<http::Response<Bytes>, String>
+            + Send
+            + Sync
+            + 'static,
     {
         self.raw_http_mocks
             .lock()
@@ -201,7 +209,11 @@ impl OutboundExecutor for MockOutbound {
         let url = request.uri().to_string();
         let res = {
             let mocks = self.raw_http_mocks.lock().unwrap();
-            match mocks.iter().rev().find(|(prefix, _)| url.starts_with(prefix)) {
+            match mocks
+                .iter()
+                .rev()
+                .find(|(prefix, _)| url.starts_with(prefix))
+            {
                 Some((_, h)) => h(&request).map_err(FetchError::Connect),
                 None => Err(FetchError::Connect(format!(
                     "no MockOutbound HTTP mock registered for `{url}`"
@@ -225,7 +237,11 @@ impl OutboundExecutor for MockOutbound {
         let url = request.uri().to_string();
         let res = {
             let mocks = self.raw_http_mocks.lock().unwrap();
-            match mocks.iter().rev().find(|(prefix, _)| url.starts_with(prefix)) {
+            match mocks
+                .iter()
+                .rev()
+                .find(|(prefix, _)| url.starts_with(prefix))
+            {
                 Some((_, h)) => h(&request),
                 None => Err(format!("no MockOutbound proxy mock registered for `{url}`")),
             }
@@ -260,11 +276,7 @@ pub struct SimBox {
 
 impl SimBox {
     /// Boots the full `bebox` stack deterministically from `seed` with zero real I/O.
-    pub fn start(
-        source: &dyn ProjectSource,
-        config_file: &str,
-        seed: u64,
-    ) -> Result<Self, String> {
+    pub fn start(source: &dyn ProjectSource, config_file: &str, seed: u64) -> Result<Self, String> {
         let base_time_ms = 1_700_000_000_000u64.wrapping_add(seed % 1_000_000);
         let clock = Arc::new(SimClock::new(base_time_ms));
         let outbound = Arc::new(MockOutbound::new());
@@ -300,7 +312,8 @@ impl SimBox {
     ) -> Result<Self, String> {
         let rng = Arc::new(SimRng::new(seed));
         let compiled = bebox_core::compile_project(source, config_file)?;
-        let store_dir = store_dir.unwrap_or_else(|| rodedb::SimDir::new(seed.wrapping_add(0x5702_E000)));
+        let store_dir =
+            store_dir.unwrap_or_else(|| rodedb::SimDir::new(seed.wrapping_add(0x5702_E000)));
         let sim_store = match &compiled.store_config {
             Some(scfg) => Some(Arc::new(AppStore::open_sim_dir(
                 store_dir.clone(),

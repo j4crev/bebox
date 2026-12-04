@@ -130,8 +130,7 @@ async fn main() -> ExitCode {
             Ok(compiled) => {
                 let store_summary = match (&compiled.store_config, &compiled.store_catalog) {
                     (Some(scfg), Some(cat)) => {
-                        let idx_count: usize =
-                            cat.tables.values().map(|t| t.indexes.len()).sum();
+                        let idx_count: usize = cat.tables.values().map(|t| t.indexes.len()).sum();
                         format!(
                             "{} tables / {} indexes / {} projections / {} queries",
                             cat.tables.len(),
@@ -166,7 +165,11 @@ async fn main() -> ExitCode {
                 );
                 for q in &compiled.store_queries {
                     for w in &q.warnings {
-                        eprintln!("warning: [store.queries.{}]: {}", q.name, format_plan_warning(w));
+                        eprintln!(
+                            "warning: [store.queries.{}]: {}",
+                            q.name,
+                            format_plan_warning(w)
+                        );
                     }
                 }
                 ExitCode::SUCCESS
@@ -334,18 +337,15 @@ async fn main() -> ExitCode {
                 } else {
                     cli.dir.join(&rel_out)
                 };
-                let generated = match generate_container_image(
-                    &source,
-                    &cli.config,
-                    &out_dir,
-                    from.as_deref(),
-                ) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
+                let generated =
+                    match generate_container_image(&source, &cli.config, &out_dir, from.as_deref())
+                    {
+                        Ok(g) => g,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
 
                 let mut summary_parts = Vec::new();
                 if generated.tier2_native_build {
@@ -380,15 +380,11 @@ async fn main() -> ExitCode {
                     "  build    docker build -f {df_display} -t {tag} {}",
                     cli.dir.display()
                 );
-                println!(
-                    "  run      docker run -p 8080:8080 -v {tag}-data:/data{env_flags} {tag}"
-                );
+                println!("  run      docker run -p 8080:8080 -v {tag}-data:/data{env_flags} {tag}");
                 ExitCode::SUCCESS
             }
             other => {
-                eprintln!(
-                    "error: unsupported target `{other}` (expected `native` or `image`)"
-                );
+                eprintln!("error: unsupported target `{other}` (expected `native` or `image`)");
                 ExitCode::FAILURE
             }
         },

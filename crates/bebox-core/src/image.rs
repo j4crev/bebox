@@ -73,6 +73,8 @@ pub fn generate_container_image(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_BEBOX_IMAGE)
         .to_string();
+    validate_safe_dockerfile_value("from_image", &bebox_image)?;
+    validate_safe_dockerfile_path("config_file", config_file)?;
 
     // 1. Check whether any route, `before` hook, or `[[function]]` uses a Tier 2 `.rs` native handler.
     let mut tier2_native_build = false;
@@ -137,6 +139,10 @@ pub fn generate_container_image(
         .map(|d| d.dir.clone())
         .unwrap_or_else(|| "data".to_string());
     let store_dir = compiled.store_config.as_ref().map(|s| s.dir.clone());
+    validate_safe_dockerfile_path("[db].dir", &db_dir)?;
+    if let Some(ref sdir) = store_dir {
+        validate_safe_dockerfile_path("[store].dir", sdir)?;
+    }
     let bin_name = sanitize_bin_name(&compiled.app.name);
 
     let dockerfile = render_dockerfile(
@@ -188,9 +194,7 @@ pub fn generate_container_image(
 
 fn classify_worker(wcfg: &WorkerConfig) -> Option<WorkerTool> {
     let first = wcfg.command.first()?.rsplit('/').next()?;
-    if matches!(first, "python" | "python3" | "uv")
-        || wcfg.extensions.iter().any(|e| e == ".py")
-    {
+    if matches!(first, "python" | "python3" | "uv") || wcfg.extensions.iter().any(|e| e == ".py") {
         Some(WorkerTool::Python)
     } else if matches!(first, "bun" | "bunx") {
         Some(WorkerTool::Bun)
@@ -601,4 +605,31 @@ fn sanitize_bin_name(name: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn validate_safe_dockerfile_value(label: &str, s: &str) -> Result<(), String> {
+    if s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '"' | '\'' | '$' | '`' | '\\' | ';' | '&' | '|' | '<' | '>' | ' '
+            )
+    }) {
+        return Err(format!(
+            "unsafe characters in `{label}` (`{s}`) for Dockerfile generation"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_safe_dockerfile_path(label: &str, s: &str) -> Result<(), String> {
+    validate_safe_dockerfile_value(label, s)?;
+    for comp in Path::new(s).components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!(
+                "`{label}` (`{s}`) must not contain `..` parent traversal in Dockerfile generation"
+            ));
+        }
+    }
+    Ok(())
 }
