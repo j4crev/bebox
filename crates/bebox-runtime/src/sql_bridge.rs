@@ -8,6 +8,14 @@ use serde_json::Value as JsonVal;
 /// Internal `rodedb` table used for atomic transactional outbox job staging (`tx.enqueue`).
 pub const OUTBOX_TABLE: &str = "__bebox_outbox";
 
+/// One incremental timestamped `[sql]` (`rodedb`) `RODERP01` WAL frame for S3/R2 PITR streaming.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlWalFrame {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub frame: Vec<u8>,
+}
+
 /// One job staged atomically inside a `[sql]` (`rodedb`) transaction awaiting flush to `SystemDb`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboxEntry {
@@ -186,12 +194,29 @@ mod imp {
             shadow_mode: bool,
             replicator: Option<&dyn SqlReplicator>,
         ) -> Result<(JsonVal, RodeReadSet, Vec<Vec<u8>>), String> {
+            let (res, rs, touched, _) =
+                self.run_sql_json_with_wal(sql, params, shadow_mode, replicator, false)?;
+            Ok((res, rs, touched))
+        }
+
+        /// Executes a SQL query or DML statement, optionally capturing the deterministic
+        /// `RODERP01` replication frame (`Some((seq, frame_bytes))`) for continuous PITR backups.
+        /// Return type for [`AppSql::run_sql_json_with_wal`].
+        #[allow(clippy::type_complexity)]
+        pub fn run_sql_json_with_wal(
+            &self,
+            sql: &str,
+            params: &[JsonVal],
+            shadow_mode: bool,
+            replicator: Option<&dyn SqlReplicator>,
+            capture_wal: bool,
+        ) -> Result<(JsonVal, RodeReadSet, Vec<Vec<u8>>, Option<(u64, Vec<u8>)>), String> {
             let rode_params: Vec<RodeValue> = params.iter().map(json_to_rode_value).collect();
             if shadow_mode {
                 let mut tx = self.begin_tx(true);
                 let res = tx.query_sql(sql, &rode_params)?;
                 let rs = tx.finish_shadow();
-                return Ok((query_result_to_json(&res), rs, Vec::new()));
+                return Ok((query_result_to_json(&res), rs, Vec::new(), None));
             }
             const MAX_SSI_RETRIES: usize = 8;
             for attempt in 0..MAX_SSI_RETRIES {
@@ -203,15 +228,42 @@ mod imp {
                 let touched = tx.pending_write_keys();
                 if touched.is_empty() {
                     let rs = tx.read_set();
-                    return Ok((query_result_to_json(&res), rs, Vec::new()));
+                    return Ok((query_result_to_json(&res), rs, Vec::new(), None));
                 }
                 if let Some(rep) = replicator {
                     match tx.prepare_replication_frame() {
                         Ok((frame, rs)) => {
-                            if !frame.is_empty() {
+                            let wal_out = if capture_wal && !frame.is_empty() {
+                                let cloned = frame.clone();
                                 rep.propose_sql_frame(frame)?;
+                                Some((self.published_seq(), cloned))
+                            } else {
+                                if !frame.is_empty() {
+                                    rep.propose_sql_frame(frame)?;
+                                }
+                                None
+                            };
+                            return Ok((query_result_to_json(&res), rs, touched, wal_out));
+                        }
+                        Err(e) if is_ssi_conflict_err(&e) && attempt + 1 < MAX_SSI_RETRIES => {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if capture_wal {
+                    match tx.prepare_replication_frame() {
+                        Ok((frame, rs)) => {
+                            if frame.is_empty() {
+                                return Ok((query_result_to_json(&res), rs, touched, None));
                             }
-                            return Ok((query_result_to_json(&res), rs, touched));
+                            let seq = self.apply_replication_frame(0, &frame)?;
+                            return Ok((
+                                query_result_to_json(&res),
+                                rs,
+                                touched,
+                                Some((seq, frame)),
+                            ));
                         }
                         Err(e) if is_ssi_conflict_err(&e) && attempt + 1 < MAX_SSI_RETRIES => {
                             continue;
@@ -220,7 +272,7 @@ mod imp {
                     }
                 }
                 match tx.commit() {
-                    Ok((_seq, rs)) => return Ok((query_result_to_json(&res), rs, touched)),
+                    Ok((_seq, rs)) => return Ok((query_result_to_json(&res), rs, touched, None)),
                     Err(e) if is_ssi_conflict_err(&e) && attempt + 1 < MAX_SSI_RETRIES => continue,
                     Err(e) => return Err(e),
                 }
@@ -1000,6 +1052,18 @@ mod stub {
             _shadow_mode: bool,
             _replicator: Option<&dyn SqlReplicator>,
         ) -> Result<(JsonVal, (), Vec<Vec<u8>>), String> {
+            Err(SQL_DISABLED_ERR.to_string())
+        }
+
+        #[allow(clippy::type_complexity)]
+        pub fn run_sql_json_with_wal(
+            &self,
+            _sql: &str,
+            _params: &[JsonVal],
+            _shadow_mode: bool,
+            _replicator: Option<&dyn SqlReplicator>,
+            _capture_wal: bool,
+        ) -> Result<(JsonVal, (), Vec<Vec<u8>>, Option<(u64, Vec<u8>)>), String> {
             Err(SQL_DISABLED_ERR.to_string())
         }
 

@@ -1,6 +1,6 @@
 {
   "name": "@bebox/sdk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "TypeScript and JavaScript SDK for in-process bebox handlers.",
   "license": "MIT",
   "type": "module",

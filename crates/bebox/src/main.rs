@@ -5,11 +5,14 @@ use std::process::ExitCode;
 
 use bebox_abi::{Cartridge, CartridgeOp};
 use bebox_core::config::{
-    FsSource, compile_project, format_plan_warning, pack_cartridge, render_sql_plan,
+    FsSource, ProjectSource, compile_project, format_plan_warning, pack_cartridge, render_sql_plan,
 };
 use bebox_core::{BuildOptimizers, generate_container_image, generate_native_crate};
 use bebox_runtime::wasm::{WasmHandlerConfig, precompile_wasm};
-use bebox_runtime::{BoxClock, SystemClock, build_https_client, open_and_serve};
+use bebox_runtime::{
+    BoxClock, SystemClock, build_https_client, build_object_store, derive_encryption_key,
+    load_backup_manifest, open_and_serve, parse_pitr_timestamp_ms, restore_to_fs,
+};
 use bebox_sim::SimBox;
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -110,6 +113,52 @@ enum Command {
         /// Optional HTTP request to execute in format `METHOD /path` (repeatable).
         #[arg(long = "req")]
         requests: Vec<String>,
+    },
+    /// Inspect or trigger S3/R2 continuous backups configured in `[backup]`.
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+    /// Restore `[state]`, `[sql]`, and `SystemDb` from S3/R2 backups (with optional Point-in-Time Recovery).
+    Restore {
+        /// Target PITR timestamp (`RFC3339` UTC e.g. `2026-12-04T23:55:00Z`, or epoch milliseconds).
+        /// Omit to restore the latest available point in time.
+        #[arg(long)]
+        to: Option<String>,
+        /// Optional output root directory (defaults to the paths configured in `bebox.toml`).
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Overwrite existing non-empty local data directories.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Materialize an isolated local branch copy of a backup snapshot (for previews, migrations, or `bebox sim`).
+    Branch {
+        /// Branch name (created under `.bebox/branches/<name>`).
+        name: String,
+        /// Optional target PITR timestamp (`RFC3339` UTC or epoch ms).
+        #[arg(long)]
+        to: Option<String>,
+        /// Overwrite an existing local branch directory of the same name.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupAction {
+    /// Print backup status and recoverable PITR window from the configured `[backup]` store.
+    Status,
+    /// List all base snapshots and attached incremental WAL segments in the configured `[backup]` store.
+    List,
+    /// Trigger an immediate base snapshot on a running `bebox` server (`POST /_bebox/backup/now`).
+    Now {
+        /// Target `bebox` HTTP or HTTPS URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Admin Bearer token matching `[admin].token` (or `BEBOX_ADMIN_TOKEN`).
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
     },
 }
 
@@ -250,6 +299,48 @@ async fn main() -> ExitCode {
                             w.name, w.handler, w.max_retries, w.backoff_ms, w.max_backoff_ms
                         );
                     }
+                }
+                if let Some(ref t) = compiled.tls
+                    && t.is_active()
+                {
+                    println!("=== native [tls] HTTPS / ACME ===");
+                    let mode = if t.cert.is_some() && t.key.is_some() {
+                        "static-pem"
+                    } else if t.self_signed {
+                        "self-signed"
+                    } else if t.acme_enabled() {
+                        "acme-http01"
+                    } else {
+                        "tls"
+                    };
+                    println!(
+                        "  mode={mode} domains={:?} http3={} hsts={} http_redirect={} http_listen={} cache_dir=`{}` renew_before={}d",
+                        t.domains,
+                        t.http3,
+                        t.effective_hsts(),
+                        t.http_redirect,
+                        t.http_listen.as_deref().unwrap_or("auto(:80 when :443)"),
+                        t.effective_cache_dir(),
+                        t.renew_before_days,
+                    );
+                    if t.acme_enabled() {
+                        println!("  acme_directory={}", t.effective_acme_directory());
+                    }
+                }
+                if let Some(ref b) = compiled.backup {
+                    println!("=== continuous [backup] PITR ===");
+                    println!(
+                        "  enabled={} target={}/{} prefix=`{}` wal={} snapshot={} retention={}d encrypted={} auto_restore={}",
+                        b.enabled,
+                        b.effective_endpoint(),
+                        b.bucket,
+                        b.effective_prefix(&compiled.app.name),
+                        b.wal_interval,
+                        b.snapshot_interval,
+                        b.retention_days,
+                        b.encryption_key.as_deref().is_some_and(|k| !k.is_empty()),
+                        b.auto_restore_if_empty,
+                    );
                 }
                 ExitCode::SUCCESS
             }
@@ -579,6 +670,270 @@ async fn main() -> ExitCode {
             let transcript_json = serde_json::to_string_pretty(&sim.transcript()).unwrap();
             println!("{transcript_json}");
             ExitCode::SUCCESS
+        }
+        Command::Backup { action } => match action {
+            BackupAction::Status | BackupAction::List => {
+                let compiled = match compile_project(&source, &cli.config) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let Some(ref bcfg) = compiled.backup else {
+                    eprintln!(
+                        "error: no `[backup]` section configured in `{}`",
+                        cli.config
+                    );
+                    return ExitCode::FAILURE;
+                };
+                let store = match build_object_store(bcfg, source.fs_root()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let prefix = bcfg.effective_prefix(&compiled.app.name);
+                match load_backup_manifest(store.as_ref(), &prefix) {
+                    Ok(None) => {
+                        println!("No backups found yet under `{prefix}`.");
+                        ExitCode::SUCCESS
+                    }
+                    Ok(Some(manifest)) => {
+                        if matches!(action, BackupAction::Status) {
+                            let earliest = manifest.snapshots.first().map(|s| s.created_at_ms);
+                            let latest = manifest.snapshots.last().map(|s| {
+                                s.wal_segments
+                                    .iter()
+                                    .map(|w| w.max_time_ms)
+                                    .max()
+                                    .unwrap_or(s.created_at_ms)
+                                    .max(s.created_at_ms)
+                            });
+                            let wal_count: usize = manifest
+                                .snapshots
+                                .iter()
+                                .map(|s| s.wal_segments.len())
+                                .sum();
+                            println!(
+                                "backup `{}` (prefix=`{prefix}`): {} snapshot(s), {} WAL segment(s), pitr_window={:?}..={:?}ms",
+                                manifest.app_name,
+                                manifest.snapshots.len(),
+                                wal_count,
+                                earliest,
+                                latest
+                            );
+                        } else {
+                            println!(
+                                "=== backups for `{}` (prefix=`{prefix}`) ===",
+                                manifest.app_name
+                            );
+                            for s in &manifest.snapshots {
+                                println!(
+                                    "  {} created_at={}ms v{} encrypted={} sys_seq={} state_seq={:?} sql_seq={:?} wal_segments={}",
+                                    s.snap_id,
+                                    s.created_at_ms,
+                                    s.cartridge_version,
+                                    s.encrypted,
+                                    s.system_seq,
+                                    s.state_seq,
+                                    s.sql_seq,
+                                    s.wal_segments.len(),
+                                );
+                            }
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            BackupAction::Now { url, token } => {
+                let endpoint = format!("{}/_bebox/backup/now", url.trim_end_matches('/'));
+                let mut builder = http::Request::builder().method("POST").uri(&endpoint);
+                if let Some(tok) = token {
+                    builder = builder.header("authorization", format!("Bearer {tok}"));
+                }
+                let req = match builder.body(Full::new(Bytes::new())) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let client = match build_https_client(&[], false) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("failed to build HTTPS client: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match client.request(req).await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let body = resp
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        println!("{} {}", status.as_u16(), String::from_utf8_lossy(&body));
+                        if status.is_success() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::FAILURE
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("backup request failed: {e}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
+        Command::Restore { to, out, force } => {
+            let compiled = match compile_project(&source, &cli.config) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(ref bcfg) = compiled.backup else {
+                eprintln!(
+                    "error: no `[backup]` section configured in `{}`",
+                    cli.config
+                );
+                return ExitCode::FAILURE;
+            };
+            let target_ms = match to {
+                Some(ref raw) => match parse_pitr_timestamp_ms(raw) {
+                    Ok(ms) => Some(ms),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let store = match build_object_store(bcfg, source.fs_root()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let prefix = bcfg.effective_prefix(&compiled.app.name);
+            let enc_key = bcfg
+                .encryption_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(derive_encryption_key);
+            match restore_to_fs(
+                &compiled,
+                &source,
+                store.as_ref(),
+                &prefix,
+                enc_key.as_ref(),
+                target_ms,
+                out.as_deref(),
+                force,
+            ) {
+                Ok(rep) => {
+                    println!(
+                        "Restored `{}` from {} (created_at={}ms, target={:?}ms; replayed WAL: system={}, state={}, sql={})",
+                        compiled.app.name,
+                        rep.snap_id,
+                        rep.snapshot_created_at_ms,
+                        rep.target_time_ms,
+                        rep.system_wal_replayed,
+                        rep.state_wal_replayed,
+                        rep.sql_wal_replayed
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Branch { name, to, force } => {
+            if name.trim().is_empty()
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains("..")
+            {
+                eprintln!("error: invalid branch name `{name}`");
+                return ExitCode::FAILURE;
+            }
+            let compiled = match compile_project(&source, &cli.config) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(ref bcfg) = compiled.backup else {
+                eprintln!(
+                    "error: no `[backup]` section configured in `{}`",
+                    cli.config
+                );
+                return ExitCode::FAILURE;
+            };
+            let target_ms = match to {
+                Some(ref raw) => match parse_pitr_timestamp_ms(raw) {
+                    Ok(ms) => Some(ms),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let store = match build_object_store(bcfg, source.fs_root()) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let prefix = bcfg.effective_prefix(&compiled.app.name);
+            let enc_key = bcfg
+                .encryption_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(derive_encryption_key);
+            let branch_dir = cli.dir.join(".bebox").join("branches").join(&name);
+            match restore_to_fs(
+                &compiled,
+                &source,
+                store.as_ref(),
+                &prefix,
+                enc_key.as_ref(),
+                target_ms,
+                Some(&branch_dir),
+                force,
+            ) {
+                Ok(rep) => {
+                    println!(
+                        "Created local snapshot branch `{name}` at `{}` (from {}, replayed WAL: system={}, state={}, sql={})",
+                        branch_dir.display(),
+                        rep.snap_id,
+                        rep.system_wal_replayed,
+                        rep.state_wal_replayed,
+                        rep.sql_wal_replayed
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

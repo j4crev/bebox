@@ -372,35 +372,294 @@ pub struct WorkerConfig {
 }
 
 /// `[tls]` section in `bebox.toml` for native TLS, ACME (Let's Encrypt), and HTTP/3.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+/// Default Let's Encrypt ACME v2 production directory URL.
+pub const LETS_ENCRYPT_PRODUCTION_DIRECTORY: &str =
+    "https://acme-v02.api.letsencrypt.org/directory";
+/// Default Let's Encrypt ACME v2 staging directory URL.
+pub const LETS_ENCRYPT_STAGING_DIRECTORY: &str =
+    "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TlsConfig {
-    /// Enable TLS listener (auto-enabled if `cert` or `domains` is provided).
+    /// Enable TLS listener (auto-enabled if `cert`, `self_signed`, or `domains` is provided).
     #[serde(default)]
     pub enabled: bool,
-    /// Path to PEM certificate chain (for static/self-signed certs).
+    /// Path to PEM certificate chain (for static/self-signed certs). Supports `{env.VAR}`.
     #[serde(default)]
     pub cert: Option<String>,
-    /// Path to PEM private key.
+    /// Path to PEM private key. Supports `{env.VAR}`.
     #[serde(default)]
     pub key: Option<String>,
-    /// Automatic ACME domains (e.g. `["api.example.com"]`).
+    /// Automatic ACME domains (e.g. `["bebox.run", "www.bebox.run"]`).
     #[serde(default)]
     pub domains: Vec<String>,
-    /// Contact email for ACME account registration.
+    /// Contact email for ACME account registration (supports `{env.VAR}`).
     #[serde(default)]
     pub acme_email: Option<String>,
-    /// ACME directory URL (defaults to Let's Encrypt production; use staging for testing).
+    /// ACME directory URL (defaults to Let's Encrypt production; use `acme_staging = true`
+    /// or set explicitly for staging/custom ACME servers). Supports `{env.VAR}`.
     #[serde(default)]
     pub acme_directory: Option<String>,
-    /// Directory where ACME account keys and issued certificates are cached.
+    /// Use Let's Encrypt staging directory when `acme_directory` is omitted (default: `false`).
+    #[serde(default)]
+    pub acme_staging: bool,
+    /// Directory where ACME account keys and issued certificates are cached (default: `"data/acme"`).
+    /// Supports `{env.VAR}`.
     #[serde(default)]
     pub cache_dir: Option<String>,
+    /// Days before certificate expiry to trigger automatic ACME renewal (default: `30`).
+    #[serde(default = "default_renew_before_days")]
+    pub renew_before_days: u64,
     /// Enable HTTP/3 (QUIC) on the same UDP port as TLS (default: `true` when TLS is on).
     #[serde(default = "default_true")]
     pub http3: bool,
     /// Generate an ephemeral self-signed dev certificate if `cert`/`key` and `domains` are absent.
     #[serde(default)]
     pub self_signed: bool,
+    /// Plaintext HTTP bind address for ACME HTTP-01 challenges and HTTP → HTTPS redirects
+    /// (e.g. `"0.0.0.0:80"`). Supports `{env.VAR}`.
+    /// When omitted and TLS listens on port `443` (with `http_redirect = true` or ACME enabled),
+    /// defaults to `<https-ip>:80`.
+    #[serde(default)]
+    pub http_listen: Option<String>,
+    /// Automatically redirect plaintext HTTP requests on the companion HTTP listener to `https://`
+    /// (`308 Permanent Redirect`) while serving `/.well-known/acme-challenge/*` directly.
+    /// Default: `true`.
+    #[serde(default = "default_true")]
+    pub http_redirect: bool,
+    /// Optional external HTTPS port used in redirect `Location` headers (omitted when `443`).
+    /// Defaults to the active HTTPS listener port.
+    #[serde(default)]
+    pub https_port: Option<u16>,
+    /// Send `Strict-Transport-Security: max-age=31536000` on HTTPS responses.
+    /// Defaults to `true` for non-self-signed TLS, `false` for `self_signed`.
+    #[serde(default)]
+    pub hsts: Option<bool>,
+}
+
+fn default_renew_before_days() -> u64 {
+    30
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cert: None,
+            key: None,
+            domains: Vec::new(),
+            acme_email: None,
+            acme_directory: None,
+            acme_staging: false,
+            cache_dir: None,
+            renew_before_days: default_renew_before_days(),
+            http3: true,
+            self_signed: false,
+            http_listen: None,
+            http_redirect: true,
+            https_port: None,
+            hsts: None,
+        }
+    }
+}
+
+impl TlsConfig {
+    /// Returns `true` if TLS termination should be activated.
+    pub fn is_active(&self) -> bool {
+        self.enabled || self.self_signed || self.cert.is_some() || !self.domains.is_empty()
+    }
+
+    /// Returns `true` if native ACME auto-issuance and renewal should run.
+    pub fn acme_enabled(&self) -> bool {
+        self.is_active()
+            && !self.self_signed
+            && self.cert.is_none()
+            && self.key.is_none()
+            && !self.domains.is_empty()
+    }
+
+    /// Returns the effective ACME directory URL.
+    pub fn effective_acme_directory(&self) -> &str {
+        if let Some(dir) = self
+            .acme_directory
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            dir
+        } else if self.acme_staging {
+            LETS_ENCRYPT_STAGING_DIRECTORY
+        } else {
+            LETS_ENCRYPT_PRODUCTION_DIRECTORY
+        }
+    }
+
+    /// Returns the effective ACME cache directory path.
+    pub fn effective_cache_dir(&self) -> &str {
+        self.cache_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("data/acme")
+    }
+
+    /// Returns whether `Strict-Transport-Security` should be emitted on HTTPS responses.
+    pub fn effective_hsts(&self) -> bool {
+        self.hsts.unwrap_or(self.is_active() && !self.self_signed)
+    }
+}
+
+fn validate_tls_domain(raw: &str) -> Result<(), String> {
+    let d = raw.trim();
+    if d.is_empty() {
+        return Err("`[tls].domains` entries cannot be empty".into());
+    }
+    if d.starts_with("*.") || d.contains('*') {
+        return Err(format!(
+            "`[tls].domains` entry `{d}` uses a wildcard; ACME HTTP-01 requires explicit hostnames"
+        ));
+    }
+    if d.len() > 253
+        || d.contains("://")
+        || d.contains('/')
+        || d.contains('\\')
+        || d.contains(':')
+        || d.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "invalid hostname `{d}` in `[tls].domains` (expected a bare domain like `bebox.run`)"
+        ));
+    }
+    for label in d.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(format!(
+                "invalid DNS label `{label}` in `[tls].domains` entry `{d}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `[backup]` section in `bebox.toml` for continuous S3/R2 WAL & snapshot streaming and PITR.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BackupConfig {
+    /// Enable continuous backup streaming (default: `true` when `[backup]` is present).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional custom S3-compatible endpoint URL (e.g. Cloudflare R2, MinIO, Tigris)
+    /// or `file:///path/to/dir` for local filesystem backups.
+    /// Defaults to `https://s3.<region>.amazonaws.com` when omitted.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Target bucket name (or directory subdirectory when using `file://`).
+    #[serde(default)]
+    pub bucket: String,
+    /// AWS/S3 region (e.g. `"auto"` for Cloudflare R2, `"us-east-1"` for AWS S3).
+    #[serde(default = "default_backup_region")]
+    pub region: String,
+    /// Optional key prefix inside the bucket (defaults to `[app].name`).
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// S3 Access Key ID (supports `{env.VAR}`).
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    /// S3 Secret Access Key (supports `{env.VAR}`).
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    /// Optional STS Session Token (supports `{env.VAR}`).
+    #[serde(default)]
+    pub session_token: Option<String>,
+    /// Use path-style URLs (`<endpoint>/<bucket>/<key>`). Auto-enabled when `endpoint` is set.
+    #[serde(default)]
+    pub force_path_style: Option<bool>,
+    /// Incremental WAL flush interval (e.g. `"5s"`, `"10s"`, `"500ms"`). Default: `"5s"`.
+    #[serde(default = "default_wal_interval")]
+    pub wal_interval: String,
+    /// Full consistent base snapshot interval (e.g. `"1h"`, `"15m"`). Default: `"1h"`.
+    #[serde(default = "default_snapshot_interval")]
+    pub snapshot_interval: String,
+    /// Retention window in days for pruning old base snapshots and WAL segments (default: 14).
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    /// Optional 32-byte encryption key (64 hex chars or 32-byte raw passphrase hashed via SHA-256)
+    /// enabling client-side ChaCha20-Poly1305 AEAD encryption (supports `{env.VAR}`).
+    #[serde(default)]
+    pub encryption_key: Option<String>,
+    /// When `true` and local data directories are empty on startup, automatically restore the
+    /// latest backup from the configured object store before serving traffic.
+    #[serde(default)]
+    pub auto_restore_if_empty: bool,
+}
+
+fn default_backup_region() -> String {
+    "auto".to_string()
+}
+
+fn default_wal_interval() -> String {
+    "5s".to_string()
+}
+
+fn default_snapshot_interval() -> String {
+    "1h".to_string()
+}
+
+fn default_retention_days() -> u32 {
+    14
+}
+
+impl BackupConfig {
+    pub fn wal_interval_ms(&self) -> Result<u64, String> {
+        let ms = crate::cron::parse_duration_ms(&self.wal_interval)?;
+        if ms == 0 {
+            return Err("`[backup].wal_interval` must be > 0".into());
+        }
+        Ok(ms)
+    }
+
+    pub fn snapshot_interval_ms(&self) -> Result<u64, String> {
+        let ms = crate::cron::parse_duration_ms(&self.snapshot_interval)?;
+        if ms == 0 {
+            return Err("`[backup].snapshot_interval` must be > 0".into());
+        }
+        Ok(ms)
+    }
+
+    pub fn effective_prefix(&self, app_name: &str) -> String {
+        let raw = self
+            .prefix
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(app_name);
+        raw.trim().trim_matches('/').to_string()
+    }
+
+    pub fn effective_endpoint(&self) -> String {
+        if let Some(ref ep) = self.endpoint
+            && !ep.trim().is_empty()
+        {
+            return ep.trim().trim_end_matches('/').to_string();
+        }
+        format!("https://s3.{}.amazonaws.com", self.region)
+    }
+
+    pub fn is_local_file_store(&self) -> bool {
+        self.endpoint
+            .as_deref()
+            .is_some_and(|e| e.trim().starts_with("file://"))
+    }
+
+    pub fn use_path_style(&self) -> bool {
+        self.force_path_style.unwrap_or_else(|| {
+            self.endpoint
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+        })
+    }
 }
 
 /// Compiled result of a `bebox.toml` project.
@@ -411,6 +670,7 @@ pub struct CompiledBebox {
     pub admin: AdminConfig,
     pub cluster: Option<ClusterConfig>,
     pub tls: Option<TlsConfig>,
+    pub backup: Option<BackupConfig>,
     pub workers: BTreeMap<String, WorkerConfig>,
     pub state_config: Option<StateConfig>,
     pub state_schema: Option<DynamicSchema>,
@@ -1054,13 +1314,121 @@ fn compile_project_inner(
         }
     }
 
-    let tls: Option<TlsConfig> = match table.remove("tls") {
+    let mut tls: Option<TlsConfig> = match table.remove("tls") {
         Some(v) => Some(
             v.try_into()
                 .map_err(|e| format!("invalid `[tls]` section: {e}"))?,
         ),
         None => None,
     };
+    if let Some(ref mut t) = tls {
+        if let Some(ref v) = t.cert {
+            t.cert = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = t.key {
+            t.key = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = t.acme_email {
+            t.acme_email = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = t.acme_directory {
+            t.acme_directory = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = t.cache_dir {
+            t.cache_dir = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = t.http_listen {
+            t.http_listen = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if t.cert.is_some() != t.key.is_some() {
+            return Err("`[tls].cert` and `[tls].key` must both be set together".into());
+        }
+        let mut normalized_domains = Vec::with_capacity(t.domains.len());
+        for raw_domain in &t.domains {
+            let resolved = resolve_env_template(source, raw_domain, symbolic)?;
+            if !symbolic || !resolved.contains("__BEBOX_ENV_") {
+                validate_tls_domain(&resolved)?;
+            }
+            let lower = resolved.trim().to_ascii_lowercase();
+            if !normalized_domains.contains(&lower) {
+                normalized_domains.push(lower);
+            }
+        }
+        t.domains = normalized_domains;
+        if let Some(ref email) = t.acme_email
+            && (!symbolic || !email.contains("__BEBOX_ENV_"))
+        {
+            let trimmed = email.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(format!("invalid `[tls].acme_email` `{email}`"));
+            }
+        }
+        if let Some(ref dir) = t.acme_directory
+            && (!symbolic || !dir.contains("__BEBOX_ENV_"))
+        {
+            let trimmed = dir.trim();
+            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                return Err(format!(
+                    "`[tls].acme_directory` must start with `https://` or `http://`, got `{dir}`"
+                ));
+            }
+        }
+        if let Some(ref hl) = t.http_listen
+            && (!symbolic || !hl.contains("__BEBOX_ENV_"))
+        {
+            let trimmed = hl.trim();
+            if trimmed.parse::<std::net::SocketAddr>().is_err() {
+                return Err(format!(
+                    "invalid `[tls].http_listen` socket address `{hl}` (expected e.g. `0.0.0.0:80`)"
+                ));
+            }
+        }
+        if t.renew_before_days == 0 {
+            return Err("`[tls].renew_before_days` must be >= 1".into());
+        }
+    }
+
+    let mut backup: Option<BackupConfig> = match table.remove("backup") {
+        Some(v) => Some(
+            v.try_into()
+                .map_err(|e| format!("invalid `[backup]` section: {e}"))?,
+        ),
+        None => None,
+    };
+    if let Some(ref mut b) = backup {
+        if let Some(ref v) = b.endpoint {
+            b.endpoint = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = b.access_key_id {
+            b.access_key_id = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = b.secret_access_key {
+            b.secret_access_key = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = b.session_token {
+            b.session_token = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = b.encryption_key {
+            b.encryption_key = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if b.enabled {
+            let _ = b.wal_interval_ms()?;
+            let _ = b.snapshot_interval_ms()?;
+            if !b.is_local_file_store() && b.bucket.trim().is_empty() {
+                return Err("`[backup].bucket` cannot be empty".to_string());
+            }
+            if !b.is_local_file_store()
+                && !symbolic
+                && (b.access_key_id.as_deref().unwrap_or("").is_empty()
+                    || b.secret_access_key.as_deref().unwrap_or("").is_empty())
+            {
+                return Err(
+                    "`[backup]` requires `access_key_id` and `secret_access_key` for S3/R2 endpoints (or use `endpoint = \"file:///path\"` for local backups)"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     let mut workers: BTreeMap<String, WorkerConfig> = match table.remove("workers") {
         Some(v) => v
@@ -1501,6 +1869,7 @@ fn compile_project_inner(
         admin,
         cluster,
         tls,
+        backup,
         workers,
         state_config,
         state_schema,

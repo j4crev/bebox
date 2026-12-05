@@ -25,6 +25,8 @@ use hyper_util::server::conn::auto::Builder as ConnBuilder;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+#[cfg(feature = "tls")]
+use crate::acme::{AcmeManager, AcmeRenewalOutcome, spawn_background_acme};
 #[cfg(feature = "cluster")]
 use crate::cluster::BeboxClusterNode;
 use crate::dev::DevReloader;
@@ -50,12 +52,299 @@ struct ServerState {
     engine: Arc<BeboxEngine>,
     #[cfg(feature = "cluster")]
     cluster: Option<Arc<BeboxClusterNode>>,
+    backup: Option<Arc<crate::backup::BackupManager>>,
     #[allow(dead_code)]
     client: HttpsClient,
     admin_on_main_port: bool,
     #[cfg(feature = "tls")]
     acme: AcmeChallengeStore,
+    #[cfg(feature = "tls")]
+    acme_manager: Option<Arc<AcmeManager>>,
+    hsts_enabled: bool,
     h3_alt_svc: Option<String>,
+}
+
+/// Configuration for the companion plaintext HTTP listener (ACME HTTP-01 + HTTP → HTTPS redirect).
+#[derive(Debug, Clone)]
+pub struct HttpRedirectConfig {
+    /// Redirect non-challenge plaintext HTTP requests to `https://` (`308 Permanent Redirect`).
+    pub redirect_enabled: bool,
+    /// Target HTTPS port (omitted from `Location` header when `443`).
+    pub target_https_port: u16,
+    /// Optional domain allowlist (e.g. `[tls].domains`). When non-empty, requests whose `Host`
+    /// header does not match an allowed domain are rejected with `421 Misdirected Request`
+    /// to prevent Host-header open redirects.
+    pub allowed_domains: Vec<String>,
+}
+
+/// Drop guard stopping the companion HTTP listener task.
+pub struct HttpCompanionHandle {
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpCompanionHandle {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Resolves the companion plaintext HTTP bind address for ACME HTTP-01 challenges
+/// and HTTP → HTTPS redirects when `[tls]` is active.
+///
+/// Precedence:
+/// 1. `BEBOX_HTTP_LISTEN` environment variable (`"off"` or `"none"` disables it)
+/// 2. Explicit `[tls].http_listen` in `bebox.toml`
+/// 3. Automatic `<https-ip>:80` when HTTPS binds port `443` and (`http_redirect` or ACME is enabled)
+#[cfg(feature = "tls")]
+pub fn resolve_http_listen_addr(
+    tls: &bebox_core::config::TlsConfig,
+    https_addr: SocketAddr,
+) -> Result<Option<SocketAddr>, String> {
+    if let Ok(env_val) = std::env::var("BEBOX_HTTP_LISTEN") {
+        let trimmed = env_val.trim();
+        if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        if !trimmed.is_empty() {
+            let parsed: SocketAddr = trimmed
+                .parse()
+                .map_err(|e| format!("invalid `BEBOX_HTTP_LISTEN` address `{trimmed}`: {e}"))?;
+            if parsed == https_addr {
+                return Err(format!(
+                    "`BEBOX_HTTP_LISTEN` (`{parsed}`) cannot be identical to HTTPS listener (`{https_addr}`)"
+                ));
+            }
+            return Ok(Some(parsed));
+        }
+    }
+
+    if let Some(raw) = tls
+        .http_listen
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed: SocketAddr = raw
+            .parse()
+            .map_err(|e| format!("invalid `[tls].http_listen` address `{raw}`: {e}"))?;
+        if parsed == https_addr {
+            return Err(format!(
+                "`[tls].http_listen` (`{parsed}`) cannot be identical to HTTPS listener (`{https_addr}`)"
+            ));
+        }
+        return Ok(Some(parsed));
+    }
+
+    if https_addr.port() == 443 && (tls.http_redirect || tls.acme_enabled()) {
+        return Ok(Some(SocketAddr::new(https_addr.ip(), 80)));
+    }
+
+    Ok(None)
+}
+
+/// Spawns the companion plaintext HTTP listener handling `/.well-known/acme-challenge/{token}`
+/// and optional `308 Permanent Redirect` upgrades to `https://`.
+#[cfg(feature = "tls")]
+pub fn spawn_http_companion_listener(
+    listener: TcpListener,
+    acme: AcmeChallengeStore,
+    redirect_cfg: HttpRedirectConfig,
+) -> HttpCompanionHandle {
+    let redirect_cfg = Arc::new(redirect_cfg);
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let io = TokioIo::new(stream);
+            let acme = acme.clone();
+            let redirect_cfg = Arc::clone(&redirect_cfg);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let acme = acme.clone();
+                    let redirect_cfg = Arc::clone(&redirect_cfg);
+                    async move {
+                        let (parts, _body) = req.into_parts();
+                        Ok::<_, Infallible>(serve_http_companion_parts(
+                            &parts,
+                            &acme,
+                            &redirect_cfg,
+                        ))
+                    }
+                });
+                let _ = ConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+    HttpCompanionHandle { handle }
+}
+
+/// Pure request handler for the companion plaintext HTTP listener (ACME HTTP-01 + 308 HTTPS redirect).
+#[cfg(feature = "tls")]
+pub fn serve_http_companion_parts(
+    parts: &http::request::Parts,
+    acme: &AcmeChallengeStore,
+    redirect_cfg: &HttpRedirectConfig,
+) -> http::Response<BoxBody> {
+    let path = parts.uri.path();
+
+    // 1. Always serve ACME HTTP-01 challenges directly without redirecting.
+    if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
+        if parts.method != http::Method::GET && parts.method != http::Method::HEAD {
+            return http::Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header(http::header::ALLOW, "GET, HEAD")
+                .body(full_body(Bytes::new()))
+                .unwrap();
+        }
+        if let Some(key_auth) = acme.get(token) {
+            let len = key_auth.len().to_string();
+            let body = if parts.method == http::Method::HEAD {
+                Bytes::new()
+            } else {
+                Bytes::from(key_auth)
+            };
+            return http::Response::builder()
+                .status(StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/plain")
+                .header(http::header::CACHE_CONTROL, "no-store")
+                .header(http::header::CONTENT_LENGTH, len)
+                .body(full_body(body))
+                .unwrap();
+        }
+        return http::Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(http::header::CONTENT_TYPE, "text/plain")
+            .body(full_body(Bytes::from_static(
+                b"ACME challenge token not found",
+            )))
+            .unwrap();
+    }
+
+    // 2. If redirect is disabled, reject plaintext HTTP cleanly.
+    if !redirect_cfg.redirect_enabled {
+        return json_resp(
+            StatusCode::UPGRADE_REQUIRED,
+            serde_json::json!({ "error": "HTTPS is required for this server" }),
+        );
+    }
+
+    // 3. Extract and validate host from `Host` header (or URI authority) to prevent open redirects.
+    let raw_host = parts
+        .headers
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| parts.uri.authority().map(|a| a.as_str()));
+
+    let Some(host) = raw_host.and_then(extract_safe_redirect_host) else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "missing or invalid Host header" }),
+        );
+    };
+
+    if !redirect_cfg.allowed_domains.is_empty()
+        && !redirect_cfg
+            .allowed_domains
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&host))
+    {
+        return json_resp(
+            StatusCode::MISDIRECTED_REQUEST,
+            serde_json::json!({ "error": "unrecognized Host for HTTPS redirect" }),
+        );
+    }
+
+    // 4. Construct safe `https://` redirect Location preserving path and query.
+    let pq = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    if !pq.starts_with('/') || pq.chars().any(|c| c.is_control()) {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid request target" }),
+        );
+    }
+
+    let location = if redirect_cfg.target_https_port == 443 {
+        format!("https://{host}{pq}")
+    } else {
+        format!("https://{host}:{}{pq}", redirect_cfg.target_https_port)
+    };
+
+    let Ok(loc_val) = http::HeaderValue::from_str(&location) else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "invalid redirect target" }),
+        );
+    };
+
+    http::Response::builder()
+        .status(StatusCode::PERMANENT_REDIRECT)
+        .header(http::header::LOCATION, loc_val)
+        .header(http::header::CONTENT_LENGTH, "0")
+        .body(full_body(Bytes::new()))
+        .unwrap()
+}
+
+/// Extracts a safe host (without port) from an HTTP `Host` header value, rejecting
+/// userinfo (`@`), paths (`/`), backslashes, whitespace, and control characters.
+#[cfg(feature = "tls")]
+fn extract_safe_redirect_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    // Bracketed IPv6 literal: `[::1]` or `[::1]:80`
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            port_str.parse::<u16>().ok()?;
+        }
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        return Some(format!("[{inner}]"));
+    }
+
+    // Hostname or IPv4 with optional `:port`
+    let host_part = match trimmed.rsplit_once(':') {
+        Some((h, port_str)) if !h.contains(':') => {
+            port_str.parse::<u16>().ok()?;
+            h
+        }
+        Some(_) => return None, // unbracketed multi-colon IPv6 is invalid in Host
+        None => trimmed,
+    };
+
+    if host_part.is_empty() {
+        return None;
+    }
+    if host_part.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some(host_part.to_string());
+    }
+    if host_part.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
+        return Some(host_part.to_ascii_lowercase());
+    }
+    None
 }
 
 /// Resolves the TCP/UDP bind address for `bebox serve` and `boxc` standalone binaries:
@@ -123,6 +412,11 @@ pub async fn open_and_serve(
     let rng = Arc::new(SystemRng::new());
     let initial_compiled = bebox_core::compile_project(source, config_file)?;
     let is_dev = dev_watch.is_some();
+
+    // Optional cold-boot auto-restore when `[backup].auto_restore_if_empty = true` and local data dirs are empty.
+    if initial_compiled.cluster.is_none() {
+        let _ = crate::backup::maybe_auto_restore_on_boot(&initial_compiled, source)?;
+    }
 
     #[cfg(feature = "cluster")]
     let (engine, cluster) = match &initial_compiled.cluster {
@@ -194,40 +488,32 @@ pub async fn serve_engine(
     let addr = resolve_listen_addr(listen_override.as_deref(), &compiled)?;
 
     #[cfg(feature = "tls")]
-    let tls_runtime = match &compiled.tls {
-        Some(tcfg)
-            if tcfg.enabled
-                || tcfg.self_signed
-                || tcfg.cert.is_some()
-                || !tcfg.domains.is_empty() =>
-        {
+    let tls_setup = match &compiled.tls {
+        Some(tcfg) if tcfg.is_active() => {
             let mut resolved_tcfg = tcfg.clone();
             if let Some(root) = engine.project_root() {
-                let resolve_opt = |opt: &Option<String>| {
-                    opt.as_ref().map(|raw| {
-                        let p = Path::new(raw);
-                        if p.is_absolute() {
-                            raw.clone()
-                        } else {
-                            root.join(p).to_string_lossy().into_owned()
-                        }
-                    })
+                let resolve_path = |raw: &str| {
+                    let p = Path::new(raw);
+                    if p.is_absolute() {
+                        raw.to_string()
+                    } else {
+                        root.join(p).to_string_lossy().into_owned()
+                    }
                 };
-                resolved_tcfg.cert = resolve_opt(&tcfg.cert);
-                resolved_tcfg.key = resolve_opt(&tcfg.key);
-                resolved_tcfg.cache_dir = resolve_opt(&tcfg.cache_dir);
+                resolved_tcfg.cert = tcfg.cert.as_deref().map(resolve_path);
+                resolved_tcfg.key = tcfg.key.as_deref().map(resolve_path);
+                resolved_tcfg.cache_dir = Some(resolve_path(tcfg.effective_cache_dir()));
             }
-            Some((
-                TlsRuntime::from_config(&resolved_tcfg)?,
-                resolved_tcfg.http3,
-            ))
+            let rt = Arc::new(TlsRuntime::from_config(&resolved_tcfg)?);
+            let http_addr = resolve_http_listen_addr(&resolved_tcfg, addr)?;
+            Some((rt, resolved_tcfg, http_addr))
         }
         _ => None,
     };
 
     #[cfg(not(feature = "tls"))]
     if let Some(ref tcfg) = compiled.tls
-        && (tcfg.enabled || tcfg.self_signed || tcfg.cert.is_some() || !tcfg.domains.is_empty())
+        && tcfg.is_active()
     {
         return Err(
             "`[tls]` is enabled in bebox.toml, but this binary was built without the `tls` feature"
@@ -236,14 +522,60 @@ pub async fn serve_engine(
     }
 
     #[cfg(feature = "tls")]
-    let acme = tls_runtime
+    let acme = tls_setup
         .as_ref()
-        .map(|(t, _)| t.acme_challenges.clone())
+        .map(|(t, _, _)| t.acme_challenges.clone())
         .unwrap_or_else(AcmeChallengeStore::new);
 
     #[cfg(feature = "tls")]
-    let _h3_endpoint = match &tls_runtime {
-        Some((t, true)) => {
+    let hsts_enabled = tls_setup.as_ref().is_some_and(|(t, _, _)| t.hsts);
+    #[cfg(not(feature = "tls"))]
+    let hsts_enabled = false;
+
+    #[cfg(feature = "tls")]
+    let acme_manager = tls_setup.as_ref().map(|(rt, tcfg, http_addr)| {
+        Arc::new(AcmeManager::new(
+            tcfg.clone(),
+            Arc::clone(rt),
+            client.clone(),
+            http_addr.map(|a| a.to_string()),
+        ))
+    });
+
+    // Bind the companion plaintext HTTP listener (ACME HTTP-01 + HTTP → HTTPS redirect)
+    // BEFORE launching background ACME provisioning so HTTP-01 challenges are immediately reachable.
+    #[cfg(feature = "tls")]
+    let (_http_companion_handle, http_companion_addr) = match &tls_setup {
+        Some((rt, tcfg, Some(http_addr))) => {
+            let http_listener = TcpListener::bind(*http_addr)
+                .await
+                .map_err(|e| format!("failed to bind `[tls].http_listen` `{http_addr}`: {e}"))?;
+            let redirect_cfg = HttpRedirectConfig {
+                redirect_enabled: tcfg.http_redirect,
+                target_https_port: tcfg.https_port.unwrap_or(addr.port()),
+                allowed_domains: tcfg.domains.clone(),
+            };
+            tracing::info!(
+                http_listen = %http_addr,
+                redirect = tcfg.http_redirect,
+                https_port = redirect_cfg.target_https_port,
+                "bebox HTTP companion listener started (ACME HTTP-01 + HTTPS redirect)"
+            );
+            (
+                Some(spawn_http_companion_listener(
+                    http_listener,
+                    rt.acme_challenges.clone(),
+                    redirect_cfg,
+                )),
+                Some(*http_addr),
+            )
+        }
+        _ => (None, None),
+    };
+
+    #[cfg(feature = "tls")]
+    let _h3_endpoint = match &tls_setup {
+        Some((t, tcfg, _)) if tcfg.http3 => {
             let ep = t.start_http3(addr, Arc::clone(&engine))?;
             tracing::info!(listen = %addr, "HTTP/3 (QUIC) UDP listener started");
             Some(ep)
@@ -258,14 +590,19 @@ pub async fn serve_engine(
     let h3_alt_svc: Option<String> = None;
 
     let dedicated_admin_listen = compiled.admin.listen.clone();
+    let backup = crate::backup::BackupManager::from_engine(Arc::clone(&engine))?;
     let state = Arc::new(ServerState {
         engine: Arc::clone(&engine),
         #[cfg(feature = "cluster")]
         cluster,
+        backup: backup.clone(),
         client,
         admin_on_main_port: dedicated_admin_listen.is_none(),
         #[cfg(feature = "tls")]
         acme,
+        #[cfg(feature = "tls")]
+        acme_manager: acme_manager.clone(),
+        hsts_enabled,
         h3_alt_svc,
     });
     #[cfg(not(feature = "cluster"))]
@@ -304,14 +641,44 @@ pub async fn serve_engine(
         .await
         .map_err(|e| format!("failed to bind `{addr}`: {e}"))?;
 
+    // Start native ACME v2 HTTP-01 automatic issuance & renewal loop if configured.
+    #[cfg(feature = "tls")]
+    let _acme_handle = match (&acme_manager, &tls_setup) {
+        (Some(mgr), Some((_, tcfg, _))) if mgr.acme_enabled() => {
+            if http_companion_addr.is_none() {
+                tracing::warn!(
+                    domains = ?tcfg.domains,
+                    "ACME auto-issuance is enabled without a local port-80 `[tls].http_listen` listener; ensure an upstream proxy forwards `/.well-known/acme-challenge/*` or set `[tls].http_listen = \"0.0.0.0:80\"`"
+                );
+            }
+            tracing::info!(
+                domains = ?tcfg.domains,
+                directory = tcfg.effective_acme_directory(),
+                cache_dir = tcfg.effective_cache_dir(),
+                "native ACME auto-issuance & renewal enabled"
+            );
+            Some(spawn_background_acme(
+                Arc::clone(mgr),
+                Duration::from_secs(6 * 3600),
+            ))
+        }
+        _ => None,
+    };
+
     // Start the leader-guarded background scheduler for `[[job]]`, `[[cron]]`, and `[[workflow]]`.
     let _scheduler_handle = crate::scheduler::spawn_background_scheduler(
         Arc::clone(&engine),
         Duration::from_millis(50),
     );
 
+    // Start the leader-guarded continuous S3/R2 WAL & snapshot backup streamer when `[backup]` is enabled.
+    let _backup_handle = backup.map(|mgr| {
+        tracing::info!(prefix = %mgr.prefix(), "continuous backup streaming enabled");
+        crate::backup::spawn_background_backup(mgr, Duration::from_secs(1))
+    });
+
     #[cfg(feature = "tls")]
-    let tls_acceptor = tls_runtime.as_ref().map(|(t, _)| t.acceptor.clone());
+    let tls_acceptor = tls_setup.as_ref().map(|(t, _, _)| t.acceptor.clone());
     #[cfg(feature = "tls")]
     let tls_enabled = tls_acceptor.is_some();
     #[cfg(not(feature = "tls"))]
@@ -320,11 +687,16 @@ pub async fn serve_engine(
     let h3_enabled = _h3_endpoint.is_some();
     #[cfg(not(feature = "tls"))]
     let h3_enabled = false;
+    #[cfg(feature = "tls")]
+    let acme_enabled = acme_manager.as_ref().is_some_and(|m| m.acme_enabled());
+    #[cfg(not(feature = "tls"))]
+    let acme_enabled = false;
 
     tracing::info!(
         app = %compiled.app.name,
         listen = %addr,
         tls = tls_enabled,
+        acme = acme_enabled,
         http3 = h3_enabled,
         routes = compiled.unsworn_project.routes.len(),
         streams = compiled.streams.len(),
@@ -568,10 +940,17 @@ async fn serve_one(
         .await;
 
     let mut builder = http::Response::builder().status(handled.status);
+    let mut has_hsts = false;
     for (k, v) in &handled.headers {
+        if k.as_str().eq_ignore_ascii_case("strict-transport-security") {
+            has_hsts = true;
+        }
         builder = builder.header(k, v);
     }
-    if let Some(ref alt) = state.h3_alt_svc {
+    if is_tls && state.hsts_enabled && !has_hsts {
+        builder = builder.header("strict-transport-security", "max-age=31536000");
+    }
+    if is_tls && let Some(ref alt) = state.h3_alt_svc {
         builder = builder.header("alt-svc", alt);
     }
     builder.body(full_body(handled.body)).unwrap()
@@ -905,6 +1284,99 @@ async fn serve_admin(
                     serde_json::json!({ "error": e }),
                 ),
             };
+        }
+    }
+
+    if path == "/_bebox/backup/status" && method == http::Method::GET {
+        return match &state.backup {
+            Some(mgr) => json_resp(StatusCode::OK, serde_json::json!(mgr.status())),
+            None => json_resp(StatusCode::OK, serde_json::json!({ "enabled": false })),
+        };
+    }
+
+    if path == "/_bebox/backup/now" && method == http::Method::POST {
+        let Some(ref mgr) = state.backup else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "`[backup]` is not configured or enabled in bebox.toml" }),
+            );
+        };
+        let mgr_clone = Arc::clone(mgr);
+        let res = tokio::task::spawn_blocking(move || mgr_clone.take_snapshot_now()).await;
+        return match res {
+            Ok(Ok((meta, pruned))) => json_resp(
+                StatusCode::OK,
+                serde_json::json!({ "snapshot": meta, "pruned_snapshots": pruned }),
+            ),
+            Ok(Err(e)) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            ),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e.to_string() }),
+            ),
+        };
+    }
+
+    if path == "/_bebox/tls/status" && method == http::Method::GET {
+        #[cfg(feature = "tls")]
+        {
+            return match &state.acme_manager {
+                Some(mgr) => json_resp(StatusCode::OK, serde_json::json!(mgr.status())),
+                None => json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({ "tls_enabled": false, "acme_enabled": false }),
+                ),
+            };
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            return json_resp(
+                StatusCode::OK,
+                serde_json::json!({ "tls_enabled": false, "acme_enabled": false }),
+            );
+        }
+    }
+
+    if path == "/_bebox/tls/renew" && method == http::Method::POST {
+        #[cfg(feature = "tls")]
+        {
+            let Some(ref mgr) = state.acme_manager else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "`[tls]` is not configured or enabled in bebox.toml" }),
+                );
+            };
+            return match mgr.check_and_renew(true).await {
+                Ok(AcmeRenewalOutcome::Issued { not_after_unix }) => json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "outcome": "issued",
+                        "not_after_unix": not_after_unix,
+                        "status": mgr.status(),
+                    }),
+                ),
+                Ok(AcmeRenewalOutcome::StillValid { not_after_unix }) => json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "outcome": "still_valid",
+                        "not_after_unix": not_after_unix,
+                        "status": mgr.status(),
+                    }),
+                ),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e, "status": mgr.status() }),
+                ),
+            };
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "TLS feature is disabled in this binary" }),
+            );
         }
     }
 
