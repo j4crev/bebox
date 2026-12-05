@@ -50,6 +50,7 @@ struct ServerState {
     engine: Arc<BeboxEngine>,
     #[cfg(feature = "cluster")]
     cluster: Option<Arc<BeboxClusterNode>>,
+    backup: Option<Arc<crate::backup::BackupManager>>,
     #[allow(dead_code)]
     client: HttpsClient,
     admin_on_main_port: bool,
@@ -123,6 +124,11 @@ pub async fn open_and_serve(
     let rng = Arc::new(SystemRng::new());
     let initial_compiled = bebox_core::compile_project(source, config_file)?;
     let is_dev = dev_watch.is_some();
+
+    // Optional cold-boot auto-restore when `[backup].auto_restore_if_empty = true` and local data dirs are empty.
+    if initial_compiled.cluster.is_none() {
+        let _ = crate::backup::maybe_auto_restore_on_boot(&initial_compiled, source)?;
+    }
 
     #[cfg(feature = "cluster")]
     let (engine, cluster) = match &initial_compiled.cluster {
@@ -258,10 +264,12 @@ pub async fn serve_engine(
     let h3_alt_svc: Option<String> = None;
 
     let dedicated_admin_listen = compiled.admin.listen.clone();
+    let backup = crate::backup::BackupManager::from_engine(Arc::clone(&engine))?;
     let state = Arc::new(ServerState {
         engine: Arc::clone(&engine),
         #[cfg(feature = "cluster")]
         cluster,
+        backup: backup.clone(),
         client,
         admin_on_main_port: dedicated_admin_listen.is_none(),
         #[cfg(feature = "tls")]
@@ -309,6 +317,12 @@ pub async fn serve_engine(
         Arc::clone(&engine),
         Duration::from_millis(50),
     );
+
+    // Start the leader-guarded continuous S3/R2 WAL & snapshot backup streamer when `[backup]` is enabled.
+    let _backup_handle = backup.map(|mgr| {
+        tracing::info!(prefix = %mgr.prefix(), "continuous backup streaming enabled");
+        crate::backup::spawn_background_backup(mgr, Duration::from_secs(1))
+    });
 
     #[cfg(feature = "tls")]
     let tls_acceptor = tls_runtime.as_ref().map(|(t, _)| t.acceptor.clone());
@@ -906,6 +920,38 @@ async fn serve_admin(
                 ),
             };
         }
+    }
+
+    if path == "/_bebox/backup/status" && method == http::Method::GET {
+        return match &state.backup {
+            Some(mgr) => json_resp(StatusCode::OK, serde_json::json!(mgr.status())),
+            None => json_resp(StatusCode::OK, serde_json::json!({ "enabled": false })),
+        };
+    }
+
+    if path == "/_bebox/backup/now" && method == http::Method::POST {
+        let Some(ref mgr) = state.backup else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "`[backup]` is not configured or enabled in bebox.toml" }),
+            );
+        };
+        let mgr_clone = Arc::clone(mgr);
+        let res = tokio::task::spawn_blocking(move || mgr_clone.take_snapshot_now()).await;
+        return match res {
+            Ok(Ok((meta, pruned))) => json_resp(
+                StatusCode::OK,
+                serde_json::json!({ "snapshot": meta, "pruned_snapshots": pruned }),
+            ),
+            Ok(Err(e)) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e }),
+            ),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e.to_string() }),
+            ),
+        };
     }
 
     json_resp(

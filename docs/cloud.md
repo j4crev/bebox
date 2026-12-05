@@ -65,3 +65,39 @@ With `[admin] token = "{env.BEBOX_ADMIN_TOKEN}"` configured on your Railway or F
 bebox pack --version 2 -o v2.cartridge
 bebox deploy v2.cartridge --url https://my-app.up.railway.app --token "$BEBOX_ADMIN_TOKEN"
 ```
+
+---
+
+## 5. Continuous S3 / Cloudflare R2 Backups & Point-in-Time Recovery (PITR)
+
+Add a `[backup]` section to `bebox.toml` to continuously stream consistent base snapshots and incremental WAL frames for `[state]` (`dimedb`), `[sql]` (`rodedb`), and `SystemDb` (Cartridges, pending `[[job]]` records, `[[cron]]` watermarks, and sleeping `[[workflow]]` runs) to Cloudflare R2, AWS S3, Tigris, or MinIO—with optional client-side `ChaCha20-Poly1305` encryption:
+
+```toml
+[backup]
+enabled = true
+endpoint = "https://<account-id>.r2.cloudflarestorage.com"  # omit for AWS S3
+bucket = "my-bebox-backups"
+region = "auto"                                             # e.g. "us-east-1" for AWS S3
+prefix = "prod/my-app"
+access_key_id = "{env.BACKUP_ACCESS_KEY_ID}"
+secret_access_key = "{env.BACKUP_SECRET_ACCESS_KEY}"
+wal_interval = "5s"
+snapshot_interval = "1h"
+retention_days = 14
+encryption_key = "{env.BACKUP_ENCRYPTION_KEY}"              # optional 32-byte key (zero plaintext leaves the box)
+auto_restore_if_empty = true                                # cold-boot recovery on freshly provisioned volumes
+```
+
+- **Cluster-safe:** In `[cluster]` mode, only the `SystemDb` Raft leader streams snapshots and WAL segments; failover hands off seamlessly with zero duplicate manifests.
+- **Inspect, restore, or branch locally:**
+  ```bash
+  bebox backup status
+  bebox backup list
+  bebox backup now --url https://my-app.up.railway.app --token "$BEBOX_ADMIN_TOKEN"
+
+  # Point-in-Time Recovery to an exact UTC timestamp (or omit --to for latest)
+  bebox restore --to 2026-12-04T23:55:00Z --force
+
+  # Materialize an isolated local branch copy for staging, migration dry-runs, or debugging
+  bebox branch prod-debug --to 2026-12-04T23:55:00Z
+  ```

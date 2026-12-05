@@ -20,15 +20,15 @@ pub use tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};
 
 pub use cache::{ReadSetCache, RequestStore};
 pub use config::{
-    AdminConfig, AppConfig, CartridgeSource, ClusterConfig, ClusterPeer, CompiledBebox, CronConfig,
-    CronMisfire, JobConfig, SqlConfig, SqlMirrorConfig, StateConfig, StreamRoute, TlsConfig,
-    WorkerConfig, WorkflowConfig, check_plan_safety, compile_project, compile_project_symbolic,
-    pack_cartridge, resolve_project_path, split_handler_ref,
+    AdminConfig, AppConfig, BackupConfig, CartridgeSource, ClusterConfig, ClusterPeer,
+    CompiledBebox, CronConfig, CronMisfire, JobConfig, SqlConfig, SqlMirrorConfig, StateConfig,
+    StreamRoute, TlsConfig, WorkerConfig, WorkflowConfig, check_plan_safety, compile_project,
+    compile_project_symbolic, pack_cartridge, resolve_project_path, split_handler_ref,
 };
 #[cfg(feature = "sql")]
 pub use config::{CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan};
 pub use journal::DurableJournal;
 pub use system_db::{
     CronStateRow, JobRow, JobStatus, RevocationRow, StoredHttpRow, SystemDb, SystemProgram,
-    WorkflowRow, WorkflowStatus, encode_composite_key,
+    SystemSnapshot, SystemWalFrame, WorkflowRow, WorkflowStatus, encode_composite_key,
 };

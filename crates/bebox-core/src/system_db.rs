@@ -11,8 +11,8 @@
 //! and restarts cleanly.
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use dimedb::disk::{Dir, FileDir};
@@ -354,6 +354,35 @@ pub enum SystemCommand {
     TakeWorkflowEvent { id: String, event: String },
     #[dimedb(tag = 24)]
     CancelWorkflow { id: String, now_ms: u64 },
+    /// Atomically replaces all `SystemState` tables from a verified backup snapshot.
+    #[dimedb(tag = 25)]
+    RestoreSnapshot { snap: Box<SystemSnapshot> },
+}
+
+/// Complete serializable snapshot of all 13 `SystemState` tables for S3/R2 backups & PITR.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode)]
+pub struct SystemSnapshot {
+    pub meta_seq: u64,
+    pub rate_limits: Vec<(String, RateBucketRow)>,
+    pub idempotency: Vec<(String, StoredHttpRow)>,
+    pub journal: Vec<(String, Vec<u8>)>,
+    pub revoked: Vec<(String, RevocationRow)>,
+    pub workflow_versions: Vec<(String, u64)>,
+    pub cartridges: Vec<(u64, Vec<u8>)>,
+    pub active_cartridge: Option<u64>,
+    pub jobs: Vec<(String, JobRow)>,
+    pub job_dedupe: Vec<(String, String)>,
+    pub crons: Vec<(String, CronStateRow)>,
+    pub workflows: Vec<(String, WorkflowRow)>,
+    pub workflow_events: Vec<(String, Vec<u8>)>,
+}
+
+/// One incremental timestamped `SystemDb` WAL command frame for Point-in-Time Recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemWalFrame {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub cmd_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
@@ -993,6 +1022,84 @@ impl Program for SystemProgram {
                     SystemReply::Bool(true),
                 )
             }
+            SystemCommand::RestoreSnapshot { snap } => {
+                let mut writes = Vec::new();
+                for (k, _) in state.rate_limits.iter() {
+                    writes.push(SystemWrite::RateLimits(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.idempotency.iter() {
+                    writes.push(SystemWrite::Idempotency(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.journal.iter() {
+                    writes.push(SystemWrite::Journal(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.revoked.iter() {
+                    writes.push(SystemWrite::Revoked(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.workflow_versions.iter() {
+                    writes.push(SystemWrite::WorkflowVersions(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.cartridges.iter() {
+                    writes.push(SystemWrite::Cartridges(Row::Delete(*k)));
+                }
+                if state.active_cartridge.get(&()).is_some() {
+                    writes.push(SystemWrite::ActiveCartridge(Row::Delete(())));
+                }
+                for (k, _) in state.jobs.iter() {
+                    writes.push(SystemWrite::Jobs(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.job_dedupe.iter() {
+                    writes.push(SystemWrite::JobDedupe(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.crons.iter() {
+                    writes.push(SystemWrite::Crons(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.workflows.iter() {
+                    writes.push(SystemWrite::Workflows(Row::Delete(k.clone())));
+                }
+                for (k, _) in state.workflow_events.iter() {
+                    writes.push(SystemWrite::WorkflowEvents(Row::Delete(k.clone())));
+                }
+
+                writes.push(SystemWrite::Meta(Row::Put((), snap.meta_seq)));
+                for (k, v) in &snap.rate_limits {
+                    writes.push(SystemWrite::RateLimits(Row::Put(k.clone(), *v)));
+                }
+                for (k, v) in &snap.idempotency {
+                    writes.push(SystemWrite::Idempotency(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.journal {
+                    writes.push(SystemWrite::Journal(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.revoked {
+                    writes.push(SystemWrite::Revoked(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.workflow_versions {
+                    writes.push(SystemWrite::WorkflowVersions(Row::Put(k.clone(), *v)));
+                }
+                for (k, v) in &snap.cartridges {
+                    writes.push(SystemWrite::Cartridges(Row::Put(*k, v.clone())));
+                }
+                if let Some(active) = snap.active_cartridge {
+                    writes.push(SystemWrite::ActiveCartridge(Row::Put((), active)));
+                }
+                for (k, v) in &snap.jobs {
+                    writes.push(SystemWrite::Jobs(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.job_dedupe {
+                    writes.push(SystemWrite::JobDedupe(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.crons {
+                    writes.push(SystemWrite::Crons(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.workflows {
+                    writes.push(SystemWrite::Workflows(Row::Put(k.clone(), v.clone())));
+                }
+                for (k, v) in &snap.workflow_events {
+                    writes.push(SystemWrite::WorkflowEvents(Row::Put(k.clone(), v.clone())));
+                }
+                Verdict::Accept(writes, SystemReply::Ok)
+            }
         }
     }
 }
@@ -1011,6 +1118,9 @@ pub struct SystemDb {
     next_op_id: AtomicU64,
     /// Authoritative fast-path flag for `SystemBackend::Local` when zero keys are revoked.
     local_has_revocations: AtomicBool,
+    wal_capture: AtomicBool,
+    wal_clock: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    wal_buffer: Mutex<Vec<SystemWalFrame>>,
 }
 
 impl SystemDb {
@@ -1041,6 +1151,9 @@ impl SystemDb {
             node_id: 0,
             next_op_id: AtomicU64::new(recovered_seq.saturating_add(1)),
             local_has_revocations: AtomicBool::new(has_revoked),
+            wal_capture: AtomicBool::new(false),
+            wal_clock: OnceLock::new(),
+            wal_buffer: Mutex::new(Vec::new()),
         }))
     }
 
@@ -1056,7 +1169,16 @@ impl SystemDb {
             node_id,
             next_op_id: AtomicU64::new(recovered_seq.saturating_add(1)),
             local_has_revocations: AtomicBool::new(true),
+            wal_capture: AtomicBool::new(false),
+            wal_clock: OnceLock::new(),
+            wal_buffer: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Enables incremental `SystemWalFrame` capture for S3/R2 continuous PITR streaming.
+    pub fn enable_wal_capture(&self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) {
+        let _ = self.wal_clock.set(clock);
+        self.wal_capture.store(true, Ordering::Release);
     }
 
     fn read_state<R>(&self, f: impl FnOnce(&SystemState) -> R) -> R {
@@ -1068,6 +1190,15 @@ impl SystemDb {
     }
 
     fn call_cmd(&self, cmd: SystemCommand) -> Result<SystemReply, String> {
+        let capture = self.wal_capture.load(Ordering::Acquire)
+            && !matches!(cmd, SystemCommand::RestoreSnapshot { .. });
+        let encoded_cmd = if capture {
+            let mut buf = Vec::new();
+            cmd.encode(&mut buf);
+            Some(buf)
+        } else {
+            None
+        };
         let seq = self.next_op_id.fetch_add(1, Ordering::SeqCst);
         // Partition request_id space by `node_id` so failover leaders never collide.
         let id = ((self.node_id as u128) << 64) | (seq as u128);
@@ -1077,9 +1208,122 @@ impl SystemDb {
             SystemBackend::Cluster(node) => node.call(id, cmd).map_err(|e| e.to_string())?,
         };
         match outcome {
-            Outcome::Done(reply) | Outcome::Rejected(reply) => Ok(reply),
+            Outcome::Done(reply) | Outcome::Rejected(reply) => {
+                if let Some(cmd_bytes) = encoded_cmd {
+                    let meta_seq = self.published_meta_seq();
+                    let time_ms = self.wal_clock.get().map(|f| f()).unwrap_or(0);
+                    self.wal_buffer.lock().unwrap().push(SystemWalFrame {
+                        seq: meta_seq,
+                        time_ms,
+                        cmd_bytes,
+                    });
+                }
+                Ok(reply)
+            }
             other => Err(format!("system db command failed: {other:?}")),
         }
+    }
+
+    pub fn published_meta_seq(&self) -> u64 {
+        self.read_state(|s| s.meta.get(&()).copied().unwrap_or(0))
+    }
+
+    /// Atomically exports a full consistent snapshot of `SystemState`, returning `(meta_seq, bytes)`.
+    pub fn export_snapshot_bytes(&self) -> (u64, Vec<u8>) {
+        let snap = self.read_state(|s| SystemSnapshot {
+            meta_seq: s.meta.get(&()).copied().unwrap_or(0),
+            rate_limits: s.rate_limits.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            idempotency: s
+                .idempotency
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            journal: s
+                .journal
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            revoked: s
+                .revoked
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            workflow_versions: s
+                .workflow_versions
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            cartridges: s.cartridges.iter().map(|(k, v)| (*k, v.clone())).collect(),
+            active_cartridge: s.active_cartridge.get(&()).copied(),
+            jobs: s.jobs.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            job_dedupe: s
+                .job_dedupe
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            crons: s
+                .crons
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            workflows: s
+                .workflows
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            workflow_events: s
+                .workflow_events
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        });
+        let seq = snap.meta_seq;
+        let mut bytes = Vec::new();
+        snap.encode(&mut bytes);
+        (seq, bytes)
+    }
+
+    /// Atomically restores all `SystemState` tables from bytes produced by [`export_snapshot_bytes`].
+    pub fn restore_snapshot_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut reader = dimedb::wire::Reader::new(bytes);
+        let snap = SystemSnapshot::decode(&mut reader)
+            .ok_or_else(|| "corrupt SystemDb snapshot payload".to_string())?;
+        let has_revoked = !snap.revoked.is_empty();
+        let next_seq = snap.meta_seq.saturating_add(1);
+        self.call_cmd(SystemCommand::RestoreSnapshot {
+            snap: Box::new(snap),
+        })?;
+        self.local_has_revocations
+            .store(has_revoked, Ordering::Release);
+        self.next_op_id.fetch_max(next_seq, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Replays a single `SystemWalFrame::cmd_bytes` during Point-in-Time Recovery.
+    pub fn replay_wal_frame(&self, cmd_bytes: &[u8]) -> Result<(), String> {
+        let mut reader = dimedb::wire::Reader::new(cmd_bytes);
+        let cmd = SystemCommand::decode(&mut reader)
+            .ok_or_else(|| "corrupt SystemDb WAL command frame".to_string())?;
+        if matches!(cmd, SystemCommand::RevokeKey { .. }) {
+            self.local_has_revocations.store(true, Ordering::Release);
+        }
+        let _ = self.call_cmd(cmd)?;
+        Ok(())
+    }
+
+    /// Drains all buffered incremental `SystemWalFrame`s captured since the last call.
+    pub fn drain_wal_frames(&self) -> Vec<SystemWalFrame> {
+        std::mem::take(&mut *self.wal_buffer.lock().unwrap())
+    }
+
+    /// Re-prepends WAL frames if an object-store upload failed (so nothing is lost on S3 outage!).
+    pub fn requeue_wal_frames(&self, mut failed: Vec<SystemWalFrame>) {
+        if failed.is_empty() {
+            return;
+        }
+        let mut buf = self.wal_buffer.lock().unwrap();
+        failed.append(&mut *buf);
+        *buf = failed;
     }
 
     /// Durable token-bucket check replacing Redis for `rate_limit` policies.

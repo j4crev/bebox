@@ -1,0 +1,840 @@
+//! Object storage abstraction (`ObjectStore`), `BBXBK01` integrity/AEAD envelope,
+//! pure-Rust AWS Signature V4 S3/R2 client, local filesystem store, and deterministic
+//! fault-injecting `SimObjectStore` for `bebox-sim`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bebox_core::BackupConfig;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::hmac;
+use sha2::{Digest, Sha256};
+
+use crate::outbound::{HttpsClient, build_https_client};
+
+const ENVELOPE_MAGIC: &[u8; 7] = b"BBXBK01";
+const FLAG_ENCRYPTED: u8 = 0x01;
+
+/// Derives a 32-byte ChaCha20-Poly1305 key from a 64-char hex string or arbitrary passphrase.
+pub fn derive_encryption_key(raw: &str) -> [u8; 32] {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64
+        && let Some(decoded) = decode_hex_32(trimmed)
+    {
+        return decoded;
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn decode_hex_32(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+/// Wraps `plaintext` inside a verified `BBXBK01` envelope (SHA-256 + optional ChaCha20-Poly1305 AEAD).
+pub fn encode_envelope(
+    plaintext: &[u8],
+    key: Option<&[u8; 32]>,
+    nonce_bytes: [u8; 12],
+) -> Result<Vec<u8>, String> {
+    let sha = Sha256::digest(plaintext);
+    let flags = if key.is_some() { FLAG_ENCRYPTED } else { 0u8 };
+
+    let mut header = Vec::with_capacity(40);
+    header.extend_from_slice(ENVELOPE_MAGIC);
+    header.push(flags);
+    header.extend_from_slice(&sha);
+
+    if let Some(k) = key {
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, k)
+            .map_err(|_| "failed to initialize ChaCha20-Poly1305 key".to_string())?;
+        let aead_key = LessSafeKey::new(unbound);
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut buf = plaintext.to_vec();
+        aead_key
+            .seal_in_place_append_tag(nonce, Aad::from(&header), &mut buf)
+            .map_err(|_| "AEAD encryption failed".to_string())?;
+        let mut out = Vec::with_capacity(header.len() + 12 + buf.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&buf);
+        Ok(out)
+    } else {
+        let mut out = Vec::with_capacity(header.len() + plaintext.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(plaintext);
+        Ok(out)
+    }
+}
+
+/// Unwraps and cryptographically verifies a `BBXBK01` envelope.
+pub fn decode_envelope(blob: &[u8], key: Option<&[u8; 32]>) -> Result<Vec<u8>, String> {
+    if blob.len() < 40 || &blob[..7] != ENVELOPE_MAGIC {
+        return Err("invalid backup envelope magic (expected BBXBK01)".to_string());
+    }
+    let header = &blob[..40];
+    let flags = blob[7];
+    let expected_sha = &blob[8..40];
+    let encrypted = (flags & FLAG_ENCRYPTED) != 0;
+
+    let plaintext = if encrypted {
+        let k = key.ok_or_else(|| {
+            "backup blob is encrypted, but no `[backup].encryption_key` was provided".to_string()
+        })?;
+        if blob.len() < 40 + 12 + 16 {
+            return Err("truncated encrypted backup envelope".to_string());
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes.copy_from_slice(&blob[40..52]);
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, k)
+            .map_err(|_| "failed to initialize ChaCha20-Poly1305 key".to_string())?;
+        let aead_key = LessSafeKey::new(unbound);
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut buf = blob[52..].to_vec();
+        let plain = aead_key
+            .open_in_place(nonce, Aad::from(header), &mut buf)
+            .map_err(|_| {
+                "backup decryption failed (wrong key or tampered ciphertext)".to_string()
+            })?;
+        plain.to_vec()
+    } else {
+        blob[40..].to_vec()
+    };
+
+    let actual_sha = Sha256::digest(&plaintext);
+    if actual_sha.as_slice() != expected_sha {
+        return Err("backup integrity check failed: SHA-256 mismatch".to_string());
+    }
+    Ok(plaintext)
+}
+
+/// Transport-agnostic object storage backend used by `BackupManager` and `bebox restore`.
+pub trait ObjectStore: Send + Sync {
+    fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String>;
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String>;
+    fn delete(&self, key: &str) -> Result<(), String>;
+}
+
+/// Constructs an [`ObjectStore`] from a [`BackupConfig`] (`file://` local store or S3/R2 SigV4).
+pub fn build_object_store(
+    cfg: &BackupConfig,
+    project_root: Option<&Path>,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    if let Some(ep) = cfg.endpoint.as_deref()
+        && let Some(raw_path) = ep.trim().strip_prefix("file://")
+    {
+        let mut base = PathBuf::from(raw_path);
+        if !base.is_absolute()
+            && let Some(root) = project_root
+        {
+            base = root.join(base);
+        }
+        if !cfg.bucket.trim().is_empty() {
+            base = base.join(cfg.bucket.trim());
+        }
+        return Ok(Arc::new(LocalFsObjectStore::new(base)?));
+    }
+    Ok(Arc::new(S3ObjectStore::from_config(cfg)?))
+}
+
+/// Local filesystem / NFS `ObjectStore` (`endpoint = "file:///path"`).
+pub struct LocalFsObjectStore {
+    root: PathBuf,
+}
+
+impl LocalFsObjectStore {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, String> {
+        let root = root.into();
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("failed to create backup dir `{}`: {e}", root.display()))?;
+        Ok(Self { root })
+    }
+
+    fn key_path(&self, key: &str) -> Result<PathBuf, String> {
+        let clean = key.trim_start_matches('/');
+        if clean.is_empty() || clean.contains('\0') || clean.contains('\\') {
+            return Err(format!("invalid object key `{key}`"));
+        }
+        let mut p = self.root.clone();
+        for seg in clean.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("unsafe object key segment in `{key}`"));
+            }
+            p.push(seg);
+        }
+        Ok(p)
+    }
+}
+
+impl ObjectStore for LocalFsObjectStore {
+    fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        let target = self.key_path(key)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create parent dir `{}`: {e}", parent.display()))?;
+        }
+        let tmp = target.with_extension("bebox_tmp");
+        std::fs::write(&tmp, &body)
+            .map_err(|e| format!("failed writing `{}`: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            format!(
+                "failed renaming `{}` -> `{}`: {e}",
+                tmp.display(),
+                target.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let target = self.key_path(key)?;
+        match std::fs::read(&target) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("failed reading `{}`: {e}", target.display())),
+        }
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let norm_prefix = prefix.trim_start_matches('/');
+        let mut out = Vec::new();
+        collect_local_keys(&self.root, &self.root, norm_prefix, &mut out)?;
+        out.sort();
+        Ok(out)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        let target = self.key_path(key)?;
+        match std::fs::remove_file(&target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("failed deleting `{}`: {e}", target.display())),
+        }
+    }
+}
+
+fn collect_local_keys(
+    root: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "failed reading backup dir `{}`: {e}",
+                dir.display()
+            ));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_local_keys(root, &path, prefix, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            let key = rel.to_string_lossy().replace('\\', "/");
+            if !key.ends_with(".bebox_tmp") && key.starts_with(prefix) {
+                out.push(key);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic in-memory [`ObjectStore`] with outage & tamper fault injection for `bebox-sim`.
+#[derive(Clone, Default)]
+pub struct SimObjectStore {
+    objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    offline: Arc<AtomicBool>,
+    fail_next_puts: Arc<AtomicUsize>,
+    put_count: Arc<AtomicUsize>,
+}
+
+impl SimObjectStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::SeqCst);
+    }
+
+    pub fn set_fail_next_puts(&self, count: usize) {
+        self.fail_next_puts.store(count, Ordering::SeqCst);
+    }
+
+    pub fn put_count(&self) -> usize {
+        self.put_count.load(Ordering::SeqCst)
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub fn get_raw(&self, key: &str) -> Option<Vec<u8>> {
+        self.objects.lock().unwrap().get(key).cloned()
+    }
+
+    /// Flips one byte in an uploaded object to verify integrity & AEAD tamper rejection.
+    pub fn tamper_byte(&self, key: &str, offset: usize) -> bool {
+        let mut map = self.objects.lock().unwrap();
+        if let Some(buf) = map.get_mut(key)
+            && offset < buf.len()
+        {
+            buf[offset] ^= 0xFF;
+            return true;
+        }
+        false
+    }
+}
+
+impl ObjectStore for SimObjectStore {
+    fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
+        }
+        let rem = self.fail_next_puts.load(Ordering::SeqCst);
+        if rem > 0 {
+            self.fail_next_puts.fetch_sub(1, Ordering::SeqCst);
+            return Err("SimObjectStore: injected transient PUT failure".to_string());
+        }
+        self.put_count.fetch_add(1, Ordering::SeqCst);
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.trim_start_matches('/').to_string(), body);
+        Ok(())
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
+        }
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key.trim_start_matches('/'))
+            .cloned())
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
+        }
+        let p = prefix.trim_start_matches('/');
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.starts_with(p))
+            .cloned()
+            .collect())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
+        }
+        self.objects
+            .lock()
+            .unwrap()
+            .remove(key.trim_start_matches('/'));
+        Ok(())
+    }
+}
+
+/// Pure-Rust AWS Signature V4 S3/R2/MinIO/Tigris client over `bebox`'s existing `HttpsClient`.
+pub struct S3ObjectStore {
+    endpoint: String,
+    bucket: String,
+    region: String,
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: Option<String>,
+    path_style: bool,
+    client: HttpsClient,
+}
+
+impl S3ObjectStore {
+    pub fn from_config(cfg: &BackupConfig) -> Result<Self, String> {
+        let access_key_id = cfg
+            .access_key_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`[backup].access_key_id` is required for S3/R2".to_string())?;
+        let secret_access_key = cfg
+            .secret_access_key
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`[backup].secret_access_key` is required for S3/R2".to_string())?;
+        if cfg.bucket.trim().is_empty() {
+            return Err("`[backup].bucket` cannot be empty".to_string());
+        }
+        Ok(Self {
+            endpoint: cfg.effective_endpoint(),
+            bucket: cfg.bucket.trim().to_string(),
+            region: cfg.region.trim().to_string(),
+            access_key_id,
+            secret_access_key,
+            session_token: cfg.session_token.clone().filter(|s| !s.is_empty()),
+            path_style: cfg.use_path_style(),
+            client: build_https_client(&[], false)?,
+        })
+    }
+
+    fn build_url_and_host(
+        &self,
+        key: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<(String, String, String), String> {
+        let (scheme, authority) = self
+            .endpoint
+            .split_once("://")
+            .ok_or_else(|| format!("invalid S3 endpoint `{}`", self.endpoint))?;
+        let authority = authority.trim_end_matches('/');
+        let encoded_key = key.map(encode_s3_path).unwrap_or_default();
+
+        let (host, canonical_uri) = if self.path_style {
+            let uri = if encoded_key.is_empty() {
+                format!("/{}", encode_uri_component(&self.bucket))
+            } else {
+                format!("/{}/{}", encode_uri_component(&self.bucket), encoded_key)
+            };
+            (authority.to_string(), uri)
+        } else {
+            let host = format!("{}.{authority}", self.bucket);
+            let uri = if encoded_key.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{encoded_key}")
+            };
+            (host, uri)
+        };
+
+        let url = match query {
+            Some(q) if !q.is_empty() => format!("{scheme}://{host}{canonical_uri}?{q}"),
+            _ => format!("{scheme}://{host}{canonical_uri}"),
+        };
+        Ok((url, host, canonical_uri))
+    }
+
+    fn send_signed(
+        &self,
+        method: &str,
+        key: Option<&str>,
+        canonical_query: &str,
+        body: Vec<u8>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let (url, host, canonical_uri) = self.build_url_and_host(key, Some(canonical_query))?;
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let signed = sign_sigv4(
+            method,
+            &host,
+            &canonical_uri,
+            canonical_query,
+            &body,
+            &self.region,
+            &self.access_key_id,
+            &self.secret_access_key,
+            self.session_token.as_deref(),
+            now_secs,
+        );
+
+        let mut req_builder = http::Request::builder()
+            .method(method)
+            .uri(&url)
+            .header("host", &host)
+            .header("x-amz-date", &signed.amz_date)
+            .header("x-amz-content-sha256", &signed.payload_hash)
+            .header("authorization", &signed.authorization);
+        if let Some(ref tok) = self.session_token {
+            req_builder = req_builder.header("x-amz-security-token", tok);
+        }
+        let req = req_builder
+            .body(Full::new(Bytes::from(body)))
+            .map_err(|e| format!("failed to build S3 HTTP request: {e}"))?;
+
+        let client = self.client.clone();
+        let fut = async move {
+            let resp = client
+                .request(req)
+                .await
+                .map_err(|e| format!("S3 HTTP request failed: {e}"))?;
+            let status = resp.status().as_u16();
+            let collected = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| format!("failed reading S3 response body: {e}"))?;
+            Ok::<_, String>((status, collected.to_bytes().to_vec()))
+        };
+
+        run_s3_fut(fut)
+    }
+}
+
+fn run_s3_fut<F: std::future::Future<Output = T> + Send, T: Send>(fut: F) -> T {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        } else {
+            let h = handle.clone();
+            std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+        }
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build tokio runtime for S3 call")
+            .block_on(fut)
+    }
+}
+
+impl ObjectStore for S3ObjectStore {
+    fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        let (status, resp_body) = self.send_signed("PUT", Some(key), "", body)?;
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "S3 PUT `{key}` failed (HTTP {status}): {}",
+                String::from_utf8_lossy(&resp_body)
+            ))
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let (status, resp_body) = self.send_signed("GET", Some(key), "", Vec::new())?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if (200..300).contains(&status) {
+            Ok(Some(resp_body))
+        } else {
+            Err(format!(
+                "S3 GET `{key}` failed (HTTP {status}): {}",
+                String::from_utf8_lossy(&resp_body)
+            ))
+        }
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let mut all_keys = Vec::new();
+        let mut token: Option<String> = None;
+        let norm_prefix = prefix.trim_start_matches('/');
+
+        loop {
+            let mut params = vec![
+                ("list-type".to_string(), "2".to_string()),
+                ("prefix".to_string(), norm_prefix.to_string()),
+            ];
+            if let Some(ref t) = token {
+                params.push(("continuation-token".to_string(), t.clone()));
+            }
+            params.sort_by(|a, b| a.0.cmp(&b.0));
+            let query = params
+                .iter()
+                .map(|(k, v)| format!("{}={}", encode_uri_component(k), encode_uri_component(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+
+            let (status, resp_body) = self.send_signed("GET", None, &query, Vec::new())?;
+            if !(200..300).contains(&status) {
+                return Err(format!(
+                    "S3 ListObjectsV2 `{prefix}` failed (HTTP {status}): {}",
+                    String::from_utf8_lossy(&resp_body)
+                ));
+            }
+            let xml = String::from_utf8_lossy(&resp_body);
+            all_keys.extend(extract_xml_tags(&xml, "Key"));
+            let truncated = extract_xml_tags(&xml, "IsTruncated")
+                .first()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if !truncated {
+                break;
+            }
+            token = extract_xml_tags(&xml, "NextContinuationToken")
+                .into_iter()
+                .next();
+            if token.is_none() {
+                break;
+            }
+        }
+        all_keys.sort();
+        Ok(all_keys)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), String> {
+        let (status, resp_body) = self.send_signed("DELETE", Some(key), "", Vec::new())?;
+        if (200..300).contains(&status) || status == 404 {
+            Ok(())
+        } else {
+            Err(format!(
+                "S3 DELETE `{key}` failed (HTTP {status}): {}",
+                String::from_utf8_lossy(&resp_body)
+            ))
+        }
+    }
+}
+
+pub(crate) struct SigV4Headers {
+    pub amz_date: String,
+    pub payload_hash: String,
+    pub authorization: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_sigv4(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    body: &[u8],
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    unix_secs: u64,
+) -> SigV4Headers {
+    let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
+    let payload_hash = hex_lower(&Sha256::digest(body));
+
+    let mut headers = vec![
+        ("host", host.to_string()),
+        ("x-amz-content-sha256", payload_hash.clone()),
+        ("x-amz-date", amz_date.clone()),
+    ];
+    if let Some(tok) = session_token {
+        headers.push(("x-amz-security-token", tok.to_string()));
+    }
+    headers.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
+        .collect();
+    let signed_headers: String = headers
+        .iter()
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(";");
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let canonical_req_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_req_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    SigV4Headers {
+        amz_date,
+        payload_hash,
+        authorization,
+    }
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let tag = hmac::sign(&k, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn encode_s3_path(key: &str) -> String {
+    key.trim_start_matches('/')
+        .split('/')
+        .map(encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        let raw = &after_open[..end];
+        out.push(unescape_xml(raw));
+        rest = &after_open[end + close.len()..];
+    }
+    out
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Formats `unix_secs` into `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC.
+fn format_amz_timestamps(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    let date_stamp = format!("{y:04}{m:02}{d:02}");
+    let amz_date = format!("{date_stamp}T{hh:02}{mm:02}{ss:02}Z");
+    (date_stamp, amz_date)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn envelope_roundtrip_plain_encrypted_and_tamper_detection() {
+        let payload = b"hello bebox pitr backup!";
+        let plain_blob = encode_envelope(payload, None, [0u8; 12]).unwrap();
+        assert_eq!(decode_envelope(&plain_blob, None).unwrap(), payload);
+
+        // Tampering plaintext fails SHA-256 verification.
+        let mut bad_plain = plain_blob.clone();
+        let last = bad_plain.len() - 1;
+        bad_plain[last] ^= 0x01;
+        assert!(decode_envelope(&bad_plain, None).is_err());
+
+        // Encrypted AEAD roundtrip.
+        let key = derive_encryption_key("super-secret-backup-key");
+        let wrong_key = derive_encryption_key("wrong-key");
+        let enc_blob = encode_envelope(payload, Some(&key), [7u8; 12]).unwrap();
+        assert_eq!(decode_envelope(&enc_blob, Some(&key)).unwrap(), payload);
+        assert!(decode_envelope(&enc_blob, None).is_err());
+        assert!(decode_envelope(&enc_blob, Some(&wrong_key)).is_err());
+
+        // Tampering ciphertext fails AEAD verification.
+        let mut bad_enc = enc_blob.clone();
+        let last = bad_enc.len() - 1;
+        bad_enc[last] ^= 0x80;
+        assert!(decode_envelope(&bad_enc, Some(&key)).is_err());
+    }
+
+    #[test]
+    fn sigv4_produces_deterministic_signature_and_headers() {
+        let s = sign_sigv4(
+            "PUT",
+            "example.r2.cloudflarestorage.com",
+            "/my-bucket/prod/manifest.json",
+            "",
+            br#"{"ok":true}"#,
+            "auto",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+            None,
+            1_700_000_000,
+        );
+        assert_eq!(s.amz_date, "20231114T221320Z");
+        assert!(s.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20231114/auto/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+        assert_eq!(
+            s.authorization.rsplit("Signature=").next().unwrap().len(),
+            64
+        );
+    }
+
+    #[test]
+    fn xml_key_extraction_handles_list_objects_v2() {
+        let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prod/manifest.json</Key></Contents><Contents><Key>prod/wal/a&amp;b.wal</Key></Contents></ListBucketResult>"#;
+        let keys = extract_xml_tags(xml, "Key");
+        assert_eq!(keys, vec!["prod/manifest.json", "prod/wal/a&b.wal"]);
+    }
+}
