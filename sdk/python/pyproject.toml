@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bebox"
-version = "0.2.0"
+version = "0.4.0"
 description = "First-class Python SDK for bebox (Tier 1A Wasm & Tier 3 supervised workers)"
 readme = "README.md"
 requires-python = ">=3.10"
