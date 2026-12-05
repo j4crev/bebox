@@ -290,7 +290,84 @@ Include `sdk/c/bebox.h` (for C/C++) or import `sdk/zig/bebox.zig` (for Zig), exp
 
 ---
 
-## 5. Deterministic Testing (`bebox sim`)
+## 5. Transactional Queues, Crons, and Durable Workflows
+
+`bebox` includes durable background job queues (`[[job]]`), UTC cron schedules (`[[cron]]`), atomic SQL transactional outbox (`tx.enqueue`), and multi-step replay-based durable workflows (`[[workflow]]`) backed by `SystemDb` WAL/Raft—with zero Redis, SQS, Cron daemon, or Temporal infrastructure.
+
+### Declaring Jobs, Crons, and Workflows in `bebox.toml`
+
+```toml
+[[job]]
+name = "send_receipt"
+handler = "handlers/orders.ts#sendReceipt"
+max_retries = 3
+backoff_ms = 1000
+max_backoff_ms = 30000
+concurrency = 4
+
+[[cron]]
+name = "nightly_digest"
+schedule = "0 0 * * *"          # 5-field UTC cron, @hourly/@daily/@weekly, or @every 30s
+handler = "handlers/orders.ts#recordDigest"  # or `job = "..."` / `workflow = "..."`
+misfire = "skip"                # "skip" (default) or "catch_up"
+
+[[workflow]]
+name = "order_approval"
+handler = "handlers/orders.ts#orderApprovalFlow"
+max_retries = 5
+```
+
+### Atomic SQL Transactional Outbox (`tx.enqueue`)
+
+Stage jobs inside `ctx.sql.tx(...)` so the SQL write and queued job commit—or roll back—atomically together:
+
+```ts
+export function createOrder(req, ctx) {
+  const { id, customer, total_cents } = req.body;
+  const job = ctx.sql.tx((tx) => {
+    tx.exec(
+      "INSERT INTO orders (id, customer, total_cents, status, receipt_sent) VALUES ($1, $2, $3, 'pending', 0)",
+      [id, customer, total_cents],
+    );
+    // Rolls back automatically if the transaction throws or hits an SSI conflict;
+    // crash-recovers automatically if the node dies right after SQL commit!
+    return tx.enqueue("send_receipt", { orderId: id, customer }, { dedupeKey: "receipt-" + id });
+  });
+  return { status: 201, json: { id, receipt_job: job } };
+}
+```
+
+### Multi-Step Durable Workflows (`ctx.journal`, `sleep`, `waitEvent`)
+
+Workflows are version-pinned to the `Cartridge` that started them and replay cleanly across process restarts, live deploys, and Raft leader failovers:
+
+```ts
+export function orderApprovalFlow(req, ctx) {
+  const { orderId } = req.body;
+
+  // Runs once and caches the result in SystemDb WAL
+  const check = ctx.journal("risk_check", () => ({ orderId, ok: true }));
+
+  // Durably suspends until 5 seconds elapse (accepts ms or "30s" / "5m" / "1h" / "1d")
+  ctx.workflow.sleep("grace_period", "5s");
+
+  // Durably suspends until `ctx.workflows.signal(workflowId, "approved", payload)` arrives
+  const sig = ctx.workflow.waitEvent("approved", { timeout: "5m" });
+  if (sig.timedOut) {
+    return { status: 200, json: { orderId, outcome: "expired", check } };
+  }
+
+  return { status: 200, json: { orderId, outcome: "approved", approver: sig.payload.approver } };
+}
+```
+
+- **Cluster safety:** In `[cluster]` mode, only the `SystemDb` Raft leader runs the scheduler loop so crons, retries, and workflow steps never double-fire; on failover, the new leader resumes pending jobs and sleeping workflows with `RPO = 0`.
+- **Admin inspection & DLQ recovery:** Use `GET /_bebox/jobs`, `POST /_bebox/jobs/{id}/retry`, `POST /_bebox/jobs/{id}/cancel`, `GET /_bebox/crons`, `GET /_bebox/workflows`, `POST /_bebox/workflows/{id}/signal`, and `POST /_bebox/workflows/{id}/cancel`.
+- **Runnable example:** See [examples/order-workflows](../examples/order-workflows).
+
+---
+
+## 6. Deterministic Testing (`bebox sim`)
 
 Run your entire backend—router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP—inside a deterministic single-process simulation:
 
@@ -300,11 +377,11 @@ bebox sim --seed 42 --req "GET /health"
 # Or from another directory: bebox -C examples/polyglot-wallet sim --seed 42 --req "GET /health"
 ```
 
-In Rust tests, use `bebox_sim::SimBox` (including persistent `rodedb::SimDir::crash_snapshot` torn-write testing via `SimBox::start_with_state`) and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.
+In Rust tests, use `bebox_sim::SimBox` (including `SimBox::tick()` / `advance_and_drain(ms)` for deterministic crons, retries, and workflow sleeps, plus persistent `rodedb::SimDir::crash_snapshot` torn-write testing via `SimBox::start_with_state`) and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.
 
 ---
 
-## 6. Multi-Host Encrypted Raft Clustering & Single-Cluster Mode (Zero VPN)
+## 7. Multi-Host Encrypted Raft Clustering & Single-Cluster Mode (Zero VPN)
 
 To run a 3-node HA cluster (`RPO = 0` for App `[state]`, App `[sql]`, `SystemDb`, and Cartridge deploys), add `[cluster]` and `[admin]` to each node's `bebox.toml`:
 
@@ -342,7 +419,7 @@ When both `[state]` and `[sql]` are configured, **Single-Cluster Mode** automati
 
 ---
 
-## 7. Native TLS 1.3, ACME & HTTP/3 (QUIC)
+## 8. Native TLS 1.3, ACME & HTTP/3 (QUIC)
 
 Enable HTTPS (HTTP/1.1 + HTTP/2) and HTTP/3 directly in `bebox.toml`:
 
@@ -366,7 +443,7 @@ http3 = true
 
 ---
 
-## 8. Zero-Downtime Deploys & Slim Production Binaries
+## 9. Zero-Downtime Deploys & Slim Production Binaries
 
 ### Hot-Swap a Cartridge Across a Live Cluster
 

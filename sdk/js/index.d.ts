@@ -90,9 +90,101 @@ export interface SqlQueryResult<TRow = Record<string, any>> {
   plan: string;
 }
 
+export interface EnqueueOptions {
+  /** Delay before first execution in ms or duration string (e.g. `5000`, `"30s"`, `"5m"`). */
+  delayMs?: number | string;
+  delay?: number | string;
+  /** Optional idempotency/deduplication key scoped to the target queue. */
+  dedupeKey?: string;
+}
+
+export interface EnqueueResult {
+  id: string;
+  queue: string;
+  run_at_ms: number;
+  deduplicated?: boolean;
+  staged?: boolean;
+}
+
+export interface JobRecord<TPayload = any, TResult = any> {
+  id: string;
+  queue: string;
+  status: "pending" | "running" | "done" | "dead" | "cancelled";
+  payload: TPayload;
+  run_at_ms: number;
+  attempts: number;
+  max_retries: number;
+  cartridge_version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_error: string | null;
+  result: TResult | null;
+}
+
+export interface JobsClient {
+  enqueue(queue: string, payload?: JsonValue, opts?: EnqueueOptions): EnqueueResult;
+  get<TPayload = any, TResult = any>(id: string): JobRecord<TPayload, TResult> | null;
+  cancel(id: string): boolean;
+}
+
+export interface WorkflowStartOptions {
+  /** Optional deterministic run ID (idempotent: re-starting an existing ID returns it). */
+  id?: string;
+}
+
+export interface WorkflowStartResult {
+  id: string;
+  name: string;
+  created: boolean;
+  cartridge_version: number;
+}
+
+export interface WorkflowRecord<TInput = any, TOutput = any> {
+  id: string;
+  name: string;
+  status: "running" | "sleeping" | "waiting_event" | "completed" | "failed" | "cancelled";
+  input: TInput;
+  wake_at_ms: number;
+  waiting_event: string | null;
+  attempts: number;
+  max_retries: number;
+  cartridge_version: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  output: TOutput | null;
+  last_error: string | null;
+}
+
+export interface WorkflowsClient {
+  start(name: string, input?: JsonValue, opts?: WorkflowStartOptions): WorkflowStartResult;
+  get<TInput = any, TOutput = any>(id: string): WorkflowRecord<TInput, TOutput> | null;
+  signal(id: string, event: string, payload?: JsonValue): { delivered: boolean; workflow_exists: boolean };
+  cancel(id: string): boolean;
+}
+
+export interface WaitEventOptions {
+  timeoutMs?: number | string;
+  timeout?: number | string;
+}
+
+export interface WaitEventResult<TPayload = any> {
+  received: boolean;
+  timedOut: boolean;
+  payload: TPayload | null;
+}
+
+export interface WorkflowRunContext {
+  /** Durably suspends this workflow until `duration` (ms or `"30s"`/`"5m"`/`"1h"`) elapses. */
+  sleep(step: string, duration: number | string): { slept: boolean; wake_at_ms?: number };
+  /** Durably suspends until `ctx.workflows.signal(id, event, payload)` arrives or `timeout` elapses. */
+  waitEvent<TPayload = any>(event: string, opts?: WaitEventOptions): WaitEventResult<TPayload>;
+}
+
 export interface SqlTx {
   query<TRow = Record<string, any>>(sql: string, params?: JsonValue[]): SqlQueryResult<TRow>;
   exec(sql: string, params?: JsonValue[]): SqlQueryResult;
+  /** Atomic transactional outbox: enqueues a `[[job]]` only if this SQL transaction commits. */
+  enqueue(queue: string, payload?: JsonValue, opts?: EnqueueOptions): EnqueueResult;
 }
 
 export interface SqlClient {
@@ -124,6 +216,12 @@ export interface BeboxContext {
   readonly state: StateClient;
   /** Embedded `[sql]` (`rodedb`) relational + JSONB + FTS + vector SQL client. */
   readonly sql: SqlClient;
+  /** Durable background job queue client (`[[job]]`). */
+  readonly jobs: JobsClient;
+  /** Durable multi-step workflow control client (`[[workflow]]`). */
+  readonly workflows: WorkflowsClient;
+  /** In-workflow suspension primitives (`sleep`, `waitEvent`) for `[[workflow]]` handlers. */
+  readonly workflow: WorkflowRunContext;
   /** Single-Cluster Mode atomic commit across BOTH `[state]` (`dimedb`) and `[sql]` (`rodedb`) in one Raft entry. */
   multiCommit<TReply = any, TRow = Record<string, any>>(
     stateCommand: string,

@@ -142,6 +142,114 @@ pub struct StreamRoute {
     pub key_claim: Option<String>,
 }
 
+/// Declarative background job queue consumer (`[[job]]` in `bebox.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct JobConfig {
+    pub name: String,
+    /// Handler reference in `file#export` format (Tier 1A Wasm, Tier 1B JS/TS, Tier 2 Rust, or Tier 3 Worker).
+    pub handler: String,
+    #[serde(default = "default_job_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_backoff_ms")]
+    pub backoff_ms: u64,
+    #[serde(default = "default_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+    #[serde(default = "default_exec_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_job_concurrency")]
+    pub concurrency: usize,
+}
+
+fn default_job_max_retries() -> u32 {
+    3
+}
+
+fn default_workflow_max_retries() -> u32 {
+    5
+}
+
+fn default_backoff_ms() -> u64 {
+    1_000
+}
+
+fn default_max_backoff_ms() -> u64 {
+    60_000
+}
+
+fn default_exec_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_job_concurrency() -> usize {
+    4
+}
+
+/// Policy for missed `[[cron]]` ticks after process downtime or failover.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CronMisfire {
+    /// Skip missed historical ticks and advance to the next future schedule slot.
+    #[default]
+    Skip,
+    /// Fire a single catch-up run immediately after downtime, then advance to the next future slot.
+    CatchUp,
+}
+
+/// Declarative recurring UTC cron schedule (`[[cron]]` in `bebox.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CronConfig {
+    pub name: String,
+    /// 5-field UTC cron (`min hour dom mon dow`), shorthand (`@hourly`, `@daily`, `@weekly`),
+    /// or interval (`@every 30s`, `@every 5m`).
+    pub schedule: String,
+    /// Direct handler (`file#export`) to invoke when the cron fires.
+    #[serde(default)]
+    pub handler: Option<String>,
+    /// Named `[[job]]` to enqueue when the cron fires.
+    #[serde(default)]
+    pub job: Option<String>,
+    /// Named `[[workflow]]` to start when the cron fires.
+    #[serde(default)]
+    pub workflow: Option<String>,
+    #[serde(default)]
+    pub misfire: CronMisfire,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_exec_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Declarative multi-step durable workflow (`[[workflow]]` in `bebox.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WorkflowConfig {
+    pub name: String,
+    /// Handler reference in `file#export` format (version-pinned to the Cartridge that started each run).
+    pub handler: String,
+    #[serde(default = "default_workflow_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_backoff_ms")]
+    pub backoff_ms: u64,
+    #[serde(default = "default_max_backoff_ms")]
+    pub max_backoff_ms: u64,
+    #[serde(default = "default_exec_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+/// Splits a `file#export` handler reference into `(normalized_file, export_name)`.
+pub fn split_handler_ref(raw: &str) -> Result<(String, String), String> {
+    let (file, export) = raw.split_once('#').ok_or_else(|| {
+        format!("invalid handler `{raw}`: expected `path/to/file.ext#exportName`")
+    })?;
+    let file = normalize_rel(file.trim());
+    let export = export.trim().to_string();
+    if file.is_empty() || export.is_empty() {
+        return Err(format!(
+            "invalid handler `{raw}`: both file path and export name must be non-empty"
+        ));
+    }
+    Ok((file, export))
+}
+
 /// `[admin]` control-plane configuration in `bebox.toml`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AdminConfig {
@@ -315,6 +423,9 @@ pub struct CompiledBebox {
     #[cfg(feature = "sql")]
     pub sql_queries: Vec<CompiledSqlQuery>,
     pub streams: Vec<StreamRoute>,
+    pub jobs: Vec<JobConfig>,
+    pub crons: Vec<CronConfig>,
+    pub workflows: Vec<WorkflowConfig>,
     pub diagnostics: Vec<unsworn_core::Diagnostic>,
 }
 
@@ -584,6 +695,23 @@ pub fn pack_cartridge(
     }
     for func in compiled.unsworn_project.functions.values() {
         files.insert(normalize_rel(&func.handler.file));
+    }
+    for job in &compiled.jobs {
+        if let Ok((file, _)) = split_handler_ref(&job.handler) {
+            files.insert(file);
+        }
+    }
+    for cron in &compiled.crons {
+        if let Some(ref h) = cron.handler
+            && let Ok((file, _)) = split_handler_ref(h)
+        {
+            files.insert(file);
+        }
+    }
+    for wf in &compiled.workflows {
+        if let Ok((file, _)) = split_handler_ref(&wf.handler) {
+            files.insert(file);
+        }
     }
     if let Some(state_cfg) = &compiled.state_config {
         if let Some(s) = &state_cfg.schema {
@@ -862,11 +990,32 @@ fn compile_project_inner(
         None => (None, None),
     };
 
-    // 2. Extract `[[stream]]`, `[admin]`, and `[cluster]`
+    // 2. Extract `[[stream]]`, `[[job]]`, `[[cron]]`, `[[workflow]]`, `[admin]`, and `[cluster]`
     let streams: Vec<StreamRoute> = match table.remove("stream") {
         Some(v) => v
             .try_into()
             .map_err(|e| format!("invalid `[[stream]]` section: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let jobs: Vec<JobConfig> = match table.remove("job") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[[job]]` section: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let crons: Vec<CronConfig> = match table.remove("cron") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[[cron]]` section: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let workflows: Vec<WorkflowConfig> = match table.remove("workflow") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[[workflow]]` section: {e}"))?,
         None => Vec::new(),
     };
 
@@ -1063,6 +1212,92 @@ fn compile_project_inner(
                 "`[[stream]]` `{}` must set either `state_table` or `sql_table`",
                 stream.path
             ));
+        }
+    }
+
+    // 3c. Validate `[[job]]`, `[[workflow]]`, and `[[cron]]` definitions.
+    {
+        let mut job_names = std::collections::BTreeSet::new();
+        for job in &jobs {
+            if job.name.trim().is_empty() {
+                return Err("`[[job]]` name cannot be empty".to_string());
+            }
+            if !job_names.insert(job.name.clone()) {
+                return Err(format!("duplicate `[[job]]` name `{}`", job.name));
+            }
+            let (file, _) = split_handler_ref(&job.handler)?;
+            if !source.exists(&file) {
+                return Err(format!(
+                    "`[[job]]` `{}` handler file `{file}` does not exist",
+                    job.name
+                ));
+            }
+            if job.concurrency == 0 {
+                return Err(format!("`[[job]]` `{}` concurrency must be >= 1", job.name));
+            }
+        }
+
+        let mut wf_names = std::collections::BTreeSet::new();
+        for wf in &workflows {
+            if wf.name.trim().is_empty() {
+                return Err("`[[workflow]]` name cannot be empty".to_string());
+            }
+            if !wf_names.insert(wf.name.clone()) {
+                return Err(format!("duplicate `[[workflow]]` name `{}`", wf.name));
+            }
+            let (file, _) = split_handler_ref(&wf.handler)?;
+            if !source.exists(&file) {
+                return Err(format!(
+                    "`[[workflow]]` `{}` handler file `{file}` does not exist",
+                    wf.name
+                ));
+            }
+        }
+
+        let mut cron_names = std::collections::BTreeSet::new();
+        for cron in &crons {
+            if cron.name.trim().is_empty() {
+                return Err("`[[cron]]` name cannot be empty".to_string());
+            }
+            if !cron_names.insert(cron.name.clone()) {
+                return Err(format!("duplicate `[[cron]]` name `{}`", cron.name));
+            }
+            crate::cron::CronSchedule::parse(&cron.schedule)
+                .map_err(|e| format!("`[[cron]]` `{}`: {e}", cron.name))?;
+            let targets = usize::from(cron.handler.is_some())
+                + usize::from(cron.job.is_some())
+                + usize::from(cron.workflow.is_some());
+            if targets != 1 {
+                return Err(format!(
+                    "`[[cron]]` `{}` must specify exactly one of `handler`, `job`, or `workflow`",
+                    cron.name
+                ));
+            }
+            if let Some(ref h) = cron.handler {
+                let (file, _) = split_handler_ref(h)?;
+                if !source.exists(&file) {
+                    return Err(format!(
+                        "`[[cron]]` `{}` handler file `{file}` does not exist",
+                        cron.name
+                    ));
+                }
+            }
+            if let Some(ref jname) = cron.job
+                && !job_names.contains(jname)
+            {
+                return Err(format!(
+                    "`[[cron]]` `{}` references unknown `[[job]]` `{jname}`",
+                    cron.name
+                ));
+            }
+            if let Some(ref wname) = cron.workflow
+                && !wf_names.contains(wname)
+            {
+                return Err(format!(
+                    "`[[cron]]` `{}` references unknown `[[workflow]]` `{wname}`",
+                    cron.name
+                ));
+            }
         }
     }
 
@@ -1278,6 +1513,9 @@ fn compile_project_inner(
         #[cfg(feature = "sql")]
         sql_queries,
         streams,
+        jobs,
+        crons,
+        workflows,
         diagnostics: compiled.diagnostics,
     })
 }

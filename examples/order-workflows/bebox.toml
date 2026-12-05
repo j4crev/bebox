@@ -1,0 +1,86 @@
+[app]
+name = "order-workflows"
+version = 1
+
+[server]
+listen = "127.0.0.1:8080"
+
+[auth.api_key]
+type = "api_key"
+header = "x-api-key"
+keys = ["dev-key"]
+
+[admin]
+token = "dev-admin-token"
+
+[sql]
+dir = "data/sql"
+memory_limit_mb = 32
+schema = "schema.sql"
+
+# Durable background job queue with automatic retries & exponential backoff.
+[[job]]
+name = "send_receipt"
+handler = "handlers/orders.ts#sendReceipt"
+max_retries = 3
+backoff_ms = 1000
+max_backoff_ms = 30000
+concurrency = 4
+
+# Recurring UTC cron schedule (leader-only in [cluster] mode).
+[[cron]]
+name = "order_digest"
+schedule = "@every 30s"
+handler = "handlers/orders.ts#recordDigest"
+misfire = "skip"
+
+# Multi-step durable workflow (version-pinned across live Cartridge deploys).
+[[workflow]]
+name = "order_approval"
+handler = "handlers/orders.ts#orderApprovalFlow"
+max_retries = 5
+backoff_ms = 1000
+max_backoff_ms = 60000
+
+[[route]]
+path = "/health"
+method = "GET"
+auth = "none"
+respond = { status = 200, json = { ok = true, features = ["jobs", "crons", "workflows", "outbox"] } }
+
+[[route]]
+path = "/orders"
+method = "POST"
+auth = "api_key"
+handler = "handlers/orders.ts#createOrder"
+
+[[route]]
+path = "/orders"
+method = "GET"
+auth = "api_key"
+handler = "handlers/orders.ts#listOrders"
+
+[[route]]
+path = "/orders/{id}/approval"
+method = "POST"
+auth = "api_key"
+params = { id = { type = "integer", min = 1 } }
+handler = "handlers/orders.ts#startApproval"
+
+[[route]]
+path = "/workflows/{id}"
+method = "GET"
+auth = "api_key"
+handler = "handlers/orders.ts#getWorkflow"
+
+[[route]]
+path = "/workflows/{id}/approve"
+method = "POST"
+auth = "api_key"
+handler = "handlers/orders.ts#approveWorkflow"
+
+[[route]]
+path = "/digests"
+method = "GET"
+auth = "api_key"
+handler = "handlers/orders.ts#listDigests"

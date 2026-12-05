@@ -371,6 +371,18 @@ fn build_module_init_script(transformed: &str) -> String {
     call: (command, requestId, args) => hostCall("state.call", {{ command, request_id: requestId, args: args || {{}} }}),
     lookup: (requestId) => hostCall("state.lookup", {{ request_id: requestId }}),
   }};
+  function parseDurMs(v) {{
+    if (v === undefined || v === null) return 0;
+    if (typeof v === "number") return Math.max(0, Math.floor(v));
+    const s = String(v).trim();
+    if (s.endsWith("ms")) return Math.max(0, Math.floor(Number(s.slice(0, -2))));
+    if (s.endsWith("s")) return Math.max(0, Math.floor(Number(s.slice(0, -1)) * 1000));
+    if (s.endsWith("m")) return Math.max(0, Math.floor(Number(s.slice(0, -1)) * 60000));
+    if (s.endsWith("h")) return Math.max(0, Math.floor(Number(s.slice(0, -1)) * 3600000));
+    if (s.endsWith("d")) return Math.max(0, Math.floor(Number(s.slice(0, -1)) * 86400000));
+    return Math.max(0, Math.floor(Number(s)));
+  }}
+
   const sqlApi = {{
     query: (sql, params) => hostCall("sql.query", {{ sql: String(sql), params: params || [] }}),
     exec: (sql, params) => hostCall("sql.exec", {{ sql: String(sql), params: params || [] }}),
@@ -380,6 +392,17 @@ fn build_module_init_script(transformed: &str) -> String {
         const txHandle = {{
           query: (sql, params) => hostCall("sql.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
           exec: (sql, params) => hostCall("sql.tx.query", {{ tx_id: txId, sql: String(sql), params: params || [] }}),
+          enqueue: (queue, payload, opts) => {{
+            const o = opts || {{}};
+            const delayMs = o.delayMs !== undefined ? parseDurMs(o.delayMs) : (o.delay !== undefined ? parseDurMs(o.delay) : 0);
+            return hostCall("sql.tx.enqueue", {{
+              tx_id: txId,
+              queue: String(queue),
+              payload: payload !== undefined ? payload : null,
+              delay_ms: delayMs,
+              dedupe_key: o.dedupeKey || o.dedupe_key || null,
+            }});
+          }},
         }};
         try {{
           const out = fn(txHandle);
@@ -394,6 +417,52 @@ fn build_module_init_script(transformed: &str) -> String {
           throw e;
         }}
       }}
+    }},
+  }};
+  const jobsApi = {{
+    enqueue: (queue, payload, opts) => {{
+      const o = opts || {{}};
+      const delayMs = o.delayMs !== undefined ? parseDurMs(o.delayMs) : (o.delay !== undefined ? parseDurMs(o.delay) : 0);
+      return hostCall("jobs.enqueue", {{
+        queue: String(queue),
+        payload: payload !== undefined ? payload : null,
+        delay_ms: delayMs,
+        dedupe_key: o.dedupeKey || o.dedupe_key || null,
+      }});
+    }},
+    get: (id) => hostCall("jobs.get", {{ id: String(id) }}),
+    cancel: (id) => hostCall("jobs.cancel", {{ id: String(id) }}),
+  }};
+  const workflowsApi = {{
+    start: (name, input, opts) => {{
+      const o = opts || {{}};
+      return hostCall("workflows.start", {{
+        name: String(name),
+        input: input !== undefined ? input : null,
+        id: o.id || o.runId || null,
+      }});
+    }},
+    get: (id) => hostCall("workflows.get", {{ id: String(id) }}),
+    signal: (id, event, payload) => hostCall("workflows.signal", {{
+      id: String(id),
+      event: String(event),
+      payload: payload !== undefined ? payload : null,
+    }}),
+    cancel: (id) => hostCall("workflows.cancel", {{ id: String(id) }}),
+  }};
+  const workflowApi = {{
+    sleep: (step, duration) => hostCall("workflow.sleep", {{
+      step: String(step),
+      duration_ms: parseDurMs(duration),
+    }}),
+    waitEvent: (event, opts) => {{
+      const o = opts || {{}};
+      const hasTimeout = o.timeoutMs !== undefined || o.timeout !== undefined;
+      const timeoutMs = o.timeoutMs !== undefined ? parseDurMs(o.timeoutMs) : (o.timeout !== undefined ? parseDurMs(o.timeout) : null);
+      return hostCall("workflow.wait_event", {{
+        event: String(event),
+        timeout_ms: hasTimeout ? timeoutMs : null,
+      }});
     }},
   }};
   const fetchFn = (service, method, path, opts) => {{
@@ -456,6 +525,9 @@ fn build_module_init_script(transformed: &str) -> String {
         log: logFn,
         state: stateApi,
         sql: sqlApi,
+        jobs: jobsApi,
+        workflows: workflowsApi,
+        workflow: workflowApi,
         multiCommit: multiCommitFn,
         fetch: fetchFn,
         call: callFn,

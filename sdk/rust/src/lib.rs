@@ -115,6 +115,21 @@ impl BeboxContext {
         SqlClient { ctx: self }
     }
 
+    /// Access durable `[[job]]` queues.
+    pub fn jobs(&self) -> JobsClient<'_> {
+        JobsClient { ctx: self }
+    }
+
+    /// Access durable `[[workflow]]` control operations (`start`, `get`, `signal`, `cancel`).
+    pub fn workflows(&self) -> WorkflowsClient<'_> {
+        WorkflowsClient { ctx: self }
+    }
+
+    /// Access in-workflow suspension primitives (`sleep`, `wait_event`) inside a `[[workflow]]` handler.
+    pub fn workflow(&self) -> WorkflowRunContext<'_> {
+        WorkflowRunContext { ctx: self }
+    }
+
     /// Single-Cluster Mode atomic multi-engine commit using `self.request_id()`:
     /// executes `state_command` in `[state]` and, if accepted, commits BOTH `[state]` and
     /// `sql` in `[sql]` inside one Raft entry.
@@ -364,6 +379,117 @@ impl SqlTx {
     /// Executes a SQL DML statement inside this transaction.
     pub fn exec(&self, sql: &str, params: &[Value]) -> Result<SqlQueryResult, String> {
         self.query(sql, params)
+    }
+
+    /// Atomic transactional outbox: stages a `[[job]]` enqueue that commits or rolls back
+    /// atomically alongside this SQL transaction.
+    pub fn enqueue(
+        &self,
+        queue: &str,
+        payload: &Value,
+        delay_ms: u64,
+        dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        host_call(
+            "sql.tx.enqueue",
+            &json!({
+                "tx_id": self.tx_id,
+                "queue": queue,
+                "payload": payload,
+                "delay_ms": delay_ms,
+                "dedupe_key": dedupe_key,
+            }),
+        )
+    }
+}
+
+/// Durable `[[job]]` queue client.
+pub struct JobsClient<'a> {
+    #[allow(dead_code)]
+    ctx: &'a BeboxContext,
+}
+
+impl JobsClient<'_> {
+    pub fn enqueue(
+        &self,
+        queue: &str,
+        payload: &Value,
+        delay_ms: u64,
+        dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        host_call(
+            "jobs.enqueue",
+            &json!({
+                "queue": queue,
+                "payload": payload,
+                "delay_ms": delay_ms,
+                "dedupe_key": dedupe_key,
+            }),
+        )
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Value>, String> {
+        let v = host_call("jobs.get", &json!({ "id": id }))?;
+        if v.is_null() { Ok(None) } else { Ok(Some(v)) }
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<bool, String> {
+        let v = host_call("jobs.cancel", &json!({ "id": id }))?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+}
+
+/// Durable `[[workflow]]` control client.
+pub struct WorkflowsClient<'a> {
+    #[allow(dead_code)]
+    ctx: &'a BeboxContext,
+}
+
+impl WorkflowsClient<'_> {
+    pub fn start(&self, name: &str, input: &Value, run_id: Option<&str>) -> Result<Value, String> {
+        host_call(
+            "workflows.start",
+            &json!({ "name": name, "input": input, "id": run_id }),
+        )
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Value>, String> {
+        let v = host_call("workflows.get", &json!({ "id": id }))?;
+        if v.is_null() { Ok(None) } else { Ok(Some(v)) }
+    }
+
+    pub fn signal(&self, id: &str, event: &str, payload: &Value) -> Result<Value, String> {
+        host_call(
+            "workflows.signal",
+            &json!({ "id": id, "event": event, "payload": payload }),
+        )
+    }
+
+    pub fn cancel(&self, id: &str) -> Result<bool, String> {
+        let v = host_call("workflows.cancel", &json!({ "id": id }))?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+}
+
+/// In-workflow durable suspension helpers (`sleep`, `wait_event`).
+pub struct WorkflowRunContext<'a> {
+    #[allow(dead_code)]
+    ctx: &'a BeboxContext,
+}
+
+impl WorkflowRunContext<'_> {
+    pub fn sleep(&self, step: &str, duration_ms: u64) -> Result<Value, String> {
+        host_call(
+            "workflow.sleep",
+            &json!({ "step": step, "duration_ms": duration_ms }),
+        )
+    }
+
+    pub fn wait_event(&self, event: &str, timeout_ms: Option<u64>) -> Result<Value, String> {
+        host_call(
+            "workflow.wait_event",
+            &json!({ "event": event, "timeout_ms": timeout_ms }),
+        )
     }
 }
 

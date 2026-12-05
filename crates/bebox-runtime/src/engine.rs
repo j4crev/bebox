@@ -15,16 +15,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use bebox_abi::{
     BoxHost, Cartridge, CartridgeOp, HandlerRequest, HandlerResponse, OutboundRequest,
-    OutboundResponse, ReadSet, ShadowReport,
+    OutboundResponse, ReadSet, ShadowReport, WORKFLOW_SUSPEND_MARKER,
 };
 #[cfg(feature = "sql")]
 use bebox_core::config::check_sql_schema_safety;
 use bebox_core::config::{
     AdminConfig, CartridgeSource, CompiledBebox, ProjectSource, SqlMirrorConfig, StreamRoute,
-    WorkerConfig, check_plan_safety, compile_project, resolve_project_path,
+    WorkerConfig, check_plan_safety, compile_project, resolve_project_path, split_handler_ref,
 };
 use bebox_core::{
-    DurableJournal, ReadSetCache, RequestStore, StoredHttpRow, SystemDb, encode_composite_key,
+    DurableJournal, JobRow, JobStatus, ReadSetCache, RequestStore, StoredHttpRow, SystemDb,
+    WorkflowRow, WorkflowStatus, encode_composite_key,
 };
 use bytes::Bytes;
 use dimedb::Options;
@@ -49,7 +50,9 @@ use unsworn_proto::{HeaderValues, Json as ProtoJson};
 use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
-use crate::sql_bridge::{AppSql, AppTx, SqlReplicator, SqlStreamEvent, merge_rode_read_set};
+use crate::sql_bridge::{
+    AppSql, AppTx, OutboxEntry, SqlReplicator, SqlStreamEvent, merge_rode_read_set,
+};
 use crate::static_files::{StaticAssetSource, serve_static_asset};
 use crate::wasm::{PRECOMPILED_WASM_MAGIC, WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
@@ -398,6 +401,23 @@ impl CartridgeSlot {
         for func in compiled.unsworn_project.functions.values() {
             handler_files.insert(func.handler.file.clone());
         }
+        for job in &compiled.jobs {
+            if let Ok((file, _)) = split_handler_ref(&job.handler) {
+                handler_files.insert(file);
+            }
+        }
+        for cron in &compiled.crons {
+            if let Some(ref h) = cron.handler
+                && let Ok((file, _)) = split_handler_ref(h)
+            {
+                handler_files.insert(file);
+            }
+        }
+        for wf in &compiled.workflows {
+            if let Ok((file, _)) = split_handler_ref(&wf.handler) {
+                handler_files.insert(file);
+            }
+        }
 
         let allow_aot = source.allows_embedded_aot();
         for file in handler_files {
@@ -442,7 +462,7 @@ impl CartridgeSlot {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_handler_sync(
+    pub(crate) fn dispatch_handler_sync(
         &self,
         handler: &HandlerRef,
         req: &HandlerRequest,
@@ -2393,6 +2413,290 @@ fn reconcile_all_mirrors(state: &AppState, sql: &AppSql, mirrors: &[SqlMirrorCon
     }
 }
 
+/// Suspension reason captured when a `[[workflow]]` handler calls `sleep` or `waitEvent`.
+#[derive(Debug, Clone)]
+pub(crate) enum WorkflowSuspend {
+    Sleep { wake_at_ms: u64 },
+    WaitEvent { event: String, deadline_ms: u64 },
+}
+
+/// Outcome of invoking a background `[[job]]`, `[[cron]]`, or `[[workflow]]` handler.
+#[derive(Debug)]
+pub(crate) enum BackgroundOutcome {
+    Completed(HandlerResponse),
+    Suspended(WorkflowSuspend),
+}
+
+impl BeboxEngine {
+    pub(crate) fn slot_for_version(&self, version: u64) -> Arc<CartridgeSlot> {
+        let snap = self.generations.load();
+        snap.slots
+            .get(&version)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&snap.active_slot))
+    }
+
+    /// Generates a deterministic-under-`bebox-sim` unique identifier with `prefix`.
+    pub(crate) fn next_unique_id(&self, prefix: &str) -> String {
+        let now = self.clock.now_ms();
+        let r = self.rng.next_u64();
+        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}_{now:013x}_{r:016x}_{seq:x}")
+    }
+
+    /// Enqueues a durable background job on the active Cartridge generation.
+    pub fn enqueue_job(
+        &self,
+        queue: &str,
+        payload: &Value,
+        delay_ms: u64,
+        dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let slot = self.active_slot();
+        self.enqueue_job_for_slot(&slot, queue, payload, delay_ms, dedupe_key)
+    }
+
+    pub(crate) fn enqueue_job_for_slot(
+        &self,
+        slot: &CartridgeSlot,
+        queue: &str,
+        payload: &Value,
+        delay_ms: u64,
+        dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let jcfg = slot
+            .compiled
+            .jobs
+            .iter()
+            .find(|j| j.name == queue)
+            .ok_or_else(|| format!("unknown `[[job]]` queue `{queue}`"))?;
+        let now_ms = self.clock.now_ms();
+        let run_at_ms = now_ms.saturating_add(delay_ms);
+        let id = self.next_unique_id("job");
+        let payload_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        let row = JobRow {
+            id,
+            queue: queue.to_string(),
+            payload: payload_bytes,
+            status: JobStatus::Pending,
+            run_at_ms,
+            attempts: 0,
+            max_retries: jcfg.max_retries,
+            backoff_ms: jcfg.backoff_ms,
+            max_backoff_ms: jcfg.max_backoff_ms,
+            lease_until_ms: 0,
+            dedupe_key: dedupe_key.map(str::to_string),
+            cartridge_version: slot.version,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            last_error: None,
+            result: None,
+        };
+        let (final_id, deduplicated) = run_blocking_io(|| self.system_db.enqueue_job(row))?;
+        Ok(json!({
+            "id": final_id,
+            "queue": queue,
+            "run_at_ms": run_at_ms,
+            "deduplicated": deduplicated,
+        }))
+    }
+
+    /// Flushes committed `[sql]` `__bebox_outbox` entries into `SystemDb` idempotently
+    /// and removes the drained rows from `__bebox_outbox`.
+    pub(crate) fn flush_outbox_entries(&self, entries: &[OutboxEntry]) -> Result<usize, String> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut drained_ids = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let slot = self.slot_for_version(entry.cartridge_version);
+            let Some(jcfg) = slot.compiled.jobs.iter().find(|j| j.name == entry.queue) else {
+                tracing::warn!(
+                    queue = %entry.queue,
+                    outbox_id = %entry.id,
+                    "skipping outbox entry for unknown [[job]] queue"
+                );
+                drained_ids.push(entry.id.clone());
+                continue;
+            };
+            let payload_bytes = serde_json::to_vec(&entry.payload).map_err(|e| e.to_string())?;
+            let row = JobRow {
+                id: entry.id.clone(),
+                queue: entry.queue.clone(),
+                payload: payload_bytes,
+                status: JobStatus::Pending,
+                run_at_ms: entry.run_at_ms,
+                attempts: 0,
+                max_retries: jcfg.max_retries,
+                backoff_ms: jcfg.backoff_ms,
+                max_backoff_ms: jcfg.max_backoff_ms,
+                lease_until_ms: 0,
+                dedupe_key: entry.dedupe_key.clone().or_else(|| Some(entry.id.clone())),
+                cartridge_version: entry.cartridge_version,
+                created_at_ms: entry.created_at_ms,
+                updated_at_ms: entry.created_at_ms,
+                last_error: None,
+                result: None,
+            };
+            let _ = run_blocking_io(|| self.system_db.enqueue_job(row))?;
+            drained_ids.push(entry.id.clone());
+        }
+        if let Some(ref app_sql) = self.sql {
+            let rep = self.sql_replicator().map(|r| r.as_ref());
+            let _ = run_blocking_io(|| app_sql.delete_outbox(&drained_ids, rep));
+        }
+        Ok(drained_ids.len())
+    }
+
+    /// Scans `[sql]` `__bebox_outbox` for any committed-but-unflushed transactional outbox
+    /// jobs (e.g. after a crash right between SQL commit and `SystemDb` enqueue) and flushes them.
+    pub fn drain_sql_outbox(&self) -> Result<usize, String> {
+        let Some(ref app_sql) = self.sql else {
+            return Ok(0);
+        };
+        let entries = run_blocking_io(|| app_sql.list_outbox(128))?;
+        self.flush_outbox_entries(&entries)
+    }
+
+    /// Starts a durable `[[workflow]]` run on the active Cartridge generation.
+    pub fn start_workflow(
+        &self,
+        name: &str,
+        input: &Value,
+        run_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let slot = self.active_slot();
+        self.start_workflow_for_slot(&slot, name, input, run_id)
+    }
+
+    pub(crate) fn start_workflow_for_slot(
+        &self,
+        slot: &CartridgeSlot,
+        name: &str,
+        input: &Value,
+        run_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let wcfg = slot
+            .compiled
+            .workflows
+            .iter()
+            .find(|w| w.name == name)
+            .ok_or_else(|| format!("unknown `[[workflow]]` `{name}`"))?;
+        let now_ms = self.clock.now_ms();
+        let id = match run_id.filter(|s| !s.is_empty()) {
+            Some(custom) => custom.to_string(),
+            None => self.next_unique_id("wf"),
+        };
+        let input_bytes = serde_json::to_vec(input).map_err(|e| e.to_string())?;
+        let row = WorkflowRow {
+            id,
+            name: name.to_string(),
+            input: input_bytes,
+            status: WorkflowStatus::Running,
+            wake_at_ms: now_ms,
+            waiting_event: None,
+            attempts: 0,
+            max_retries: wcfg.max_retries,
+            backoff_ms: wcfg.backoff_ms,
+            max_backoff_ms: wcfg.max_backoff_ms,
+            lease_until_ms: 0,
+            cartridge_version: slot.version,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            output: None,
+            last_error: None,
+        };
+        let (final_id, created) = run_blocking_io(|| self.system_db.start_workflow(row))?;
+        Ok(json!({
+            "id": final_id,
+            "name": name,
+            "created": created,
+            "cartridge_version": slot.version,
+        }))
+    }
+
+    /// Delivers an external signal event to a durable workflow (buffering it if the workflow
+    /// has not reached `waitEvent` yet, or waking it immediately if it is currently waiting).
+    pub fn signal_workflow(
+        &self,
+        workflow_id: &str,
+        event: &str,
+        payload: &Value,
+    ) -> Result<Value, String> {
+        let now_ms = self.clock.now_ms();
+        let exists = run_blocking_io(|| {
+            self.system_db
+                .signal_workflow(workflow_id, event, payload, now_ms)
+        })?;
+        Ok(json!({
+            "delivered": true,
+            "workflow_id": workflow_id,
+            "event": event,
+            "workflow_exists": exists,
+        }))
+    }
+
+    /// Executes a `[[job]]`, `[[cron]]`, or `[[workflow]]` handler on the specified `CartridgeSlot`.
+    pub(crate) fn invoke_background_handler(
+        self: &Arc<Self>,
+        slot: &Arc<CartridgeSlot>,
+        handler_raw: &str,
+        req: &HandlerRequest,
+        journal_scope: Option<String>,
+        workflow_id: Option<String>,
+    ) -> Result<BackgroundOutcome, String> {
+        let (file, export) = split_handler_ref(handler_raw)?;
+        let href = HandlerRef {
+            raw: handler_raw.to_string(),
+            file,
+            name: Some(export),
+            runtime: String::new(),
+        };
+        let workflow_suspend = Arc::new(Mutex::new(None));
+        let shadow_blocked = Arc::new(AtomicBool::new(false));
+        let cap_host: Arc<dyn BoxHost> = Arc::new(RequestCapHost {
+            engine: Arc::clone(self),
+            slot: Arc::clone(slot),
+            request_id: req.request_id.clone(),
+            journal_scope,
+            ephemeral_journal: Arc::new(Mutex::new(BTreeMap::new())),
+            call_depth: 0,
+            read_set: Arc::new(Mutex::new(ReadSet::default())),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            shadow_mode: false,
+            shadow_blocked_by_state: Arc::clone(&shadow_blocked),
+            open_txs: Mutex::new(BTreeMap::new()),
+            staged_outbox: Mutex::new(BTreeMap::new()),
+            shadow_tx: Arc::new(Mutex::new(None)),
+            shadow_tx_ids: Mutex::new(BTreeSet::new()),
+            next_tx_id: AtomicU64::new(1),
+            workflow_id,
+            workflow_suspend: Arc::clone(&workflow_suspend),
+        });
+
+        let res = slot.dispatch_handler_sync(
+            &href,
+            req,
+            cap_host,
+            &self.native,
+            &self.pku,
+            false,
+            &shadow_blocked,
+        );
+
+        // If `workflow.sleep` or `workflow.waitEvent` recorded a durable suspension, return it
+        // cleanly regardless of the sentinel exception used to unwind the guest VM.
+        if let Some(suspend) = workflow_suspend.lock().unwrap().take() {
+            return Ok(BackgroundOutcome::Suspended(suspend));
+        }
+
+        match res {
+            Ok(resp) => Ok(BackgroundOutcome::Completed(resp)),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// Per-request capability host passed into Tier 1/2/3 handlers.
 struct RequestCapHost {
     engine: Arc<BeboxEngine>,
@@ -2406,9 +2710,12 @@ struct RequestCapHost {
     shadow_mode: bool,
     shadow_blocked_by_state: Arc<AtomicBool>,
     open_txs: Mutex<BTreeMap<u64, AppTx>>,
+    staged_outbox: Mutex<BTreeMap<u64, Vec<OutboxEntry>>>,
     shadow_tx: Arc<Mutex<Option<AppTx>>>,
     shadow_tx_ids: Mutex<BTreeSet<u64>>,
     next_tx_id: AtomicU64,
+    workflow_id: Option<String>,
+    workflow_suspend: Arc<Mutex<Option<WorkflowSuspend>>>,
 }
 
 impl BoxHost for RequestCapHost {
@@ -2575,8 +2882,14 @@ impl BoxHost for RequestCapHost {
             .unwrap()
             .remove(&tx_id)
             .ok_or_else(|| format!("unknown or closed sql tx `{tx_id}`"))?;
+        let staged = self
+            .staged_outbox
+            .lock()
+            .unwrap()
+            .remove(&tx_id)
+            .unwrap_or_default();
         let touched = tx.pending_write_keys();
-        if touched.is_empty() {
+        if touched.is_empty() && staged.is_empty() {
             let rs = tx.read_set();
             merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
             return Ok(json!({ "committed": true, "seq": 0 }));
@@ -2592,6 +2905,9 @@ impl BoxHost for RequestCapHost {
             if self.engine.cache.has_tracked_deps() {
                 self.engine.cache.invalidate_sql_change(&touched);
             }
+            if !staged.is_empty() {
+                let _ = self.engine.flush_outbox_entries(&staged);
+            }
             return Ok(json!({ "committed": true, "raft_index": raft_index }));
         }
         let (seq, rs) = run_blocking_io(|| tx.commit())?;
@@ -2600,6 +2916,9 @@ impl BoxHost for RequestCapHost {
             self.engine
                 .cache
                 .invalidate_sql_change_at_seq(seq, &touched);
+        }
+        if !staged.is_empty() {
+            let _ = self.engine.flush_outbox_entries(&staged);
         }
         Ok(json!({ "committed": true, "seq": seq }))
     }
@@ -2613,7 +2932,64 @@ impl BoxHost for RequestCapHost {
             return Ok(());
         }
         let _ = self.open_txs.lock().unwrap().remove(&tx_id);
+        let _ = self.staged_outbox.lock().unwrap().remove(&tx_id);
         Ok(())
+    }
+
+    fn sql_tx_enqueue(
+        &self,
+        tx_id: u64,
+        queue: &str,
+        payload: &Value,
+        delay_ms: u64,
+        dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        if !self.slot.compiled.jobs.iter().any(|j| j.name == queue) {
+            return Err(format!("unknown `[[job]]` queue `{queue}`"));
+        }
+        let now_ms = self.engine.clock.now_ms();
+        let run_at_ms = now_ms.saturating_add(delay_ms);
+        let id = self.engine.next_unique_id("job");
+        if self.shadow_mode {
+            if !self.shadow_tx_ids.lock().unwrap().contains(&tx_id) {
+                return Err(format!("unknown or closed sql tx `{tx_id}`"));
+            }
+            return Ok(json!({
+                "id": id,
+                "queue": queue,
+                "run_at_ms": run_at_ms,
+                "staged": true,
+                "shadow": true,
+            }));
+        }
+        let entry = OutboxEntry {
+            id: id.clone(),
+            queue: queue.to_string(),
+            payload: payload.clone(),
+            run_at_ms,
+            dedupe_key: dedupe_key.map(str::to_string).or_else(|| Some(id.clone())),
+            cartridge_version: self.slot.version,
+            created_at_ms: now_ms,
+        };
+        {
+            let mut guard = self.open_txs.lock().unwrap();
+            let tx = guard
+                .get_mut(&tx_id)
+                .ok_or_else(|| format!("unknown or closed sql tx `{tx_id}`"))?;
+            run_blocking_io(|| tx.insert_outbox(&entry))?;
+        }
+        self.staged_outbox
+            .lock()
+            .unwrap()
+            .entry(tx_id)
+            .or_default()
+            .push(entry);
+        Ok(json!({
+            "id": id,
+            "queue": queue,
+            "run_at_ms": run_at_ms,
+            "staged": true,
+        }))
     }
 
     fn multi_commit(
@@ -2772,9 +3148,12 @@ impl BoxHost for RequestCapHost {
             shadow_mode: self.shadow_mode,
             shadow_blocked_by_state: Arc::clone(&self.shadow_blocked_by_state),
             open_txs: Mutex::new(BTreeMap::new()),
+            staged_outbox: Mutex::new(BTreeMap::new()),
             shadow_tx: Arc::clone(&self.shadow_tx),
             shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
+            workflow_id: self.workflow_id.clone(),
+            workflow_suspend: Arc::clone(&self.workflow_suspend),
         });
 
         let resp = self
@@ -2829,6 +3208,179 @@ impl BoxHost for RequestCapHost {
                 ephem.insert(step_key.to_string(), value.clone());
             }
         }
+    }
+
+    fn enqueue_job(
+        &self,
+        queue: &str,
+        payload: &Value,
+        delay_ms: u64,
+        dedupe_key: Option<&str>,
+    ) -> Result<Value, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not enqueue live jobs".to_string());
+        }
+        self.engine
+            .enqueue_job_for_slot(&self.slot, queue, payload, delay_ms, dedupe_key)
+    }
+
+    fn get_job(&self, job_id: &str) -> Result<Option<Value>, String> {
+        Ok(self.engine.system_db.get_job(job_id).map(|j| j.to_json()))
+    }
+
+    fn cancel_job(&self, job_id: &str) -> Result<bool, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not cancel live jobs".to_string());
+        }
+        let now_ms = self.engine.clock.now_ms();
+        run_blocking_io(|| self.engine.system_db.cancel_job(job_id, now_ms))
+    }
+
+    fn start_workflow(
+        &self,
+        name: &str,
+        input: &Value,
+        run_id: Option<&str>,
+    ) -> Result<Value, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not start live workflows".to_string());
+        }
+        self.engine
+            .start_workflow_for_slot(&self.slot, name, input, run_id)
+    }
+
+    fn get_workflow(&self, workflow_id: &str) -> Result<Option<Value>, String> {
+        Ok(self
+            .engine
+            .system_db
+            .get_workflow(workflow_id)
+            .map(|w| w.to_json()))
+    }
+
+    fn signal_workflow(
+        &self,
+        workflow_id: &str,
+        event: &str,
+        payload: &Value,
+    ) -> Result<Value, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not signal live workflows".to_string());
+        }
+        self.engine.signal_workflow(workflow_id, event, payload)
+    }
+
+    fn cancel_workflow(&self, workflow_id: &str) -> Result<bool, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not cancel live workflows".to_string());
+        }
+        let now_ms = self.engine.clock.now_ms();
+        run_blocking_io(|| self.engine.system_db.cancel_workflow(workflow_id, now_ms))
+    }
+
+    fn workflow_sleep(&self, step_key: &str, duration_ms: u64) -> Result<Value, String> {
+        let Some(ref scope) = self.journal_scope else {
+            return Err("workflow.sleep may only be called inside a [[workflow]] handler".into());
+        };
+        if self.workflow_id.is_none() {
+            return Err("workflow.sleep may only be called inside a [[workflow]] handler".into());
+        }
+        let now_ms = self.engine.clock.now_ms();
+        let jkey = format!("__sleep:{step_key}");
+        if let Some(existing) = self.engine.journal.get(scope, &jkey) {
+            if existing.get("done").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "slept": true, "replayed": true }));
+            }
+            if let Some(wake) = existing.get("wake_at_ms").and_then(Value::as_u64) {
+                if now_ms >= wake {
+                    let done = json!({ "done": true, "wake_at_ms": wake });
+                    run_blocking_io(|| self.engine.journal.put(scope, &jkey, done));
+                    return Ok(json!({ "slept": true, "wake_at_ms": wake }));
+                }
+                *self.workflow_suspend.lock().unwrap() =
+                    Some(WorkflowSuspend::Sleep { wake_at_ms: wake });
+                return Err(WORKFLOW_SUSPEND_MARKER.to_string());
+            }
+        }
+        if duration_ms == 0 {
+            let done = json!({ "done": true, "wake_at_ms": now_ms });
+            run_blocking_io(|| self.engine.journal.put(scope, &jkey, done));
+            return Ok(json!({ "slept": true, "wake_at_ms": now_ms }));
+        }
+        let wake_at_ms = now_ms.saturating_add(duration_ms);
+        let rec = json!({ "done": false, "wake_at_ms": wake_at_ms });
+        run_blocking_io(|| self.engine.journal.put(scope, &jkey, rec));
+        *self.workflow_suspend.lock().unwrap() = Some(WorkflowSuspend::Sleep { wake_at_ms });
+        Err(WORKFLOW_SUSPEND_MARKER.to_string())
+    }
+
+    fn workflow_wait_event(&self, event: &str, timeout_ms: Option<u64>) -> Result<Value, String> {
+        let Some(ref wf_id) = self.workflow_id else {
+            return Err(
+                "workflow.waitEvent may only be called inside a [[workflow]] handler".into(),
+            );
+        };
+        let Some(ref scope) = self.journal_scope else {
+            return Err(
+                "workflow.waitEvent may only be called inside a [[workflow]] handler".into(),
+            );
+        };
+        let jkey = format!("__event:{event}");
+        if let Some(resolved) = self.engine.journal.get(scope, &jkey) {
+            return Ok(resolved);
+        }
+        if let Some(payload) =
+            run_blocking_io(|| self.engine.system_db.take_workflow_event(wf_id, event))?
+        {
+            let resolved = json!({
+                "received": true,
+                "timedOut": false,
+                "payload": payload,
+            });
+            let copy = resolved.clone();
+            run_blocking_io(|| self.engine.journal.put(scope, &jkey, copy));
+            return Ok(resolved);
+        }
+
+        let now_ms = self.engine.clock.now_ms();
+        let deadline_ms = if let Some(t) = timeout_ms {
+            let dkey = format!("__event_deadline:{event}");
+            if let Some(existing_dl) = self
+                .engine
+                .journal
+                .get(scope, &dkey)
+                .and_then(|v| v.as_u64())
+            {
+                existing_dl
+            } else {
+                let dl = now_ms.saturating_add(t.max(1));
+                run_blocking_io(|| self.engine.journal.put(scope, &dkey, Value::from(dl)));
+                dl
+            }
+        } else {
+            0
+        };
+
+        if deadline_ms > 0 && now_ms >= deadline_ms {
+            let resolved = json!({
+                "received": false,
+                "timedOut": true,
+                "payload": Value::Null,
+            });
+            let copy = resolved.clone();
+            run_blocking_io(|| self.engine.journal.put(scope, &jkey, copy));
+            return Ok(resolved);
+        }
+
+        *self.workflow_suspend.lock().unwrap() = Some(WorkflowSuspend::WaitEvent {
+            event: event.to_string(),
+            deadline_ms,
+        });
+        Err(WORKFLOW_SUSPEND_MARKER.to_string())
     }
 
     fn log(&self, level: &str, message: &str) {
@@ -3192,9 +3744,12 @@ impl PipelineHost for RequestHost {
             shadow_mode: self.shadow_mode,
             shadow_blocked_by_state: Arc::clone(&self.shadow_blocked_by_state),
             open_txs: Mutex::new(BTreeMap::new()),
+            staged_outbox: Mutex::new(BTreeMap::new()),
             shadow_tx: Arc::clone(&self.shadow_tx),
             shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
+            workflow_id: None,
+            workflow_suspend: Arc::new(Mutex::new(None)),
         });
 
         let on_multi_thread = tokio::runtime::Handle::try_current()

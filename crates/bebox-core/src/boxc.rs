@@ -94,6 +94,23 @@ pub fn generate_native_crate(
     for func in compiled.unsworn_project.functions.values() {
         inspect_handler(&func.handler.file, func.handler.name.as_deref());
     }
+    for job in &compiled.jobs {
+        if let Ok((file, export)) = crate::config::split_handler_ref(&job.handler) {
+            inspect_handler(&file, Some(&export));
+        }
+    }
+    for cron in &compiled.crons {
+        if let Some(ref h) = cron.handler
+            && let Ok((file, export)) = crate::config::split_handler_ref(h)
+        {
+            inspect_handler(&file, Some(&export));
+        }
+    }
+    for wf in &compiled.workflows {
+        if let Ok((file, export)) = crate::config::split_handler_ref(&wf.handler) {
+            inspect_handler(&file, Some(&export));
+        }
+    }
 
     // Build-time asset optimization:
     // 1) Strip TypeScript -> precompiled JS (removes `oxc` from runtime binary).
