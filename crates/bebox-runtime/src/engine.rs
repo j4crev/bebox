@@ -711,6 +711,7 @@ impl AppState {
             AppState::Embedded(e) => {
                 let mut sub = e.subscribe_changes();
                 let state_weak = Arc::downgrade(e);
+                let cache_weak = Arc::downgrade(&cache);
                 std::thread::Builder::new()
                     .name("bebox-change-feed".into())
                     .spawn(move || {
@@ -718,6 +719,9 @@ impl AppState {
                         loop {
                             while let Some(ev) = sub.recv() {
                                 last_seq = ev.seq;
+                                let Some(cache) = cache_weak.upgrade() else {
+                                    return;
+                                };
                                 cache.invalidate_change(&ev);
                                 let _ = tx.send(ev);
                             }
@@ -728,6 +732,9 @@ impl AppState {
                                 break;
                             }
                             // Subscriber lagged & got dropped by `dimedb`: flush cache and reconnect!
+                            let Some(cache) = cache_weak.upgrade() else {
+                                break;
+                            };
                             cache.clear();
                             sub = eng
                                 .subscribe_changes_from(last_seq.saturating_add(1))
@@ -742,6 +749,7 @@ impl AppState {
             AppState::Cluster(c) => {
                 let mut sub = c.subscribe_changes();
                 let node_weak = Arc::downgrade(c);
+                let cache_weak = Arc::downgrade(&cache);
                 std::thread::Builder::new()
                     .name("bebox-change-feed".into())
                     .spawn(move || {
@@ -749,10 +757,16 @@ impl AppState {
                         loop {
                             while let Some(ev) = sub.recv() {
                                 last_seq = ev.seq;
+                                let Some(cache) = cache_weak.upgrade() else {
+                                    return;
+                                };
                                 cache.invalidate_change(&ev);
                                 let _ = tx.send(ev);
                             }
                             let Some(node) = node_weak.upgrade() else {
+                                break;
+                            };
+                            let Some(cache) = cache_weak.upgrade() else {
                                 break;
                             };
                             cache.clear();

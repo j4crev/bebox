@@ -385,10 +385,14 @@ mod imp {
                 AppSql::Sim(s) => s.subscribe_changes(),
             };
             let sql_weak = Arc::downgrade(self);
+            let cache_weak = Arc::downgrade(&cache);
             std::thread::Builder::new()
                 .name("bebox-sql-feed".into())
                 .spawn(move || {
                     while let Some(ev) = sub.recv() {
+                        let Some(cache) = cache_weak.upgrade() else {
+                            break;
+                        };
                         cache.invalidate_sql_change_at_seq(ev.seq, &ev.touched_raw_keys);
                         let cat_opt = sql_weak.upgrade().map(|s| s.catalog());
                         for ch in &ev.changes {
