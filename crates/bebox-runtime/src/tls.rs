@@ -88,6 +88,7 @@ pub struct TlsRuntime {
     pub acme_challenges: AcmeChallengeStore,
     pub quic_server_config: Option<quinn::ServerConfig>,
     pub cert_der: Vec<u8>,
+    pub hsts: bool,
 }
 
 impl TlsRuntime {
@@ -135,6 +136,7 @@ impl TlsRuntime {
             acme_challenges: AcmeChallengeStore::new(),
             quic_server_config,
             cert_der,
+            hsts: cfg.effective_hsts(),
         })
     }
 
@@ -161,6 +163,7 @@ impl TlsRuntime {
         let endpoint = quinn::Endpoint::server(qcfg.clone(), addr)
             .map_err(|e| format!("failed to bind HTTP/3 UDP socket `{addr}`: {e}"))?;
         let ep_bg = endpoint.clone();
+        let hsts = self.hsts;
         tokio::spawn(async move {
             while let Some(incoming) = ep_bg.accept().await {
                 let eng = Arc::clone(&engine);
@@ -308,8 +311,15 @@ impl TlsRuntime {
                             let mut rb = http::Response::builder()
                                 .status(handled.status)
                                 .header("x-bebox-protocol", "h3");
+                            let mut has_hsts = false;
                             for (k, v) in &handled.headers {
+                                if k.as_str().eq_ignore_ascii_case("strict-transport-security") {
+                                    has_hsts = true;
+                                }
                                 rb = rb.header(k, v);
+                            }
+                            if hsts && !has_hsts {
+                                rb = rb.header("strict-transport-security", "max-age=31536000");
                             }
                             let resp = rb.body(()).unwrap_or_else(|_| {
                                 http::Response::builder()
@@ -347,18 +357,33 @@ fn load_or_generate_certs(
     }
 
     // 2. Cached ACME certificate on disk (`[tls].cache_dir` / `domains`).
-    if !cfg.domains.is_empty() {
-        let cache_dir = cfg.cache_dir.as_deref().unwrap_or("data/acme");
+    if !cfg.self_signed && !cfg.domains.is_empty() {
+        let cache_dir = cfg.effective_cache_dir();
         let cached_cert = Path::new(cache_dir).join("fullchain.pem");
         let cached_key = Path::new(cache_dir).join("privkey.pem");
         if cached_cert.exists() && cached_key.exists() {
-            let cert_bytes = std::fs::read(&cached_cert)
-                .map_err(|e| format!("failed reading cached ACME cert: {e}"))?;
-            let key_bytes = std::fs::read(&cached_key)
-                .map_err(|e| format!("failed reading cached ACME key: {e}"))?;
-            let cert_pem = String::from_utf8_lossy(&cert_bytes).into_owned();
-            let (certs, key) = parse_pem_pair(&cert_bytes, &key_bytes)?;
-            return Ok((certs, key, cert_pem));
+            match (std::fs::read(&cached_cert), std::fs::read(&cached_key)) {
+                (Ok(cert_bytes), Ok(key_bytes)) => match parse_pem_pair(&cert_bytes, &key_bytes) {
+                    Ok((certs, key)) => {
+                        let cert_pem = String::from_utf8_lossy(&cert_bytes).into_owned();
+                        return Ok((certs, key, cert_pem));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %cached_cert.display(),
+                            error = %err,
+                            "cached ACME certificate is invalid; bootstrapping with temporary self-signed cert until ACME re-issues"
+                        );
+                    }
+                },
+                (Err(e), _) | (_, Err(e)) => {
+                    tracing::warn!(
+                        cache_dir,
+                        error = %e,
+                        "failed reading cached ACME cert/key; bootstrapping with temporary self-signed cert until ACME re-issues"
+                    );
+                }
+            }
         }
     }
 
