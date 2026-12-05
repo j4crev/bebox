@@ -337,11 +337,14 @@ impl JsHandlerRuntime {
 
 #[cfg(feature = "js")]
 fn build_module_init_script(transformed: &str) -> String {
+    let bebox_version_json =
+        serde_json::to_string(crate::BEBOX_VERSION).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"
 (function() {{
   const __rawHostCall = globalThis.__bebox_host_call;
   delete globalThis.__bebox_host_call;
+  const __beboxVersion = {bebox_version_json};
 
   function hostCall(op, arg) {{
     const raw = __rawHostCall(op, JSON.stringify(arg === undefined ? null : arg));
@@ -519,6 +522,7 @@ fn build_module_init_script(transformed: &str) -> String {
       const __req = JSON.parse(__reqJson);
       const __ctx = Object.freeze({{
         requestId: __req.request_id,
+        version: __beboxVersion,
         auth: __req.auth,
         nowMs: nowMsFn,
         rand: randFn,

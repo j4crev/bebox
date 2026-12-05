@@ -93,6 +93,8 @@ class BeboxSdkTest(unittest.TestCase):
                 return 1700000000000
             if op == "rand_u64":
                 return 999
+            if op == "version":
+                return "0.3.0"
             if op == "fetch":
                 return {"status": 200, "headers": {}, "body": {"charged": True}}
             if op == "call":
@@ -133,6 +135,7 @@ class BeboxSdkTest(unittest.TestCase):
         self.assertEqual(ctx.call("risk", {"a": 1}), {"score": 0.9})
         self.assertEqual(ctx.now_ms(), 1700000000000)
         self.assertEqual(ctx.rand_u64(), 999)
+        self.assertEqual(ctx.version, "0.3.0")
         ctx.log("info", "ok")
 
         step_calls = 0

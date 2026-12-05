@@ -782,15 +782,7 @@ async fn serve_one(
     if path == "/_bebox/health"
         && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
     {
-        return json_resp(
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "status": "ok",
-                "app": state.engine.compiled().app.name,
-                "active_version": state.engine.active_version(),
-            }),
-        );
+        return json_resp(StatusCode::OK, health_payload(&state.engine));
     }
 
     // 3. Authenticated `/_bebox/*` admin control plane.
@@ -956,6 +948,16 @@ async fn serve_one(
     builder.body(full_body(handled.body)).unwrap()
 }
 
+pub(crate) fn health_payload(engine: &BeboxEngine) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "status": "ok",
+        "app": engine.compiled().app.name,
+        "active_version": engine.active_version(),
+        "bebox_version": crate::BEBOX_VERSION,
+    })
+}
+
 async fn serve_admin(
     state: Arc<ServerState>,
     req: http::Request<hyper::body::Incoming>,
@@ -966,15 +968,7 @@ async fn serve_admin(
     if path == "/_bebox/health"
         && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
     {
-        return json_resp(
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "status": "ok",
-                "app": state.engine.compiled().app.name,
-                "active_version": state.engine.active_version(),
-            }),
-        );
+        return json_resp(StatusCode::OK, health_payload(&state.engine));
     }
 
     let query = req.uri().query().unwrap_or("").to_string();
@@ -1025,6 +1019,7 @@ async fn serve_admin(
             serde_json::json!({
                 "app": state.engine.compiled().app.name,
                 "active_version": state.engine.active_version(),
+                "bebox_version": crate::BEBOX_VERSION,
                 "shadow_version": state.engine.shadow_version(),
                 "loaded_versions": state.engine.loaded_versions(),
                 "pku_hw": state.engine.pku.status().hardware_enabled,

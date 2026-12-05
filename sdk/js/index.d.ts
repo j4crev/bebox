@@ -205,6 +205,8 @@ export interface MultiCommitResult<TReply = any, TRow = Record<string, any>> {
 
 export interface BeboxContext {
   readonly requestId: string;
+  /** Semantic version of the running `bebox` runtime binary (e.g. `"0.3.0"`). */
+  readonly version: string;
   readonly auth: Record<string, any> | null;
   /** Deterministic host wall clock (milliseconds since Unix epoch). */
   nowMs(): number;

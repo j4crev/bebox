@@ -228,6 +228,11 @@ class BeboxContext:
     def rand_u64(self) -> int:
         return int(self._caller("rand_u64", {}))
 
+    @property
+    def version(self) -> str:
+        """Semantic version of the running `bebox` runtime binary (e.g. `"0.3.0"`)."""
+        return str(self._caller("version", {}))
+
     def journal(self, step: str, fn: Callable[[], T]) -> T:
         existing = self._caller("journal.get", {"request_id": self.request_id, "step": step})
         if isinstance(existing, dict) and existing.get("hit"):

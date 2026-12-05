@@ -186,6 +186,14 @@ impl BeboxContext {
             .unwrap_or(0)
     }
 
+    /// Semantic version of the running `bebox` runtime binary (e.g. `"0.3.0"`).
+    pub fn version(&self) -> String {
+        host_call("version", &json!({}))
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
     /// Calls another declared `[[function]]` in-process (any language, zero IPC).
     pub fn call(&self, name: &str, args: &Value) -> Result<Value, String> {
         host_call("call", &json!({ "name": name, "args": args }))

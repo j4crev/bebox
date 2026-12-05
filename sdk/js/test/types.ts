@@ -43,7 +43,7 @@ export const createOrder = defineHandler<CreateOrderBody, OrderParams>(
     });
     const fnOut = ctx.call<{ risk: number }>("score", { account: req.body.account });
     const stepVal = ctx.journal("notify", () => ({ sent: true }));
-    ctx.log("info", `now=${ctx.nowMs()} rand=${ctx.rand()}`);
+    ctx.log("info", `v=${ctx.version} now=${ctx.nowMs()} rand=${ctx.rand()}`);
 
     return {
       status: mc.committed && ext.body.ok ? 201 : 409,
