@@ -1,9 +1,11 @@
 name: Release
 
 # A `v*` tag builds the `bebox` CLI binaries, container image (`ghcr.io`),
-# and Python package, publishes them to a GitHub Release, and publishes the
-# SDKs (Rust `bebox-sdk` on crates.io, Go submodule tag `sdk/go/v*`,
-# npm `@bebox/sdk`, PyPI `bebox`).
+# and (when its version matches the tag) Python package, publishes them to a
+# GitHub Release, and publishes any SDKs updated for that release (Rust
+# `bebox-sdk` on crates.io, Go submodule tag `sdk/go/v*` when `sdk/go/`
+# changed, npm `@bebox/sdk`, PyPI `bebox`). Unchanged SDKs whose version does
+# not match the tag are skipped instead of failing the release.
 # Running it by hand (`workflow_dispatch`) builds, tests, and uploads all
 # artifacts without publishing.
 on:
@@ -119,6 +121,8 @@ jobs:
       id-token: write # sign the build attestation
       attestations: write
     runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.version.outputs.should_publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -126,7 +130,27 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check Python SDK version against tag
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            PKG_VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('sdk/python/pyproject.toml', 'rb'))['project']['version'])")"
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
+              echo "sdk/python/pyproject.toml version ($PKG_VERSION) does not match tag ($TAG_VERSION); skipping Python SDK build and publish."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build wheel and sdist
+        if: steps.version.outputs.should_build == 'true'
         working-directory: sdk/python
         run: |
           python3 -m venv .venv
@@ -134,16 +158,19 @@ jobs:
           .venv/bin/python -m build --outdir ../../dist-python
 
       - name: Test built wheel
+        if: steps.version.outputs.should_build == 'true'
         run: |
           python3 -m venv .venv-test
           .venv-test/bin/pip install dist-python/*.whl
           .venv-test/bin/python -W error -m unittest discover -s sdk/python/tests -v
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.version.outputs.should_build == 'true'
         with:
           subject-path: dist-python/*
 
       - name: Upload artifact
+        if: steps.version.outputs.should_build == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-sdk
@@ -247,6 +274,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Create and push sdk/go tag
         run: |
@@ -254,6 +283,11 @@ jobs:
           if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
             echo "Tag ${TAG} already exists on origin"
           else
+            LAST_GO_TAG="$(git tag --list 'sdk/go/v*' --sort=-version:refname | head -n 1)"
+            if [ -n "$LAST_GO_TAG" ] && git diff --quiet "$LAST_GO_TAG" "$GITHUB_SHA" -- sdk/go; then
+              echo "No changes in sdk/go since ${LAST_GO_TAG}; skipping ${TAG}."
+              exit 0
+            fi
             git tag "${TAG}" "${GITHUB_SHA}"
             git push origin "refs/tags/${TAG}"
           fi
@@ -274,20 +308,29 @@ jobs:
         with:
           node-version: 24
 
-      - name: Verify package version and contents
+      - name: Check JS SDK version against tag
+        id: version
         working-directory: sdk/js
         run: |
-          cp ../../LICENSE ./LICENSE
           PKG_VERSION="$(node -p "require('./package.json').version")"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
-            echo "sdk/js/package.json version ($PKG_VERSION) does not match tag ($TAG_VERSION)" >&2
-            exit 1
+            echo "sdk/js/package.json version ($PKG_VERSION) does not match tag ($TAG_VERSION); skipping npm publish."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Verify package contents
+        if: steps.version.outputs.should_publish == 'true'
+        working-directory: sdk/js
+        run: |
+          cp ../../LICENSE ./LICENSE
           npm test
           npm pack --dry-run
 
       - name: Publish to npm
+        if: steps.version.outputs.should_publish == 'true'
         working-directory: sdk/js
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -300,7 +343,7 @@ jobs:
   publish-python:
     name: Publish Python SDK (PyPI)
     needs: [build-python, release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && needs.build-python.outputs.should_publish == 'true'
     permissions:
       id-token: write # PyPI OIDC trusted publishing
     runs-on: ubuntu-latest
@@ -345,17 +388,21 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Verify crate version matches tag
+      - name: Check crate version against tag
+        id: version
         run: |
           CRATE_VERSION="$(cargo metadata --no-deps --format-version 1 | python3 -c "import sys,json; pkgs={p['name']:p['version'] for p in json.load(sys.stdin)['packages']}; print(pkgs['bebox-sdk'])")"
           TAG_VERSION="${GITHUB_REF_NAME#v}"
           if [ "$CRATE_VERSION" != "$TAG_VERSION" ]; then
-            echo "sdk/rust/Cargo.toml version ($CRATE_VERSION) does not match tag ($TAG_VERSION)" >&2
-            exit 1
+            echo "sdk/rust/Cargo.toml version ($CRATE_VERSION) does not match tag ($TAG_VERSION); skipping crates.io publish."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check registry auth mode
         id: auth-mode
+        if: steps.version.outputs.should_publish == 'true'
         env:
           HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
         run: |
@@ -367,10 +414,11 @@ jobs:
 
       - name: Authenticate with crates.io (Trusted Publishing)
         id: crates-auth
-        if: steps.auth-mode.outputs.use_oidc == 'true'
+        if: steps.version.outputs.should_publish == 'true' && steps.auth-mode.outputs.use_oidc == 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Publish bebox-sdk to crates.io
+        if: steps.version.outputs.should_publish == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-auth.outputs.token }}
         run: cargo publish --locked -p bebox-sdk
