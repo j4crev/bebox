@@ -43,10 +43,19 @@ impl DevReloader {
         engine: Arc<BeboxEngine>,
     ) -> Self {
         let root = root.into();
+        let config_file = config_file.into();
+        let source = FsSource::new(&root);
+        if let Err(err) = engine.sync_dev_disk_on_startup(&source, &config_file) {
+            tracing::warn!(
+                error = %err,
+                active_version = engine.active_version(),
+                "bebox dev startup disk sync failed; keeping restored cartridge"
+            );
+        }
         let last_snapshot = scan_project_files(&root);
         Self {
             root,
-            config_file: config_file.into(),
+            config_file,
             engine,
             last_snapshot,
         }
@@ -62,7 +71,7 @@ impl DevReloader {
         self.last_snapshot = current;
 
         let source = FsSource::new(&self.root);
-        let next_ver = self.engine.active_version() + 1;
+        let next_ver = self.engine.max_loaded_version().saturating_add(1);
         let now_ms = self.engine.clock.now_ms();
         match pack_cartridge(&source, &self.config_file, next_ver, now_ms).and_then(|c| {
             self.engine

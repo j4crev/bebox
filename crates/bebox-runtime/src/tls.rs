@@ -6,6 +6,7 @@ use std::io::BufReader;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use bebox_core::config::TlsConfig;
 use bytes::{Buf, Bytes};
@@ -125,7 +126,11 @@ impl TlsRuntime {
             h3_tls.alpn_protocols = vec![b"h3".to_vec()];
             let quic_crypto = QuicServerConfig::try_from(h3_tls)
                 .map_err(|e| format!("failed to build HTTP/3 QUIC crypto config: {e}"))?;
-            Some(quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)))
+            let mut transport = quinn::TransportConfig::default();
+            transport.keep_alive_interval(Some(Duration::from_secs(15)));
+            let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+            server_cfg.transport_config(Arc::new(transport));
+            Some(server_cfg)
         } else {
             None
         };
@@ -253,6 +258,23 @@ impl TlsRuntime {
                                     .find(|s| s.path == path)
                                     .cloned()
                             {
+                                if !body_buf.is_empty() {
+                                    let resp = http::Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .header("x-bebox-protocol", "h3")
+                                        .body(())
+                                        .unwrap();
+                                    if stream.send_response(resp).await.is_ok() {
+                                        let _ = stream
+                                            .send_data(Bytes::from_static(
+                                                br#"{"error":"GET SSE stream request must not include a body"}"#,
+                                            ))
+                                            .await;
+                                        let _ = stream.finish().await;
+                                    }
+                                    return;
+                                }
                                 let preflight_req = http::Request::from_parts(parts, Bytes::new());
                                 match eng_req
                                     .authorize_stream_request(
@@ -263,19 +285,57 @@ impl TlsRuntime {
                                     )
                                     .await
                                 {
-                                    Ok(_) => {
-                                        let resp = http::Response::builder()
-                                            .status(StatusCode::UPGRADE_REQUIRED)
-                                            .header("content-type", "application/json")
-                                            .header("x-bebox-protocol", "h3")
-                                            .body(())
-                                            .unwrap();
-                                        if stream.send_response(resp).await.is_ok() {
-                                            let _ = stream
-                                                .send_data(Bytes::from_static(
-                                                    br#"{"error":"SSE streams require HTTP/1.1 or HTTP/2"}"#,
-                                                ))
-                                                .await;
+                                    Ok((filter_key, preflight_headers)) => {
+                                        let (mut rx, _guard) = crate::server::spawn_sse_channel(
+                                            Arc::clone(&eng_req),
+                                            stream_cfg,
+                                            filter_key,
+                                        );
+                                        let mut rb = crate::server::build_sse_response_builder(
+                                            &preflight_headers,
+                                        )
+                                        .header("x-bebox-protocol", "h3");
+                                        if hsts
+                                            && !preflight_headers
+                                                .contains_key("strict-transport-security")
+                                        {
+                                            rb = rb.header(
+                                                "strict-transport-security",
+                                                "max-age=31536000",
+                                            );
+                                        }
+                                        if let Ok(resp) = rb.body(())
+                                            && stream.send_response(resp).await.is_ok()
+                                        {
+                                            let mut keepalive =
+                                                tokio::time::interval(Duration::from_secs(15));
+                                            keepalive.set_missed_tick_behavior(
+                                                tokio::time::MissedTickBehavior::Delay,
+                                            );
+                                            keepalive.tick().await;
+                                            loop {
+                                                tokio::select! {
+                                                    maybe_chunk = rx.recv() => {
+                                                        match maybe_chunk {
+                                                            Some(chunk) => {
+                                                                if stream.send_data(chunk).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            None => break,
+                                                        }
+                                                    }
+                                                    _ = keepalive.tick() => {
+                                                        if stream
+                                                            .send_data(Bytes::from_static(b": keepalive\n\n"))
+                                                            .await
+                                                            .is_err()
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             let _ = stream.finish().await;
                                         }
                                     }

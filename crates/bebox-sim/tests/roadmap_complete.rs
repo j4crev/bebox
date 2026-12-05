@@ -4,8 +4,11 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bebox_core::config::{FsSource, MemorySource, TlsConfig};
-use bebox_core::{BuildOptimizers, generate_native_crate};
+use bebox_abi::CartridgeOp;
+use bebox_core::config::{FsSource, MemorySource, TlsConfig, pack_cartridge};
+use bebox_core::{
+    BuildOptimizers, MAX_STORED_CARTRIDGES, WorkflowRow, WorkflowStatus, generate_native_crate,
+};
 use bebox_runtime::engine::NoopOutbound;
 use bebox_runtime::{BeboxEngine, DevReloader, ReloadOutcome, SystemClock, SystemRng, TlsRuntime};
 use bebox_sim::SimBox;
@@ -647,6 +650,382 @@ respond = { status = 200, json = { ok = true, transport = "http3" } }
     let hj = parse_json(&h3_health_body);
     assert_eq!(hj["ok"], true);
     assert_eq!(hj["bebox_version"], env!("CARGO_PKG_VERSION"));
+
+    server_ep.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn dev_mode_syncs_offline_disk_edits_and_caps_cartridges_fifo_preserving_pins() {
+    let tmp = unique_tmp_dir("bebox-dev-sync-fifo");
+    std::fs::create_dir_all(tmp.join("handlers")).unwrap();
+    std::fs::create_dir_all(tmp.join("public")).unwrap();
+
+    std::fs::write(
+        tmp.join("bebox.toml"),
+        r#"
+[app]
+name = "dev-sync-demo"
+
+[state]
+dir = "data/state"
+preset = "ledger"
+
+[[route]]
+path = "/ver"
+method = "GET"
+auth = "none"
+handler = "handlers/app.ts#ver"
+
+[[route]]
+path = "/{*rest}"
+auth = "none"
+static = { dir = "public", index = "index.html" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("handlers/app.ts"),
+        r#"export function ver() { return { status: 200, json: { tag: "disk-v1" } }; }"#,
+    )
+    .unwrap();
+    std::fs::write(tmp.join("public/index.html"), "<h1>html-v1</h1>").unwrap();
+
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let src = FsSource::new(&tmp);
+
+    // 1. Boot `bebox dev`, hot-swap an edit to v2, then stop the server.
+    {
+        let engine = BeboxEngine::open_from_source(
+            &src,
+            "bebox.toml",
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemRng::new()),
+            Arc::new(NoopOutbound),
+            true,
+        )
+        .expect("open dev engine 1");
+        let mut reloader = DevReloader::new(&tmp, "bebox.toml", Arc::clone(&engine));
+        std::fs::write(
+            tmp.join("handlers/app.ts"),
+            r#"export function ver() { return { status: 200, json: { tag: "disk-v2" } }; }"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("public/index.html"), "<h1>html-v2</h1>").unwrap();
+        match reloader.check_once() {
+            ReloadOutcome::Reloaded(receipt) => assert_eq!(receipt.active_version, 2),
+            other => panic!("expected v2 reload, got {other:?}"),
+        }
+    }
+
+    // 2. Edit files OFFLINE while `bebox dev` is stopped.
+    std::fs::write(
+        tmp.join("handlers/app.ts"),
+        r#"export function ver() { return { status: 200, json: { tag: "disk-v3-offline" } }; }"#,
+    )
+    .unwrap();
+    std::fs::write(tmp.join("public/index.html"), "<h1>html-v3-offline</h1>").unwrap();
+
+    // 3. Restart `bebox dev`: disk edits must immediately activate as v3 while keeping v2 in history.
+    {
+        let engine = BeboxEngine::open_from_source(
+            &src,
+            "bebox.toml",
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemRng::new()),
+            Arc::new(NoopOutbound),
+            true,
+        )
+        .expect("open dev engine 2");
+        let _reloader = DevReloader::new(&tmp, "bebox.toml", Arc::clone(&engine));
+        assert_eq!(engine.active_version(), 3);
+        assert!(engine.loaded_versions().contains(&2));
+        assert!(engine.loaded_versions().contains(&3));
+
+        let r_api = engine
+            .handle_request(
+                http::Request::builder()
+                    .method("GET")
+                    .uri("/ver")
+                    .body(bytes::Bytes::new())
+                    .unwrap(),
+                ip,
+            )
+            .await;
+        assert_eq!(parse_json(&r_api.body)["tag"], "disk-v3-offline");
+
+        let r_html = engine
+            .handle_request(
+                http::Request::builder()
+                    .method("GET")
+                    .uri("/")
+                    .body(bytes::Bytes::new())
+                    .unwrap(),
+                ip,
+            )
+            .await;
+        assert_eq!(
+            String::from_utf8_lossy(&r_html.body),
+            "<h1>html-v3-offline</h1>"
+        );
+    }
+
+    // 4. Clean restart with NO offline edits resumes v3 without bumping version.
+    let engine = BeboxEngine::open_from_source(
+        &src,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        Arc::new(NoopOutbound),
+        true,
+    )
+    .expect("open dev engine 3");
+    let _reloader_clean = DevReloader::new(&tmp, "bebox.toml", Arc::clone(&engine));
+    assert_eq!(engine.active_version(), 3);
+
+    // 5. Roll back to v2, then save a new edit -> must deploy v4 (monotonic, no collision with v3).
+    engine
+        .apply_cartridge_op_checked(0, CartridgeOp::Activate { version: 2 }, true)
+        .expect("rollback to v2");
+    assert_eq!(engine.active_version(), 2);
+    let mut reloader = _reloader_clean;
+    std::fs::write(
+        tmp.join("handlers/app.ts"),
+        r#"export function ver() { return { status: 200, json: { tag: "disk-v4" } }; }"#,
+    )
+    .unwrap();
+    match reloader.check_once() {
+        ReloadOutcome::Reloaded(receipt) => assert_eq!(receipt.active_version, 4),
+        other => panic!("expected v4 reload after rollback, got {other:?}"),
+    }
+
+    // 6. Pin a sleeping workflow to v4, then deploy 12 more versions (v5..=v16).
+    //    Pinned-aware FIFO must cap at 10 cartridges while preserving v4!
+    engine
+        .system_db
+        .start_workflow(WorkflowRow {
+            id: "wf-pin-v4".to_string(),
+            name: "demo".to_string(),
+            input: b"{}".to_vec(),
+            status: WorkflowStatus::Sleeping,
+            wake_at_ms: 9_999_999_999,
+            waiting_event: None,
+            attempts: 0,
+            max_retries: 3,
+            backoff_ms: 100,
+            max_backoff_ms: 1000,
+            lease_until_ms: 0,
+            cartridge_version: 4,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            output: None,
+            last_error: None,
+        })
+        .expect("start pinned workflow");
+
+    for ver in 5..=16u64 {
+        let cart = pack_cartridge(&src, "bebox.toml", ver, ver * 1000).expect("pack");
+        engine
+            .apply_cartridge_op_checked(0, CartridgeOp::Deploy(cart), true)
+            .expect("deploy");
+    }
+
+    let loaded = engine.loaded_versions();
+    assert_eq!(loaded.len(), MAX_STORED_CARTRIDGES);
+    assert!(
+        loaded.contains(&4),
+        "pinned workflow cartridge v4 must not be evicted: {loaded:?}"
+    );
+    assert_eq!(loaded, vec![4, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+    let (persisted_active, persisted_list) = engine.system_db.load_persisted_cartridges();
+    assert_eq!(persisted_active, Some(16));
+    let mut persisted_vers: Vec<u64> = persisted_list.into_iter().map(|(v, _)| v).collect();
+    persisted_vers.sort_unstable();
+    assert_eq!(persisted_vers, vec![4, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+    // 7. Complete the workflow and deploy v17 -> v4 is now unpinned and evicted FIFO!
+    engine
+        .system_db
+        .complete_workflow("wf-pin-v4", 100, &serde_json::json!({"ok": true}))
+        .expect("complete workflow");
+    let c17 = pack_cartridge(&src, "bebox.toml", 17, 17_000).expect("pack v17");
+    engine
+        .apply_cartridge_op_checked(0, CartridgeOp::Deploy(c17), true)
+        .expect("deploy v17");
+    assert_eq!(
+        engine.loaded_versions(),
+        vec![8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+    );
+
+    drop(reloader);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn http3_streams_live_sse_events_and_filters_by_key() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let src = MemorySource::default()
+        .with_text(
+            "bebox.toml",
+            r#"
+[app]
+name = "h3-sse-demo"
+
+[state]
+dir = "data/state"
+preset = "ledger"
+
+[[stream]]
+path = "/events/accounts"
+auth = "none"
+state_table = "accounts"
+key_query = "key"
+
+[[route]]
+path = "/accounts"
+method = "POST"
+auth = "none"
+handler = "handlers/ledger.ts#create"
+"#,
+        )
+        .with_text(
+            "handlers/ledger.ts",
+            r#"
+export function create(req, ctx) {
+  const res = ctx.state.call("CreateAccount", ctx.requestId, {
+    account: Number(req.body.account),
+    balance: Number(req.body.balance),
+  });
+  return { status: 201, json: { ok: true, res } };
+}
+"#,
+        );
+
+    let sim = SimBox::start(&src, "bebox.toml", 99).expect("SimBox start");
+    let tls_cfg = TlsConfig {
+        enabled: true,
+        self_signed: true,
+        http3: true,
+        ..TlsConfig::default()
+    };
+    let tls = TlsRuntime::from_config(&tls_cfg).expect("init TlsRuntime");
+    let server_ep = tls
+        .start_http3("127.0.0.1:0".parse().unwrap(), Arc::clone(&sim.engine))
+        .expect("start HTTP/3 server");
+    let server_addr = server_ep.local_addr().unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            tls.cert_der.clone(),
+        ))
+        .unwrap();
+    let mut client_tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_client = quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+    ));
+    let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client_ep.set_default_client_config(quic_client);
+
+    let conn = client_ep
+        .connect(server_addr, "localhost")
+        .unwrap()
+        .await
+        .expect("QUIC handshake");
+    let h3_conn = h3_quinn::Connection::new(conn);
+    let (mut driver, mut send_req) = h3::client::new(h3_conn).await.expect("h3 client");
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    // 1. Open SSE stream over HTTP/3 filtered to `key=1001`.
+    let sse_req = http::Request::builder()
+        .method("GET")
+        .uri("https://localhost/events/accounts?key=1001")
+        .body(())
+        .unwrap();
+    let mut sse_stream = send_req.send_request(sse_req).await.expect("send h3 sse");
+    sse_stream.finish().await.expect("finish h3 sse req");
+
+    let sse_resp = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sse_stream.recv_response(),
+    )
+    .await
+    .expect("sse response timeout")
+    .expect("recv h3 sse resp");
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/event-stream")
+    );
+    assert_eq!(
+        sse_resp
+            .headers()
+            .get("x-bebox-protocol")
+            .and_then(|v| v.to_str().ok()),
+        Some("h3")
+    );
+
+    // 2. Read the initial connected SSE comment chunk.
+    let mut first_chunk =
+        tokio::time::timeout(std::time::Duration::from_secs(5), sse_stream.recv_data())
+            .await
+            .expect("initial sse chunk timeout")
+            .expect("recv initial sse chunk")
+            .expect("initial sse chunk present");
+    let first_text = String::from_utf8_lossy(first_chunk.chunk()).into_owned();
+    first_chunk.advance(first_chunk.remaining());
+    assert!(
+        first_text.contains(": bebox-stream connected"),
+        "unexpected initial SSE frame: {first_text}"
+    );
+
+    // 3. Mutate an unrelated key (2002) then the watched key (1001) over HTTP/3!
+    for (acct, bal) in [(2002u64, 111u64), (1001u64, 777u64)] {
+        let post_req = http::Request::builder()
+            .method("POST")
+            .uri("https://localhost/accounts")
+            .header("content-type", "application/json")
+            .body(())
+            .unwrap();
+        let mut post_stream = send_req.send_request(post_req).await.expect("send post");
+        post_stream
+            .send_data(bytes::Bytes::from(format!(
+                r#"{{"account":{acct},"balance":{bal}}}"#
+            )))
+            .await
+            .expect("send post body");
+        post_stream.finish().await.expect("finish post");
+        let post_resp = post_stream.recv_response().await.expect("post resp");
+        assert_eq!(post_resp.status().as_u16(), 201);
+        while let Some(mut c) = post_stream.recv_data().await.expect("post body") {
+            c.advance(c.remaining());
+        }
+    }
+
+    // 4. The next SSE event delivered over HTTP/3 must be for key=1001 (2002 filtered out!).
+    let mut ev_chunk =
+        tokio::time::timeout(std::time::Duration::from_secs(5), sse_stream.recv_data())
+            .await
+            .expect("sse event timeout")
+            .expect("recv sse event")
+            .expect("sse event present");
+    let ev_text = String::from_utf8_lossy(ev_chunk.chunk()).into_owned();
+    ev_chunk.advance(ev_chunk.remaining());
+    assert!(
+        ev_text.contains("event: change") && ev_text.contains("777") && !ev_text.contains("2002"),
+        "unexpected HTTP/3 SSE event payload: {ev_text}"
+    );
 
     server_ep.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");
