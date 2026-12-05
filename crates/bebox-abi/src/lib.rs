@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// Semantic version of the running `bebox` runtime binary (`CARGO_PKG_VERSION`).
+pub const BEBOX_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Wasm import module name for `bebox` host capabilities.
 pub const WASM_HOST_MODULE: &str = "bebox";
 /// Wasm host import: `host_call(op_ptr: u32, op_len: u32, arg_ptr: u32, arg_len: u32) -> u64`.
@@ -302,6 +305,11 @@ pub trait BoxHost: Send + Sync {
 
     fn now_ms(&self) -> u64;
     fn rand_u64(&self) -> u64;
+
+    /// Returns the semantic version of the running `bebox` binary (e.g. `"0.3.0"`).
+    fn bebox_version(&self) -> &str {
+        BEBOX_VERSION
+    }
 
     fn journal_get(&self, request_id: &str, step_key: &str) -> Option<Value>;
     fn journal_put(&self, request_id: &str, step_key: &str, value: &Value);
@@ -713,6 +721,7 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
         }
         "now_ms" => Ok(Value::from(host.now_ms())),
         "rand_u64" => Ok(Value::from(host.rand_u64())),
+        "version" => Ok(Value::from(host.bebox_version())),
         "journal.get" => {
             let request_id = arg
                 .get("request_id")
@@ -775,4 +784,73 @@ pub fn parse_u128_id(v: &Value) -> Result<u128, String> {
         return Ok(hash);
     }
     Err(format!("invalid request_id: {v}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyHost;
+
+    impl BoxHost for DummyHost {
+        fn state_get(&self, _table: &str, _key: &Value) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn state_list(
+            &self,
+            _table: &str,
+            _after: Option<&Value>,
+            _limit: usize,
+        ) -> Result<Value, String> {
+            Ok(Value::Array(vec![]))
+        }
+        fn state_find(
+            &self,
+            _table: &str,
+            _index: &str,
+            _value: &Value,
+            _limit: usize,
+        ) -> Result<Value, String> {
+            Ok(Value::Array(vec![]))
+        }
+        fn state_call(
+            &self,
+            _command: &str,
+            _request_id: u128,
+            _args: &Value,
+        ) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_lookup(&self, _request_id: u128) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn fetch(&self, _req: OutboundRequest) -> Result<OutboundResponse, String> {
+            Err("unused".into())
+        }
+        fn call_fn(&self, _name: &str, _args: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+        fn rand_u64(&self) -> u64 {
+            0
+        }
+        fn journal_get(&self, _request_id: &str, _step_key: &str) -> Option<Value> {
+            None
+        }
+        fn journal_put(&self, _request_id: &str, _step_key: &str, _value: &Value) {}
+        fn log(&self, _level: &str, _message: &str) {}
+        fn read_set(&self) -> ReadSet {
+            ReadSet::default()
+        }
+    }
+
+    #[test]
+    fn dispatch_version_returns_bebox_version() {
+        let host = DummyHost;
+        assert_eq!(host.bebox_version(), env!("CARGO_PKG_VERSION"));
+        let val = dispatch_host_op(&host, "version", &Value::Object(Map::new())).unwrap();
+        assert_eq!(val, Value::String(BEBOX_VERSION.to_string()));
+    }
 }

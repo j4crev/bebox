@@ -41,7 +41,7 @@ pub fn unpackSlice(packed_val: u64) []const u8 {
 
 /// Invokes a multiplexed `bebox` host capability (`state.*`, `sql.query`, `sql.exec`,
 /// `sql.tx.{begin,query,commit,rollback}`, `multi_commit`, `fetch`, `call`, `now_ms`,
-/// `rand_u64`, `journal.get`, `journal.put`, `log`).
+/// `rand_u64`, `version`, `journal.get`, `journal.put`, `log`).
 pub fn hostCall(op: []const u8, arg_json: []const u8) []const u8 {
     const packed_res = host_call(
         @intCast(@intFromPtr(op.ptr)),

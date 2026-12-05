@@ -714,6 +714,8 @@ handler = "handlers/wallet.ts#create"
             let j = parse_json(&bytes);
             assert_eq!(j["ok"], true);
             assert_eq!(j["active_version"], 1);
+            assert_eq!(j["bebox_version"], bebox_runtime::BEBOX_VERSION);
+            assert_eq!(j["bebox_version"], env!("CARGO_PKG_VERSION"));
             ready = true;
             break;
         }
@@ -853,4 +855,157 @@ respond = { status = 200, json = { deployed_over_https: true } }
     srv_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&boxc_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_reported_version_in_health_status_and_ctx() {
+    let tmp = unique_tmp_dir("bebox-version-report");
+    let main_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let main_port = main_probe.local_addr().unwrap().port();
+    drop(main_probe);
+    let admin_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let admin_port = admin_probe.local_addr().unwrap().port();
+    drop(admin_probe);
+
+    std::fs::create_dir_all(tmp.join("handlers")).unwrap();
+    std::fs::write(
+        tmp.join("handlers/info.ts"),
+        r#"
+export function info(_req: any, ctx: any) {
+  return {
+    status: 200,
+    json: {
+      version: ctx.version,
+      requestId: ctx.requestId,
+    },
+  };
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp.join("bebox.toml"),
+        format!(
+            r#"
+[app]
+name = "version-check"
+
+[server]
+listen = "127.0.0.1:{main_port}"
+
+[admin]
+listen = "127.0.0.1:{admin_port}"
+token = "ver-admin-secret"
+
+[[route]]
+path = "/runtime"
+method = "GET"
+auth = "none"
+handler = "handlers/info.ts#info"
+"#
+        ),
+    )
+    .unwrap();
+
+    let src = FsSource::new(&tmp);
+    let expected = env!("CARGO_PKG_VERSION");
+
+    // 1. Deterministic simulator (`bebox-sim`) exposes exact `ctx.version`.
+    let sim = SimBox::start(&src, "bebox.toml", 42).expect("start SimBox");
+    let sim_resp = sim.send("GET", "/runtime", &[], None).await;
+    assert_eq!(sim_resp.status, StatusCode::OK);
+    let sim_json = parse_json(&sim_resp.body);
+    assert_eq!(sim_json["version"], expected);
+
+    // 2. Live HTTP server exposes `bebox_version` on main `/_bebox/health`,
+    //    dedicated admin `/_bebox/health`, `/_bebox/status`, and `ctx.version` in handlers.
+    let outbound = Arc::new(HyperOutbound::new(tokio::runtime::Handle::current()));
+    let client = outbound.client().clone();
+    let engine = BeboxEngine::open_from_source(
+        &src,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        outbound,
+        false,
+    )
+    .expect("open engine");
+
+    let srv_client = client.clone();
+    let srv_handle = tokio::spawn(async move {
+        let _ = serve_engine(engine, srv_client, None, None).await;
+    });
+
+    let main_base = format!("http://127.0.0.1:{main_port}");
+    let admin_base = format!("http://127.0.0.1:{admin_port}");
+
+    let mut ready = false;
+    for _ in 0..40 {
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(format!("{main_base}/_bebox/health"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        if let Ok(resp) = client.request(req).await
+            && resp.status() == StatusCode::OK
+        {
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let j = parse_json(&bytes);
+            assert_eq!(j["ok"], true);
+            assert_eq!(j["app"], "version-check");
+            assert_eq!(j["bebox_version"], expected);
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "main /_bebox/health did not become ready");
+
+    // Dedicated admin `/_bebox/health`
+    let admin_health_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("{admin_base}/_bebox/health"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let admin_health_resp = client
+        .request(admin_health_req)
+        .await
+        .expect("admin health");
+    assert_eq!(admin_health_resp.status(), StatusCode::OK);
+    let admin_health = parse_json(
+        &admin_health_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    );
+    assert_eq!(admin_health["bebox_version"], expected);
+
+    // Dedicated admin `/_bebox/status`
+    let status_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("{admin_base}/_bebox/status"))
+        .header("authorization", "Bearer ver-admin-secret")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let status_resp = client.request(status_req).await.expect("admin status");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_json = parse_json(&status_resp.into_body().collect().await.unwrap().to_bytes());
+    assert_eq!(status_json["bebox_version"], expected);
+
+    // Live JS/TS handler `ctx.version`
+    let rt_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("{main_base}/runtime"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let rt_resp = client.request(rt_req).await.expect("GET /runtime");
+    assert_eq!(rt_resp.status(), StatusCode::OK);
+    let rt_json = parse_json(&rt_resp.into_body().collect().await.unwrap().to_bytes());
+    assert_eq!(rt_json["version"], expected);
+
+    srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
 }

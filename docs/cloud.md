@@ -31,7 +31,7 @@ This writes `dist/image/Dockerfile` and `dist/image/Dockerfile.dockerignore` tai
 - **In-process Tier 0 / Tier 1A (`.wasm`) / Tier 1B (`.ts`, `.js`)**: ships only the `bebox` binary on `debian:bookworm-slim` with `ca-certificates` — zero Node/Bun bloat.
 - **Tier 2 Native Rust (`.rs`)**: automatically adds a multi-stage `boxc` build (`bebox build --target native --dist`) fusing `#![forbid(unsafe_code)]` Rust handlers, Tier 0 `dimedb` structs, and typed `[sql.queries]` wrappers into a single stripped executable (linking `rodedb` only when `[sql]` is configured).
 - **Tier 3 Workers (`[workers.*]`)**: automatically adds Python (`requirements.txt` / `uv.lock`), Bun, Node, or Go stages **only** when configured.
-- **Cloud `PORT` & Healthchecks**: sets `BEBOX_CONTAINER=1` so `bebox` binds `0.0.0.0:${PORT:-8080}` automatically on Railway, Render, Cloud Run, and Fly.io, and exposes `GET /_bebox/health` (`200 OK`) for platform health checks.
+- **Cloud `PORT` & Healthchecks**: sets `BEBOX_CONTAINER=1` so `bebox` binds `0.0.0.0:${PORT:-8080}` automatically on Railway, Render, Cloud Run, and Fly.io, and exposes `GET /_bebox/health` (`200 OK`, returning `ok`, `status`, `app`, `active_version`, and `bebox_version`) for platform health checks.
 - **Hardened Permissions**: `/app` is owned by `root` while the server runs as unprivileged user `bebox` (`uid 10001`), with `/data`, `[state].dir`, and `[sql].dir` automatically created, `chown bebox:bebox`'d, and excluded from `Dockerfile.dockerignore`.
 
 Build and run locally with Docker:

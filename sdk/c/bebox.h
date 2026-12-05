@@ -86,7 +86,7 @@ typedef struct {
  *   - `[sql]` (`rodedb`): `sql.query`, `sql.exec`, `sql.tx.begin`, `sql.tx.query`,
  *                         `sql.tx.commit`, `sql.tx.rollback`
  *   - atomic multi-engine: `multi_commit`
- *   - host/runtime: `fetch`, `call`, `now_ms`, `rand_u64`, `journal.get`, `journal.put`, `log`
+ *   - host/runtime: `fetch`, `call`, `now_ms`, `rand_u64`, `version`, `journal.get`, `journal.put`, `log`
  */
 static inline bebox_slice_t bebox_host_call(
     const char *op,

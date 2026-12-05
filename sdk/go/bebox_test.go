@@ -21,6 +21,8 @@ func TestSQLClientAndMultiCommit(t *testing.T) {
 			return json.RawMessage(`true`), nil
 		case "multi_commit":
 			return json.RawMessage(`{"committed":true,"raft_index":9,"state":{"outcome":"done"},"sql":{"rows_affected":1}}`), nil
+		case "version":
+			return json.RawMessage(`"0.3.0"`), nil
 		default:
 			return nil, errors.New("unexpected op: " + op)
 		}
@@ -68,6 +70,11 @@ func TestSQLClientAndMultiCommit(t *testing.T) {
 		t.Fatalf("unexpected MultiCommit output: %s (%v)", string(mcRaw), err)
 	}
 
+	ver, err := ctx.Version()
+	if err != nil || ver != "0.3.0" {
+		t.Fatalf("unexpected Version output: %q (%v)", ver, err)
+	}
+
 	expectedOps := []string{
 		"sql.query",
 		"sql.exec",
@@ -78,6 +85,7 @@ func TestSQLClientAndMultiCommit(t *testing.T) {
 		"sql.tx.query",
 		"sql.tx.rollback",
 		"multi_commit",
+		"version",
 	}
 	if len(ops) != len(expectedOps) {
 		t.Fatalf("op count mismatch: got %v, want %v", ops, expectedOps)

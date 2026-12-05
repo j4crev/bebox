@@ -616,6 +616,38 @@ respond = { status = 200, json = { ok = true, transport = "http3" } }
     assert_eq!(j["ok"], true);
     assert_eq!(j["transport"], "http3");
 
+    // 5. Verify `GET /_bebox/health` over HTTP/3 also reports `bebox_version`.
+    let h3_health_req = http::Request::builder()
+        .method("GET")
+        .uri("https://localhost/_bebox/health")
+        .body(())
+        .unwrap();
+    let mut h3_health_stream = send_req
+        .send_request(h3_health_req)
+        .await
+        .expect("send h3 health req");
+    h3_health_stream
+        .finish()
+        .await
+        .expect("finish h3 health req");
+    let h3_health_resp = h3_health_stream
+        .recv_response()
+        .await
+        .expect("recv h3 health resp");
+    assert_eq!(h3_health_resp.status().as_u16(), 200);
+    let mut h3_health_body = Vec::new();
+    while let Some(mut chunk) = h3_health_stream
+        .recv_data()
+        .await
+        .expect("recv h3 health data")
+    {
+        h3_health_body.extend_from_slice(chunk.chunk());
+        chunk.advance(chunk.remaining());
+    }
+    let hj = parse_json(&h3_health_body);
+    assert_eq!(hj["ok"], true);
+    assert_eq!(hj["bebox_version"], env!("CARGO_PKG_VERSION"));
+
     server_ep.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");
 }

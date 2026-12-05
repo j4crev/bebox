@@ -334,6 +334,17 @@ func (c *Context) RandU64() (uint64, error) {
 	return v, err
 }
 
+// Version returns the semantic version of the running `bebox` runtime binary (e.g. "0.3.0").
+func (c *Context) Version() (string, error) {
+	raw, err := c.caller("version", map[string]any{})
+	if err != nil {
+		return "", err
+	}
+	var v string
+	err = json.Unmarshal(raw, &v)
+	return v, err
+}
+
 // Journal runs `step` at-most-once per `ctx.RequestID`, persisting the JSON result in `SystemDb`.
 func Journal[T any](c *Context, stepKey string, fn func() (T, error)) (T, error) {
 	var zero T

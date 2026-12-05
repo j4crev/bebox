@@ -3,6 +3,9 @@
 //! Feature-gated so `boxc` standalone builds only link the runtimes a project
 //! actually uses (`js`, `ts-compiler`, `wasm`, `wasm-jit`, `cluster`).
 
+/// Semantic version of the running `bebox` runtime binary (`CARGO_PKG_VERSION`).
+pub const BEBOX_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[cfg(feature = "tls")]
 pub mod acme;
 pub mod backup;

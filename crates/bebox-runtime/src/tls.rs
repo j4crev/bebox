@@ -189,13 +189,8 @@ impl TlsRuntime {
                                     || req.method() == http::Method::HEAD)
                             {
                                 let body = Bytes::from(
-                                    serde_json::to_vec(&serde_json::json!({
-                                        "ok": true,
-                                        "status": "ok",
-                                        "app": eng_req.compiled().app.name,
-                                        "active_version": eng_req.active_version(),
-                                    }))
-                                    .unwrap_or_default(),
+                                    serde_json::to_vec(&crate::server::health_payload(&eng_req))
+                                        .unwrap_or_default(),
                                 );
                                 let resp = http::Response::builder()
                                     .status(StatusCode::OK)
