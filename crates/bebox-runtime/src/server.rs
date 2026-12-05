@@ -1508,7 +1508,7 @@ fn json_resp(status: StatusCode, val: serde_json::Value) -> http::Response<BoxBo
         .unwrap()
 }
 
-struct StreamCountGuard(Arc<BeboxEngine>);
+pub(crate) struct StreamCountGuard(Arc<BeboxEngine>);
 
 impl Drop for StreamCountGuard {
     fn drop(&mut self) {
@@ -1518,28 +1518,36 @@ impl Drop for StreamCountGuard {
     }
 }
 
-fn serve_sse(
+/// Spawns a live SSE producer channel backed by `dimedb` (`[state]`) or `rodedb` (`[sql]`)
+/// change feeds and tracks the active stream count until the returned [`StreamCountGuard`] drops.
+pub(crate) fn spawn_sse_channel(
     engine: Arc<BeboxEngine>,
     stream_cfg: bebox_core::StreamRoute,
     filter_key: Option<String>,
-    preflight_headers: &http::HeaderMap,
-) -> http::Response<BoxBody> {
+) -> (mpsc::Receiver<Bytes>, StreamCountGuard) {
     engine
         .active_streams
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let guard = StreamCountGuard(Arc::clone(&engine));
 
-    let (tx, rx_frames) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
+    let (tx, rx_chunks) = mpsc::channel::<Bytes>(64);
 
     if let Some(sql_table) = stream_cfg.sql_table.clone() {
         let mut rx = engine.subscribe_sql_changes();
         tokio::spawn(async move {
-            let _ = tx
-                .send(Ok(Frame::data(Bytes::from_static(
-                    b": bebox-sql-stream connected\n\n",
-                ))))
-                .await;
-            while let Ok(ev) = rx.recv().await {
+            if tx
+                .send(Bytes::from_static(b": bebox-sql-stream connected\n\n"))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 if sql_table != "*" && ev.table != sql_table {
                     continue;
                 }
@@ -1562,7 +1570,7 @@ fn serve_sse(
                     "row": ev.row,
                 });
                 let line = format!("event: change\ndata: {payload}\n\n");
-                if tx.send(Ok(Frame::data(Bytes::from(line)))).await.is_err() {
+                if tx.send(Bytes::from(line)).await.is_err() {
                     break;
                 }
             }
@@ -1571,12 +1579,19 @@ fn serve_sse(
         let state_table = stream_cfg.state_table.clone().unwrap_or_default();
         let mut rx = engine.subscribe_changes();
         tokio::spawn(async move {
-            let _ = tx
-                .send(Ok(Frame::data(Bytes::from_static(
-                    b": bebox-stream connected\n\n",
-                ))))
-                .await;
-            while let Ok(ev) = rx.recv().await {
+            if tx
+                .send(Bytes::from_static(b": bebox-stream connected\n\n"))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let matching: Vec<_> = ev
                     .changes
                     .iter()
@@ -1601,14 +1616,20 @@ fn serve_sse(
                     "changes": matching,
                 });
                 let line = format!("event: change\ndata: {payload}\n\n");
-                if tx.send(Ok(Frame::data(Bytes::from(line)))).await.is_err() {
+                if tx.send(Bytes::from(line)).await.is_err() {
                     break;
                 }
             }
         });
     }
 
-    let stream = ReceiverStream(rx_frames, guard);
+    (rx_chunks, guard)
+}
+
+/// Builds the common SSE `200 OK` HTTP response headers (shared by HTTP/1.1, HTTP/2, and HTTP/3).
+pub(crate) fn build_sse_response_builder(
+    preflight_headers: &http::HeaderMap,
+) -> http::response::Builder {
     let mut rb = http::Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
@@ -1627,13 +1648,23 @@ fn serve_sse(
         }
         rb = rb.header(k, v);
     }
-    rb.body(StreamBody::new(stream).boxed()).unwrap()
+    rb
 }
 
-struct ReceiverStream(
-    mpsc::Receiver<Result<Frame<Bytes>, Infallible>>,
-    #[allow(dead_code)] StreamCountGuard,
-);
+fn serve_sse(
+    engine: Arc<BeboxEngine>,
+    stream_cfg: bebox_core::StreamRoute,
+    filter_key: Option<String>,
+    preflight_headers: &http::HeaderMap,
+) -> http::Response<BoxBody> {
+    let (rx_chunks, guard) = spawn_sse_channel(engine, stream_cfg, filter_key);
+    let stream = ReceiverStream(rx_chunks, guard);
+    build_sse_response_builder(preflight_headers)
+        .body(StreamBody::new(stream).boxed())
+        .unwrap()
+}
+
+struct ReceiverStream(mpsc::Receiver<Bytes>, #[allow(dead_code)] StreamCountGuard);
 
 impl futures_core::Stream for ReceiverStream {
     type Item = Result<Frame<Bytes>, Infallible>;
@@ -1642,6 +1673,8 @@ impl futures_core::Stream for ReceiverStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        self.0
+            .poll_recv(cx)
+            .map(|opt| opt.map(|b| Ok(Frame::data(b))))
     }
 }

@@ -21,11 +21,13 @@ use bebox_abi::{
 use bebox_core::config::check_sql_schema_safety;
 use bebox_core::config::{
     AdminConfig, CartridgeSource, CompiledBebox, ProjectSource, SqlMirrorConfig, StreamRoute,
-    WorkerConfig, check_plan_safety, compile_project, resolve_project_path, split_handler_ref,
+    WorkerConfig, check_plan_safety, compile_project, pack_cartridge, resolve_project_path,
+    split_handler_ref,
 };
 use bebox_core::{
-    DurableJournal, JobRow, JobStatus, ReadSetCache, RequestStore, StoredHttpRow, SystemDb,
-    WorkflowRow, WorkflowStatus, encode_composite_key,
+    DurableJournal, JobRow, JobStatus, MAX_STORED_CARTRIDGES, ReadSetCache, RequestStore,
+    StoredHttpRow, SystemDb, WorkflowRow, WorkflowStatus, encode_composite_key,
+    select_evictable_cartridges,
 };
 use bytes::Bytes;
 use dimedb::Options;
@@ -507,6 +509,28 @@ impl CartridgeSlot {
                 handler.raw
             )))
         }
+    }
+}
+
+/// Prunes oldest unpinned in-memory Cartridge slots (FIFO) down to [`MAX_STORED_CARTRIDGES`],
+/// always preserving `active_version`, `shadow_version`, and every version in `protected`.
+fn prune_slots(
+    slots: &mut BTreeMap<u64, Arc<CartridgeSlot>>,
+    active_version: u64,
+    shadow_version: Option<u64>,
+    protected: &BTreeSet<u64>,
+) {
+    if slots.len() <= MAX_STORED_CARTRIDGES {
+        return;
+    }
+    let mut keep = protected.clone();
+    keep.insert(active_version);
+    if let Some(sv) = shadow_version {
+        keep.insert(sv);
+    }
+    let versions: Vec<u64> = slots.keys().copied().collect();
+    for evict in select_evictable_cartridges(&versions, &keep, MAX_STORED_CARTRIDGES) {
+        slots.remove(&evict);
     }
 }
 
@@ -1034,11 +1058,29 @@ impl BeboxEngine {
         let initial_version = initial_slot.version;
         slots.insert(initial_version, initial_slot);
 
-        // Restore any previously deployed Cartridge generations persisted in `SystemDb`
-        // WAL/snapshots so restarts and Raft followers immediately resume the exact
-        // active & workflow-pinned Cartridge versions.
+        // Restore previously deployed Cartridge generations persisted in `SystemDb`
+        // WAL/snapshots so restarts and Raft followers resume active, rollback, and
+        // workflow-pinned Cartridge versions (capped via pinned-aware FIFO so older
+        // unpinned dev/deploy generations do not grow unbounded).
         let (persisted_active, persisted_list) = system_db.load_persisted_cartridges();
+        let mut persisted_versions: Vec<u64> = persisted_list.iter().map(|(v, _)| *v).collect();
+        persisted_versions.sort_unstable();
+        let mut boot_protected = system_db.protected_cartridge_versions();
+        if let Some(pa) = persisted_active {
+            boot_protected.insert(pa);
+        }
+        let skip_persisted: BTreeSet<u64> = select_evictable_cartridges(
+            &persisted_versions,
+            &boot_protected,
+            MAX_STORED_CARTRIDGES,
+        )
+        .into_iter()
+        .collect();
+
         for (ver, bytes) in persisted_list {
+            if skip_persisted.contains(&ver) {
+                continue;
+            }
             if let Ok(cart) = Cartridge::from_bytes(&bytes) {
                 let src = CartridgeSource::new(&cart);
                 if let Ok(slot) = CartridgeSlot::build_from_source(
@@ -1058,6 +1100,9 @@ impl BeboxEngine {
         let active_version = persisted_active
             .filter(|v| slots.contains_key(v))
             .unwrap_or(initial_version);
+
+        let final_protected = system_db.protected_cartridge_versions();
+        prune_slots(&mut slots, active_version, None, &final_protected);
 
         let initial_snap = GenerationSnapshot::build(active_version, None, slots);
 
@@ -1373,6 +1418,47 @@ impl BeboxEngine {
         self.generations.load().slots.keys().copied().collect()
     }
 
+    pub fn max_loaded_version(&self) -> u64 {
+        self.generations
+            .load()
+            .slots
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(1)
+    }
+
+    /// For `bebox dev` startup: if a persisted Cartridge was restored as active but files on
+    /// disk changed while `bebox dev` was stopped, packs and deploys the current disk files as
+    /// a new monotonic Cartridge (`max_version + 1`) while keeping older versions in `slots`.
+    pub fn sync_dev_disk_on_startup(
+        &self,
+        source: &dyn ProjectSource,
+        config_file: &str,
+    ) -> Result<Option<DeployReceipt>, String> {
+        let (Some((prev_ver, active_bytes)), persisted_max) =
+            self.system_db.load_active_cartridge()
+        else {
+            return Ok(None);
+        };
+        let active_cart = Cartridge::from_bytes(&active_bytes)?;
+        let next_ver = self
+            .max_loaded_version()
+            .max(persisted_max)
+            .saturating_add(1);
+        let disk_cart = pack_cartridge(source, config_file, next_ver, self.clock.now_ms())?;
+        if disk_cart.same_contents(&active_cart) {
+            return Ok(None);
+        }
+        let receipt = self.apply_cartridge_op_checked(0, CartridgeOp::Deploy(disk_cart), true)?;
+        tracing::info!(
+            version = receipt.active_version,
+            prev_version = prev_ver,
+            "bebox dev synced offline disk edits into new cartridge"
+        );
+        Ok(Some(receipt))
+    }
+
     pub fn shadow_reports(&self) -> Vec<ShadowReport> {
         self.shadow_reports.lock().unwrap().clone()
     }
@@ -1556,6 +1642,8 @@ impl BeboxEngine {
                 let cur = self.generations.load();
                 let mut next_slots = cur.slots.clone();
                 next_slots.insert(version, slot);
+                let protected = self.system_db.protected_cartridge_versions();
+                prune_slots(&mut next_slots, version, cur.shadow_version, &protected);
                 let next = GenerationSnapshot::build(version, cur.shadow_version, next_slots);
                 let loaded_versions = next.slots.keys().copied().collect();
                 let shadow_version = next.shadow_version;
@@ -1578,6 +1666,14 @@ impl BeboxEngine {
                 let cur = self.generations.load();
                 let mut next_slots = cur.slots.clone();
                 next_slots.insert(version, slot);
+                let mut protected = self.system_db.protected_cartridge_versions();
+                protected.insert(version);
+                prune_slots(
+                    &mut next_slots,
+                    cur.active_version,
+                    cur.shadow_version,
+                    &protected,
+                );
                 let next =
                     GenerationSnapshot::build(cur.active_version, cur.shadow_version, next_slots);
                 let active_version = next.active_version;

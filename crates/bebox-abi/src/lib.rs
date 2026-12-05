@@ -415,6 +415,15 @@ impl Cartridge {
             .ok_or_else(|| "invalid cartridge header magic".to_string())?;
         serde_json::from_slice(rest).map_err(|e| format!("cartridge decode failed: {e}"))
     }
+
+    /// Returns `true` when two cartridges carry identical app name, config, lockfile,
+    /// and module/static payloads (ignoring `manifest.version` and `manifest.created_at_ms`).
+    pub fn same_contents(&self, other: &Self) -> bool {
+        self.manifest.name == other.manifest.name
+            && self.config_toml == other.config_toml
+            && self.lock_toml == other.lock_toml
+            && self.modules == other.modules
+    }
 }
 
 /// Atomic Raft-replicated lifecycle operation carried inside `RaftPayload::AppBlob`.

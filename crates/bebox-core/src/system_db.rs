@@ -10,6 +10,7 @@
 //! simulated disks (`SimDir` in `bebox-sim`), so every primitive survives crashes
 //! and restarts cleanly.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -41,6 +42,68 @@ pub struct StoredHttpRow {
 }
 
 const MAX_SYSTEM_ROWS: usize = 16_384;
+
+/// Maximum number of unpinned Cartridge generations retained in `SystemDb` and
+/// in-memory engine slots (pinned-aware FIFO: oldest unpinned versions are evicted first).
+pub const MAX_STORED_CARTRIDGES: usize = 10;
+
+/// Selects the oldest non-protected Cartridge versions to evict (FIFO) so the total
+/// number of retained versions does not exceed `max_keep` (unless more than `max_keep`
+/// versions are actively protected).
+pub fn select_evictable_cartridges(
+    sorted_versions: &[u64],
+    protected: &BTreeSet<u64>,
+    max_keep: usize,
+) -> Vec<u64> {
+    let mut excess = sorted_versions.len().saturating_sub(max_keep);
+    if excess == 0 {
+        return Vec::new();
+    }
+    let mut evict = Vec::with_capacity(excess);
+    for &ver in sorted_versions {
+        if excess == 0 {
+            break;
+        }
+        if !protected.contains(&ver) {
+            evict.push(ver);
+            excess -= 1;
+        }
+    }
+    evict
+}
+
+fn collect_protected_cartridges(
+    state: &SystemState,
+    override_active: Option<u64>,
+    extra: impl IntoIterator<Item = u64>,
+) -> BTreeSet<u64> {
+    let mut protected = BTreeSet::new();
+    if let Some(active) = override_active.or_else(|| state.active_cartridge.get(&()).copied()) {
+        protected.insert(active);
+    }
+    for v in extra {
+        protected.insert(v);
+    }
+    for (_, wf) in state.workflows.iter() {
+        if matches!(
+            wf.status,
+            WorkflowStatus::Running | WorkflowStatus::Sleeping | WorkflowStatus::WaitingEvent
+        ) {
+            protected.insert(wf.cartridge_version);
+        }
+    }
+    for (_, job) in state.jobs.iter() {
+        if matches!(job.status, JobStatus::Pending | JobStatus::Running) {
+            protected.insert(job.cartridge_version);
+        }
+    }
+    for (req_key, ver) in state.workflow_versions.iter() {
+        if !state.idempotency.contains_key(req_key) {
+            protected.insert(*ver);
+        }
+    }
+    protected
+}
 
 /// Unambiguous length-prefixed composite key encoder (immune to NUL/delimiter injection).
 pub fn encode_composite_key(parts: &[&str]) -> String {
@@ -544,6 +607,18 @@ impl Program for SystemProgram {
                 ];
                 if *activate {
                     writes.push(SystemWrite::ActiveCartridge(Row::Put((), *version)));
+                }
+                let mut all_versions: Vec<u64> = state.cartridges.iter().map(|(v, _)| *v).collect();
+                if !state.cartridges.contains_key(version) {
+                    all_versions.push(*version);
+                }
+                all_versions.sort_unstable();
+                let override_active = if *activate { Some(*version) } else { None };
+                let protected = collect_protected_cartridges(state, override_active, [*version]);
+                for evict_ver in
+                    select_evictable_cartridges(&all_versions, &protected, MAX_STORED_CARTRIDGES)
+                {
+                    writes.push(SystemWrite::Cartridges(Row::Delete(evict_ver)));
                 }
                 Verdict::Accept(writes, SystemReply::Ok)
             }
@@ -1541,6 +1616,26 @@ impl SystemDb {
                 .collect();
             (active, list)
         })
+    }
+
+    /// Wait-free read of the currently active persisted Cartridge `(version, bytes)` and the
+    /// highest persisted version number (if any).
+    pub fn load_active_cartridge(&self) -> (Option<(u64, Vec<u8>)>, u64) {
+        self.read_state(|s| {
+            let max_ver = s.cartridges.iter().map(|(v, _)| *v).max().unwrap_or(0);
+            let active = s
+                .active_cartridge
+                .get(&())
+                .copied()
+                .and_then(|v| s.cartridges.get(&v).map(|b| (v, b.clone())));
+            (active, max_ver)
+        })
+    }
+
+    /// Wait-free set of Cartridge versions currently protected from FIFO eviction
+    /// (active version, non-terminal workflows/jobs, and in-flight uncompleted idempotent requests).
+    pub fn protected_cartridge_versions(&self) -> BTreeSet<u64> {
+        self.read_state(|s| collect_protected_cartridges(s, None, []))
     }
 
     // --- Transactional Queues (`[[job]]`) ---

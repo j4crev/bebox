@@ -1,7 +1,8 @@
 //! The `bebox` CLI and single-binary HTTP/HTTPS/HTTP3/SSE/Raft runtime.
 
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 
 use bebox_abi::{Cartridge, CartridgeOp};
 use bebox_core::config::{
@@ -104,6 +105,48 @@ enum Command {
         /// Skip TLS certificate verification (for local `[tls] self_signed = true` dev servers only).
         #[arg(long)]
         insecure: bool,
+    },
+    /// Instantly roll back (or activate) a loaded Cartridge version on a running `bebox` node/cluster.
+    Rollback {
+        /// Target cartridge version to activate (omit with `--list` to inspect loaded versions).
+        version: Option<u64>,
+        /// List active, shadow, and loaded cartridge versions from `/_bebox/status` without rolling back.
+        #[arg(long)]
+        list: bool,
+        /// Target `bebox` HTTP or HTTPS URL (e.g. `https://my-app.up.railway.app`).
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Admin Bearer token matching `[admin].token` (or `BEBOX_ADMIN_TOKEN` env var).
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        /// Override the `unsworn plan --diff` safety gate when rolling back loosens auth/policies.
+        #[arg(long)]
+        allow_looser: bool,
+        /// Optional path to a custom PEM CA certificate for HTTPS verification (also reads `BEBOX_CA_CERT`).
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Skip TLS certificate verification (for local `[tls] self_signed = true` dev servers only).
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Upgrade the `bebox` CLI binary from GitHub (`j4crev/bebox`).
+    Upgrade {
+        /// Specific release tag to install (e.g. `v0.5.0`; defaults to `latest`).
+        #[arg(long)]
+        version: Option<String>,
+        /// Directory where the upgraded `bebox` binary will be installed
+        /// (defaults to the current `bebox` binary's directory, or `~/.local/bin`).
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Check whether a newer GitHub release is available without installing.
+        #[arg(long)]
+        check: bool,
+        /// Build and install directly from the Git repository (`cargo install --git https://github.com/j4crev/bebox bebox --force`).
+        #[arg(long)]
+        from_source: bool,
+        /// Build attestation verification mode passed to `install.sh` (`auto`, `1`, or `0`).
+        #[arg(long)]
+        verify: Option<String>,
     },
     /// Boot the entire backend in deterministic in-memory simulation mode (`bebox-sim`).
     Sim {
@@ -643,6 +686,102 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::Rollback {
+            version,
+            list,
+            url,
+            token,
+            allow_looser,
+            ca_cert,
+            insecure,
+        } => {
+            if !list && version.is_none() {
+                eprintln!(
+                    "error: specify a cartridge <VERSION> to roll back to, or pass `--list` to inspect loaded versions"
+                );
+                return ExitCode::FAILURE;
+            }
+            let extra_ca_bytes = match ca_cert {
+                Some(ref p) => match std::fs::read(p) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        eprintln!("error reading `--ca-cert` `{}`: {e}", p.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let extra_slices: Vec<&[u8]> = extra_ca_bytes
+                .as_deref()
+                .map(|b| vec![b])
+                .unwrap_or_default();
+            let client = match build_https_client(&extra_slices, insecure) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error initializing HTTPS client: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let base = url.trim_end_matches('/');
+            let (method, endpoint) = if list {
+                (http::Method::GET, format!("{base}/_bebox/status"))
+            } else {
+                let ver = version.unwrap();
+                let query = if allow_looser {
+                    "?allow_looser=true"
+                } else {
+                    ""
+                };
+                (
+                    http::Method::POST,
+                    format!("{base}/_bebox/rollback/{ver}{query}"),
+                )
+            };
+
+            let mut builder = http::Request::builder().method(method).uri(&endpoint);
+            if let Some(tok) = token.as_deref().filter(|s| !s.is_empty()) {
+                builder = builder.header("authorization", format!("Bearer {tok}"));
+            }
+            if !list && allow_looser {
+                builder = builder.header("x-bebox-allow-looser", "true");
+            }
+            let req = match builder.body(Full::new(Bytes::new())) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("invalid rollback URL `{endpoint}`: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match client.request(req).await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .unwrap_or_default();
+                    println!("{} {}", status.as_u16(), String::from_utf8_lossy(&body));
+                    if status.is_success() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("rollback request failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Upgrade {
+            version,
+            install_dir,
+            check,
+            from_source,
+            verify,
+        } => run_upgrade(version, install_dir, check, from_source, verify).await,
         Command::Sim { seed, requests } => {
             let sim = match SimBox::start(&source, &cli.config, seed) {
                 Ok(s) => s,
@@ -935,5 +1074,284 @@ async fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+const GITHUB_GIT_URL: &str = "https://github.com/j4crev/bebox";
+const GITHUB_INSTALL_SCRIPT_URL: &str =
+    "https://raw.githubusercontent.com/j4crev/bebox/main/install.sh";
+const GITHUB_LATEST_RELEASE_URL: &str = "https://github.com/j4crev/bebox/releases/latest";
+
+fn extract_release_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim().trim_end_matches('/');
+    let (_, tag) = trimmed.rsplit_once("/tag/")?;
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn is_cargo_target_dir(dir: &std::path::Path) -> bool {
+    let comps: Vec<&str> = dir
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    comps
+        .windows(2)
+        .any(|w| w[0] == "target" && matches!(w[1], "debug" | "release" | "dist"))
+        || comps
+            .windows(3)
+            .any(|w| w[0] == "target" && matches!(w[2], "debug" | "release" | "dist"))
+}
+
+fn resolve_upgrade_install_dir(
+    explicit: Option<PathBuf>,
+    env_dir: Option<String>,
+    current_exe: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir);
+    }
+    if let Some(dir) = env_dir.filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    current_exe
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .filter(|dir| !dir.as_os_str().is_empty() && !is_cargo_target_dir(dir))
+}
+
+async fn run_upgrade(
+    version: Option<String>,
+    install_dir: Option<PathBuf>,
+    check: bool,
+    from_source: bool,
+    verify: Option<String>,
+) -> ExitCode {
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let user_agent = format!("bebox/{current_ver}");
+
+    if check {
+        let client = match build_https_client(&[], false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("error initializing HTTPS client: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let req = match http::Request::builder()
+            .method(http::Method::HEAD)
+            .uri(GITHUB_LATEST_RELEASE_URL)
+            .header("user-agent", &user_agent)
+            .body(Full::new(Bytes::new()))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("error building release check request: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match client.request(req).await {
+            Ok(resp) => {
+                let loc = resp
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok());
+                if let Some(latest_tag) = loc.and_then(extract_release_tag_from_location) {
+                    let current_tag = format!("v{current_ver}");
+                    if latest_tag == current_tag {
+                        println!("bebox {current_tag} is already up to date ({GITHUB_GIT_URL}).");
+                    } else {
+                        println!(
+                            "bebox update available: {current_tag} -> {latest_tag}\nRun `bebox upgrade` to install from GitHub ({GITHUB_GIT_URL})."
+                        );
+                    }
+                    ExitCode::SUCCESS
+                } else {
+                    eprintln!(
+                        "could not determine latest release from {GITHUB_LATEST_RELEASE_URL} (HTTP {})",
+                        resp.status().as_u16()
+                    );
+                    ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("failed checking latest GitHub release: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if from_source {
+        let mut cmd = std::process::Command::new("cargo");
+        cmd.args(["install", "--git", GITHUB_GIT_URL, "bebox", "--force"]);
+        if let Some(ref tag) = version {
+            cmd.args(["--tag", tag]);
+        }
+        println!(
+            "bebox: upgrading from source ({GITHUB_GIT_URL}{})",
+            version
+                .as_deref()
+                .map(|t| format!(" @ {t}"))
+                .unwrap_or_default()
+        );
+        return match cmd.status() {
+            Ok(st) if st.success() => ExitCode::SUCCESS,
+            Ok(st) => {
+                eprintln!("cargo install exited with status {st}");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("failed to run `cargo`: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let client = match build_https_client(&[], false) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error initializing HTTPS client: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let req = match http::Request::builder()
+        .method(http::Method::GET)
+        .uri(GITHUB_INSTALL_SCRIPT_URL)
+        .header("user-agent", &user_agent)
+        .body(Full::new(Bytes::new()))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error building upgrade request: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let script_bytes = match client.request(req).await {
+        Ok(resp) if resp.status().is_success() => match resp.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(e) => {
+                eprintln!("failed reading installer script from {GITHUB_INSTALL_SCRIPT_URL}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Ok(resp) => {
+            eprintln!(
+                "failed downloading installer script from {GITHUB_INSTALL_SCRIPT_URL}: HTTP {}",
+                resp.status().as_u16()
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("failed downloading installer script from {GITHUB_INSTALL_SCRIPT_URL}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let target_dir = resolve_upgrade_install_dir(
+        install_dir,
+        std::env::var("BEBOX_INSTALL_DIR").ok(),
+        std::env::current_exe().ok(),
+    );
+
+    let mut sh = std::process::Command::new("sh");
+    sh.arg("-s")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    if let Some(ref ver) = version {
+        sh.env("BEBOX_VERSION", ver);
+    }
+    if let Some(ref dir) = target_dir {
+        sh.env("BEBOX_INSTALL_DIR", dir);
+    }
+    if let Some(ref v) = verify {
+        sh.env("BEBOX_VERIFY", v);
+    }
+
+    let mut child = match sh.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed spawning `sh` to run installer: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(&script_bytes)
+    {
+        eprintln!("failed streaming installer script to `sh`: {e}");
+        return ExitCode::FAILURE;
+    }
+    match child.wait() {
+        Ok(st) if st.success() => ExitCode::SUCCESS,
+        Ok(st) => {
+            eprintln!("upgrade installer exited with status {st}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("failed waiting for upgrade installer: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_points_to_github_not_bebox_run() {
+        assert!(
+            GITHUB_INSTALL_SCRIPT_URL
+                .starts_with("https://raw.githubusercontent.com/j4crev/bebox/")
+        );
+        assert!(!GITHUB_INSTALL_SCRIPT_URL.contains("bebox.run"));
+        assert_eq!(
+            extract_release_tag_from_location(
+                "https://github.com/j4crev/bebox/releases/tag/v0.5.0"
+            ),
+            Some("v0.5.0".to_string())
+        );
+        assert_eq!(
+            extract_release_tag_from_location("https://github.com/j4crev/bebox/releases"),
+            None
+        );
+    }
+
+    #[test]
+    fn upgrade_resolves_install_dir_sensibly() {
+        assert_eq!(
+            resolve_upgrade_install_dir(
+                Some(PathBuf::from("/custom/bin")),
+                Some("/env/bin".into()),
+                Some(PathBuf::from("/home/dev/.local/bin/bebox")),
+            ),
+            Some(PathBuf::from("/custom/bin"))
+        );
+        assert_eq!(
+            resolve_upgrade_install_dir(
+                None,
+                Some("/env/bin".into()),
+                Some(PathBuf::from("/home/dev/.local/bin/bebox")),
+            ),
+            Some(PathBuf::from("/env/bin"))
+        );
+        assert_eq!(
+            resolve_upgrade_install_dir(
+                None,
+                None,
+                Some(PathBuf::from("/home/dev/.local/bin/bebox")),
+            ),
+            Some(PathBuf::from("/home/dev/.local/bin"))
+        );
+        // Never overwrite inside a Cargo build output directory.
+        assert_eq!(
+            resolve_upgrade_install_dir(
+                None,
+                None,
+                Some(PathBuf::from("/home/dev/code/bebox/target/debug/bebox")),
+            ),
+            None
+        );
     }
 }
