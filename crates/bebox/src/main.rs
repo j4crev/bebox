@@ -300,6 +300,33 @@ async fn main() -> ExitCode {
                         );
                     }
                 }
+                if let Some(ref t) = compiled.tls
+                    && t.is_active()
+                {
+                    println!("=== native [tls] HTTPS / ACME ===");
+                    let mode = if t.cert.is_some() && t.key.is_some() {
+                        "static-pem"
+                    } else if t.self_signed {
+                        "self-signed"
+                    } else if t.acme_enabled() {
+                        "acme-http01"
+                    } else {
+                        "tls"
+                    };
+                    println!(
+                        "  mode={mode} domains={:?} http3={} hsts={} http_redirect={} http_listen={} cache_dir=`{}` renew_before={}d",
+                        t.domains,
+                        t.http3,
+                        t.effective_hsts(),
+                        t.http_redirect,
+                        t.http_listen.as_deref().unwrap_or("auto(:80 when :443)"),
+                        t.effective_cache_dir(),
+                        t.renew_before_days,
+                    );
+                    if t.acme_enabled() {
+                        println!("  acme_directory={}", t.effective_acme_directory());
+                    }
+                }
                 if let Some(ref b) = compiled.backup {
                     println!("=== continuous [backup] PITR ===");
                     println!(

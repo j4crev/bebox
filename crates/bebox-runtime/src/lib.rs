@@ -3,6 +3,8 @@
 //! Feature-gated so `boxc` standalone builds only link the runtimes a project
 //! actually uses (`js`, `ts-compiler`, `wasm`, `wasm-jit`, `cluster`).
 
+#[cfg(feature = "tls")]
+pub mod acme;
 pub mod backup;
 #[cfg(feature = "cluster")]
 pub mod cluster;
@@ -24,6 +26,11 @@ pub mod ts;
 pub mod wasm;
 pub mod worker;
 
+#[cfg(feature = "tls")]
+pub use acme::{
+    AcmeAccountKey, AcmeBackgroundHandle, AcmeClient, AcmeManager, AcmeRenewalOutcome, AcmeStatus,
+    CertInfo, inspect_leaf_cert_pem, inspect_x509_der, spawn_background_acme,
+};
 #[cfg(feature = "sql")]
 pub use backup::restore_to_sim;
 pub use backup::{
@@ -49,7 +56,13 @@ pub use pku::{PkuStatus, PkuVault};
 pub use scheduler::{
     SchedulerTickReport, drain_scheduler_at_now, spawn_background_scheduler, tick_scheduler_once,
 };
-pub use server::{open_and_serve, resolve_listen_addr, serve_engine};
+pub use server::{
+    HttpCompanionHandle, HttpRedirectConfig, open_and_serve, resolve_listen_addr, serve_engine,
+};
+#[cfg(feature = "tls")]
+pub use server::{
+    resolve_http_listen_addr, serve_http_companion_parts, spawn_http_companion_listener,
+};
 pub use sql_bridge::{AppSql, AppTx, SqlReplicator, SqlStreamEvent, SqlWalFrame};
 pub use static_files::{StaticAssetSource, serve_static_asset};
 #[cfg(feature = "tls")]

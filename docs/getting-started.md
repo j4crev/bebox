@@ -419,18 +419,32 @@ When both `[state]` and `[sql]` are configured, **Single-Cluster Mode** automati
 
 ---
 
-## 8. Native TLS 1.3, ACME & HTTP/3 (QUIC)
+## 8. Native TLS 1.3, Automatic ACME (Let's Encrypt), HTTP → HTTPS Redirect & HTTP/3 (QUIC)
 
-Enable HTTPS (HTTP/1.1 + HTTP/2) and HTTP/3 directly in `bebox.toml`:
+Enable native HTTPS (TLS 1.3 + HTTP/1.1 + HTTP/2), HTTP/3 (QUIC), automatic Let's Encrypt certificate issuance & renewal (RFC 8555 HTTP-01), and automatic `308 Permanent Redirect` from HTTP to HTTPS directly in `bebox.toml`:
 
 ```toml
+[server]
+listen = "0.0.0.0:443"
+
 [tls]
 enabled = true
-domains = ["api.example.com"]
-acme_email = "ops@example.com"
+domains = ["bebox.run", "www.bebox.run"]
+acme_email = "ops@bebox.run"
 cache_dir = "data/acme"
 http3 = true
+# Automatically binds 0.0.0.0:80 when listening on :443 to serve
+# /.well-known/acme-challenge/* and 308-redirect HTTP -> HTTPS.
+# Override with `http_listen = "0.0.0.0:80"` (or `BEBOX_HTTP_LISTEN=off`),
+# `http_redirect = true`, `acme_staging = false`, `renew_before_days = 30`, `hsts = true`.
 ```
+
+How automatic ACME works:
+- `bebox` starts the companion port-80 HTTP listener **before** initiating ACME HTTP-01 validation so Let's Encrypt challenges succeed immediately on first boot.
+- Plaintext HTTP requests (other than `/.well-known/acme-challenge/*`) receive a `308 Permanent Redirect` to `https://`—with strict `Host` validation against `[tls].domains` to prevent open-redirect attacks.
+- Issued certificates are persisted atomically to `cache_dir` (`fullchain.pem` and `0600` `privkey.pem` alongside `account.key.pem`) and hot-swapped live into both TCP HTTPS (HTTP/1.1 + HTTP/2) and UDP HTTP/3 (QUIC) with zero downtime.
+- Background renewal automatically renews certificates within `renew_before_days` (default `30` days before expiry) or whenever `[tls].domains` changes.
+- Inspect live certificate state or trigger an immediate renewal via the authenticated admin API: `GET /_bebox/tls/status` and `POST /_bebox/tls/renew`.
 
 For local HTTPS/HTTP3 testing without a public domain:
 
