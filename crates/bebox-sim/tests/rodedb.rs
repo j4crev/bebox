@@ -810,9 +810,31 @@ export function listItems(_req: any, ctx: any) {
     );
 }
 
-fn free_tcp_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().unwrap().port()
+static LIVE_RAFT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn free_tcp_ports<const N: usize>() -> [u16; N] {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static USED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    let used = USED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut listeners = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    let mut guard = used.lock().unwrap();
+    for slot in &mut ports {
+        loop {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            let port = l.local_addr().unwrap().port();
+            if guard.insert(port) {
+                *slot = port;
+                listeners.push(l);
+                break;
+            }
+            listeners.push(l);
+        }
+    }
+    drop(guard);
+    drop(listeners);
+    ports
 }
 
 fn unique_tmp_dir(prefix: &str) -> std::path::PathBuf {
@@ -830,6 +852,7 @@ fn unique_tmp_dir(prefix: &str) -> std::path::PathBuf {
 ///    and `ctx.sql.tx` Raft replication, and full convergence across all 3 TCP nodes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_tcp_raft_single_cluster_db_and_store_multicommit_and_standalone_writes() {
+    let _raft_guard = LIVE_RAFT_LOCK.lock().await;
     let config = r#"
 [app]
 name = "tcp-single-cluster"
@@ -936,8 +959,9 @@ export function getState(req: any, ctx: any) {
     let src = MemSource::new(&[("bebox.toml", config), ("handlers/app.ts", ts)]);
     let base_tmp = unique_tmp_dir("bebox-tcp-single-cluster");
 
-    let sys_ports = [free_tcp_port(), free_tcp_port(), free_tcp_port()];
-    let db_ports = [free_tcp_port(), free_tcp_port(), free_tcp_port()];
+    let all_ports = free_tcp_ports::<6>();
+    let sys_ports = [all_ports[0], all_ports[1], all_ports[2]];
+    let db_ports = [all_ports[3], all_ports[4], all_ports[5]];
     let all_peers: Vec<ClusterPeer> = (0..3)
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,
@@ -1113,6 +1137,7 @@ export function getState(req: any, ctx: any) {
 ///    all 3 nodes, and enforces `ReadIndex` when `read_consistency = "linearizable"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_tcp_raft_store_only_cluster_replicates_writes_and_enforces_read_index() {
+    let _raft_guard = LIVE_RAFT_LOCK.lock().await;
     let config = r#"
 [app]
 name = "tcp-store-only"
@@ -1158,7 +1183,7 @@ export function listNotes(_req: any, ctx: any) {
     let src = MemSource::new(&[("bebox.toml", config), ("handlers/notes.ts", ts)]);
     let base_tmp = unique_tmp_dir("bebox-tcp-store-only");
 
-    let sys_ports = [free_tcp_port(), free_tcp_port(), free_tcp_port()];
+    let sys_ports = free_tcp_ports::<3>();
     let all_peers: Vec<ClusterPeer> = (0..3)
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,
@@ -1306,6 +1331,7 @@ export function listNotes(_req: any, ctx: any) {
 ///    snapshot), converges completely on both engines, and applies subsequent live commits!
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_tcp_raft_install_snapshot_catches_up_lagging_follower_db_and_store() {
+    let _raft_guard = LIVE_RAFT_LOCK.lock().await;
     let config = r#"
 [app]
 name = "tcp-snapshot-catchup"
@@ -1380,8 +1406,9 @@ export function getState(req: any, ctx: any) {
     let src = MemSource::new(&[("bebox.toml", config), ("handlers/snap.ts", ts)]);
     let base_tmp = unique_tmp_dir("bebox-tcp-install-snap");
 
-    let sys_ports = [free_tcp_port(), free_tcp_port(), free_tcp_port()];
-    let db_ports = [free_tcp_port(), free_tcp_port(), free_tcp_port()];
+    let all_ports = free_tcp_ports::<6>();
+    let sys_ports = [all_ports[0], all_ports[1], all_ports[2]];
+    let db_ports = [all_ports[3], all_ports[4], all_ports[5]];
     let all_peers: Vec<ClusterPeer> = (0..3)
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,

@@ -21,12 +21,16 @@ fn parse_json(bytes: &[u8]) -> Value {
     })
 }
 
-fn free_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral port")
-        .local_addr()
-        .unwrap()
-        .port()
+fn free_tcp_ports<const N: usize>() -> [u16; N] {
+    let mut listeners = Vec::with_capacity(N);
+    let mut ports = [0u16; N];
+    for slot in &mut ports {
+        let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        *slot = l.local_addr().unwrap().port();
+        listeners.push(l);
+    }
+    drop(listeners);
+    ports
 }
 
 /// 1. End-to-end `[[job]]` queue lifecycle:
@@ -920,7 +924,7 @@ export function onboard(req, ctx) {
     ));
     let _ = std::fs::remove_dir_all(&base_tmp);
 
-    let sys_ports = [free_tcp_port(), free_tcp_port(), free_tcp_port()];
+    let sys_ports = free_tcp_ports::<3>();
     let all_peers: Vec<ClusterPeer> = (0..3)
         .map(|i| ClusterPeer {
             id: (i + 1) as u64,

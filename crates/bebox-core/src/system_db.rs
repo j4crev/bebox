@@ -1283,7 +1283,7 @@ impl SystemDb {
         (seq, bytes)
     }
 
-    /// Atomically restores all `SystemState` tables from bytes produced by [`export_snapshot_bytes`].
+    /// Atomically restores all `SystemState` tables from bytes produced by [`Self::export_snapshot_bytes`].
     pub fn restore_snapshot_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         let mut reader = dimedb::wire::Reader::new(bytes);
         let snap = SystemSnapshot::decode(&mut reader)
