@@ -51,7 +51,7 @@ use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
 use crate::sql_bridge::{
-    AppSql, AppTx, OutboxEntry, SqlReplicator, SqlStreamEvent, merge_rode_read_set,
+    AppSql, AppTx, OutboxEntry, SqlReplicator, SqlStreamEvent, SqlWalFrame, merge_rode_read_set,
 };
 use crate::static_files::{StaticAssetSource, serve_static_asset};
 use crate::wasm::{PRECOMPILED_WASM_MAGIC, WasmHandlerConfig, WasmHandlerRuntime};
@@ -767,6 +767,16 @@ impl AppState {
 }
 
 /// The unified single-process `bebox` live stateful kernel.
+/// One incremental timestamped `[state]` (`dimedb`) command WAL frame for S3/R2 PITR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StateWalFrame {
+    pub seq: u64,
+    pub time_ms: u64,
+    pub command: String,
+    pub request_id: u128,
+    pub args: Value,
+}
+
 pub struct BeboxEngine {
     generations: ArcSwap<GenerationSnapshot>,
     gen_write_lock: Mutex<()>,
@@ -792,6 +802,10 @@ pub struct BeboxEngine {
     shadow_reports: Mutex<Vec<ShadowReport>>,
     change_tx: broadcast::Sender<DynamicChangeEvent>,
     sql_change_tx: broadcast::Sender<SqlStreamEvent>,
+    backup_wal_capture: AtomicBool,
+    state_wal_buffer: Mutex<Vec<StateWalFrame>>,
+    state_wal_history: Mutex<Vec<StateWalFrame>>,
+    sql_wal_buffer: Mutex<Vec<SqlWalFrame>>,
     req_seq: AtomicU64,
     dev: bool,
 }
@@ -1089,12 +1103,106 @@ impl BeboxEngine {
             shadow_reports: Mutex::new(Vec::new()),
             change_tx,
             sql_change_tx,
+            backup_wal_capture: AtomicBool::new(false),
+            state_wal_buffer: Mutex::new(Vec::new()),
+            state_wal_history: Mutex::new(Vec::new()),
+            sql_wal_buffer: Mutex::new(Vec::new()),
             req_seq: AtomicU64::new(1),
             dev,
         });
+        if engine.compiled().backup.as_ref().is_some_and(|b| b.enabled) {
+            engine.enable_backup_wal_capture();
+        }
         engine.reconcile_mirrors_now();
         engine.ensure_mirror_running()?;
         Ok(engine)
+    }
+
+    /// Enables incremental WAL capture across `SystemDb`, `[state]`, and `[sql]` for PITR backups.
+    pub fn enable_backup_wal_capture(&self) {
+        self.backup_wal_capture.store(true, Ordering::Release);
+        let clk = Arc::clone(&self.clock);
+        self.system_db
+            .enable_wal_capture(Arc::new(move || clk.now_ms()));
+    }
+
+    #[inline]
+    pub fn backup_wal_capture_enabled(&self) -> bool {
+        self.backup_wal_capture.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn record_state_wal(&self, seq: u64, command: &str, request_id: u128, args: &Value) {
+        if !self.backup_wal_capture_enabled() {
+            return;
+        }
+        let frame = StateWalFrame {
+            seq,
+            time_ms: self.clock.now_ms(),
+            command: command.to_string(),
+            request_id,
+            args: args.clone(),
+        };
+        self.state_wal_history.lock().unwrap().push(frame.clone());
+        self.state_wal_buffer.lock().unwrap().push(frame);
+    }
+
+    pub(crate) fn record_sql_wal(&self, seq: u64, frame: Vec<u8>) {
+        if !self.backup_wal_capture_enabled() || frame.is_empty() {
+            return;
+        }
+        self.sql_wal_buffer.lock().unwrap().push(SqlWalFrame {
+            seq,
+            time_ms: self.clock.now_ms(),
+            frame,
+        });
+    }
+
+    pub fn drain_state_wal(&self) -> Vec<StateWalFrame> {
+        std::mem::take(&mut *self.state_wal_buffer.lock().unwrap())
+    }
+
+    pub fn requeue_state_wal(&self, mut failed: Vec<StateWalFrame>) {
+        if failed.is_empty() {
+            return;
+        }
+        let mut buf = self.state_wal_buffer.lock().unwrap();
+        failed.append(&mut *buf);
+        *buf = failed;
+    }
+
+    pub fn snapshot_state_wal_history(&self) -> Vec<StateWalFrame> {
+        self.state_wal_history.lock().unwrap().clone()
+    }
+
+    pub fn drain_sql_wal(&self) -> Vec<SqlWalFrame> {
+        std::mem::take(&mut *self.sql_wal_buffer.lock().unwrap())
+    }
+
+    pub fn requeue_sql_wal(&self, mut failed: Vec<SqlWalFrame>) {
+        if failed.is_empty() {
+            return;
+        }
+        let mut buf = self.sql_wal_buffer.lock().unwrap();
+        failed.append(&mut *buf);
+        *buf = failed;
+    }
+
+    /// Creates a consistent online directory backup of `[state]` (`dimedb`) when backed
+    /// by an embedded filesystem `DynamicEngine`. Returns `Ok(true)` if written to `to`.
+    pub fn backup_state_dir(&self, to: &Path) -> Result<bool, String> {
+        let Some(AppState::Embedded(dyn_eng)) = &self.state else {
+            return Ok(false);
+        };
+        if self.project_root.is_none() {
+            return Ok(false);
+        }
+        match run_blocking_io(|| dyn_eng.backup(to)) {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                tracing::debug!(error = %e, "embedded dimedb online dir backup unavailable; falling back to command log snapshot");
+                Ok(false)
+            }
+        }
     }
 
     /// Returns the filesystem project root when started from an `FsSource`, if any.
@@ -2771,8 +2879,13 @@ impl BoxHost for RequestCapHost {
             .as_ref()
             .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
         let res = state.call_json(command, request_id, args)?;
+        let committed = res.get("outcome").and_then(Value::as_str) == Some("done");
+        if committed {
+            self.engine
+                .record_state_wal(state.published_seq(), command, request_id, args);
+        }
         if self.engine.cache.has_tracked_deps()
-            && res.get("outcome").and_then(Value::as_str) == Some("done")
+            && committed
             && let Some(obj) = args.as_object()
         {
             for table in &state.schema().tables {
@@ -2810,8 +2923,13 @@ impl BoxHost for RequestCapHost {
             return Ok(res);
         }
         let rep = self.engine.sql_replicator().map(|r| r.as_ref());
-        let (res, rode_rs, touched) =
-            run_blocking_io(|| app_sql.run_sql_json_replicated(sql, params, false, rep))?;
+        let capture_wal = self.engine.backup_wal_capture_enabled();
+        let (res, rode_rs, touched, wal_opt) = run_blocking_io(|| {
+            app_sql.run_sql_json_with_wal(sql, params, false, rep, capture_wal)
+        })?;
+        if let Some((seq, frame)) = wal_opt {
+            self.engine.record_sql_wal(seq, frame);
+        }
         merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rode_rs);
         if !touched.is_empty() && self.engine.cache.has_tracked_deps() {
             self.engine.cache.invalidate_sql_change(&touched);
@@ -2894,13 +3012,28 @@ impl BoxHost for RequestCapHost {
             merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
             return Ok(json!({ "committed": true, "seq": 0 }));
         }
+        let capture_wal = self.engine.backup_wal_capture_enabled();
         if let Some(rep) = self.engine.sql_replicator() {
             let (frame, rs) = run_blocking_io(|| tx.prepare_replication_frame())?;
+            let wal_copy = if capture_wal && !frame.is_empty() {
+                Some(frame.clone())
+            } else {
+                None
+            };
             let raft_index = if frame.is_empty() {
                 0
             } else {
                 run_blocking_io(|| rep.propose_sql_frame(frame))?
             };
+            if let Some(wf) = wal_copy {
+                let seq = self
+                    .engine
+                    .sql
+                    .as_ref()
+                    .map(|s| s.published_seq())
+                    .unwrap_or(raft_index);
+                self.engine.record_sql_wal(seq, wf);
+            }
             merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
             if self.engine.cache.has_tracked_deps() {
                 self.engine.cache.invalidate_sql_change(&touched);
@@ -2910,7 +3043,20 @@ impl BoxHost for RequestCapHost {
             }
             return Ok(json!({ "committed": true, "raft_index": raft_index }));
         }
-        let (seq, rs) = run_blocking_io(|| tx.commit())?;
+        let (seq, rs) = if capture_wal {
+            let (frame, rs) = run_blocking_io(|| tx.prepare_replication_frame())?;
+            let seq = if frame.is_empty() {
+                0
+            } else {
+                let app_sql = self.engine.sql.as_ref().unwrap();
+                let s = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
+                self.engine.record_sql_wal(s, frame);
+                s
+            };
+            (seq, rs)
+        } else {
+            run_blocking_io(|| tx.commit())?
+        };
         merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
         if self.engine.cache.has_tracked_deps() {
             self.engine
@@ -3013,15 +3159,32 @@ impl BoxHost for RequestCapHost {
                 "multi_commit requires [sql] configured in bebox.toml".to_string()
             })?;
 
+        let capture_wal = self.engine.backup_wal_capture_enabled();
         if let Some(rep) = self.engine.sql_replicator() {
             // Ensure local `[sql]` snapshot reflects latest Raft commits before preparing frame.
             run_blocking_io(|| rep.read_barrier())?;
             let (sql_res, frame) =
                 run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
+            let wal_copy = if capture_wal && !frame.is_empty() {
+                Some(frame.clone())
+            } else {
+                None
+            };
             let (raft_index, state_res) = run_blocking_io(|| {
                 rep.propose_multi_commit(state_command, request_id, state_args, frame)
             })?;
             let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
+            if committed {
+                self.engine.record_state_wal(
+                    state.published_seq(),
+                    state_command,
+                    request_id,
+                    state_args,
+                );
+                if let Some(wf) = wal_copy {
+                    self.engine.record_sql_wal(app_sql.published_seq(), wf);
+                }
+            }
             if committed
                 && self.engine.cache.has_tracked_deps()
                 && let Some(obj) = state_args.as_object()
@@ -3048,8 +3211,17 @@ impl BoxHost for RequestCapHost {
         let state_res = state.call_json(state_command, request_id, state_args)?;
         let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
         if committed {
+            self.engine.record_state_wal(
+                state.published_seq(),
+                state_command,
+                request_id,
+                state_args,
+            );
             if !frame.is_empty() {
-                run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
+                let seq = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
+                if capture_wal {
+                    self.engine.record_sql_wal(seq, frame);
+                }
             }
             if self.engine.cache.has_tracked_deps()
                 && let Some(obj) = state_args.as_object()

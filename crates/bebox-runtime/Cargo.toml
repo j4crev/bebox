@@ -42,6 +42,7 @@ libc = "0.2"
 oxc = { workspace = true, optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 rcgen = { version = "0.13", optional = true }
+ring = "0.17"
 rodedb = { workspace = true, optional = true }
 rquickjs = { workspace = true, optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

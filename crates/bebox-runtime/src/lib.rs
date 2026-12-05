@@ -3,12 +3,14 @@
 //! Feature-gated so `boxc` standalone builds only link the runtimes a project
 //! actually uses (`js`, `ts-compiler`, `wasm`, `wasm-jit`, `cluster`).
 
+pub mod backup;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 pub mod dev;
 pub mod engine;
 pub mod js;
 pub mod native;
+pub mod object_store;
 pub mod outbound;
 pub mod pku;
 pub mod scheduler;
@@ -22,22 +24,33 @@ pub mod ts;
 pub mod wasm;
 pub mod worker;
 
+#[cfg(feature = "sql")]
+pub use backup::restore_to_sim;
+pub use backup::{
+    BackupManager, BackupManifest, BackupStatus, BackupTickReport, RestoreReport, SnapshotMeta,
+    WalSegmentMeta, load_backup_manifest, maybe_auto_restore_on_boot, parse_pitr_timestamp_ms,
+    restore_to_fs, spawn_background_backup,
+};
 #[cfg(feature = "cluster")]
 pub use cluster::BeboxClusterNode;
 pub use dev::{DevReloader, ReloadOutcome};
 pub use engine::{
     AppState, BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, FusedStateBackend,
-    HandledResponse, OutboundExecutor, SystemClock, SystemRng,
+    HandledResponse, OutboundExecutor, StateWalFrame, SystemClock, SystemRng,
 };
 pub use js::JsHandlerRuntime;
 pub use native::{NativeHandlerFn, NativeHandlerRuntime};
+pub use object_store::{
+    LocalFsObjectStore, ObjectStore, S3ObjectStore, SimObjectStore, build_object_store,
+    decode_envelope, derive_encryption_key, encode_envelope,
+};
 pub use outbound::{HttpsClient, HyperOutbound, build_https_client};
 pub use pku::{PkuStatus, PkuVault};
 pub use scheduler::{
     SchedulerTickReport, drain_scheduler_at_now, spawn_background_scheduler, tick_scheduler_once,
 };
 pub use server::{open_and_serve, resolve_listen_addr, serve_engine};
-pub use sql_bridge::{AppSql, AppTx, SqlReplicator, SqlStreamEvent};
+pub use sql_bridge::{AppSql, AppTx, SqlReplicator, SqlStreamEvent, SqlWalFrame};
 pub use static_files::{StaticAssetSource, serve_static_asset};
 #[cfg(feature = "tls")]
 pub use tls::{AcmeChallengeStore, DynamicCertResolver, TlsRuntime};
