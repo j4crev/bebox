@@ -23,7 +23,7 @@ use crate::sql_bridge::AppSqlBranch;
 
 /// Trait for Tier 0 statically fused `dimedb` backends (`boxc`) to support
 /// ephemeral Copy-on-Write branches alongside `DynamicBranch`.
-pub trait FusedStateBranch: Send + Sync {
+pub trait FusedStateBranch: Send {
     fn base_seq(&self) -> u64;
     fn seq(&self) -> u64;
     fn overlay_rows(&self) -> usize;

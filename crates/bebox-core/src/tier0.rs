@@ -726,11 +726,17 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                  now_ms: Option<u64>,\n\
              ) -> Result<(Value, Vec<DynamicRowChange>), String> {{\n\
                  let cmd = tier0_parse_cmd(command, args)?;\n\
-                 let (outcome, writes) = self.branch.call_with_writes(request_id, &cmd, now_ms);\n\
+                 let ts_ms = now_ms.unwrap_or_else(|| {{\n\
+                     std::time::SystemTime::now()\n\
+                         .duration_since(std::time::UNIX_EPOCH)\n\
+                         .map_or(0, |d| d.as_millis() as u64)\n\
+                 }});\n\
+                 let (outcome, writes) = self.branch.call_with_writes(request_id, &cmd, ts_ms);\n\
                  Ok((tier0_outcome_json(outcome), tier0_writes_to_changes(writes)))\n\
              }}\n\
              fn lookup_json(&self, request_id: u128) -> Result<Value, String> {{\n\
-                 Ok(tier0_lookup_json(self.branch.lookup(request_id)))\n\
+                 let found = self.branch.lookup(request_id).map_err(|e| format!(\"{{e:?}}\"))?;\n\
+                 Ok(tier0_lookup_json(found))\n\
              }}\n\
              fn diff_json(&self) -> Result<Value, String> {{\n\
                  let changes = tier0_writes_to_changes(self.branch.diff());\n\
