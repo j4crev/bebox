@@ -23,10 +23,10 @@ bebox-core = { path = "crates/bebox-core" }
 bebox-runtime = { path = "crates/bebox-runtime" }
 bebox-sim = { path = "crates/bebox-sim" }
 
-dimedb = { git = "https://github.com/j4crev/dimedb", branch = "main" }
-dimedb-consensus = { git = "https://github.com/j4crev/dimedb", branch = "main" }
-dimedb-wasm = { git = "https://github.com/j4crev/dimedb", branch = "main" }
-rodedb = { git = "https://github.com/j4crev/rodedb", branch = "main" }
+dimedb = "0.6.0"
+dimedb-consensus = "0.6.0"
+dimedb-wasm = "0.6.0"
+rodedb = "0.2.0"
 unsworn-core = "0.14.0"
 unsworn-proto = "0.14.0"
 
