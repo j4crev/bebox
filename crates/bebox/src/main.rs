@@ -6,7 +6,8 @@ use std::process::{ExitCode, Stdio};
 
 use bebox_abi::{Cartridge, CartridgeOp};
 use bebox_core::config::{
-    FsSource, ProjectSource, compile_project, format_plan_warning, pack_cartridge, render_sql_plan,
+    EnvFile, FsSource, ProjectSource, compile_project, compile_project_symbolic,
+    format_plan_warning, load_dev_env, pack_cartridge, render_sql_plan,
 };
 use bebox_core::{BuildOptimizers, generate_container_image, generate_native_crate};
 use bebox_runtime::wasm::{WasmHandlerConfig, precompile_wasm};
@@ -39,8 +40,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Validate `bebox.toml` (routes, auth, schemas, admin, cluster, and embedded dimedb schema).
-    Check,
-    /// Print the unified security & database plan.
+    Check {
+        /// Validate symbolically without requiring runtime `{env.VAR}` secrets to be set (for CI).
+        #[arg(long)]
+        symbolic: bool,
+    },
+    /// Print the unified security & database plan (compiles symbolically without requiring runtime secrets).
     Plan,
     /// Run the single-binary backend server (HTTP/HTTPS/HTTP3 + SSE streams + embedded dimedb + optional TCP Raft cluster).
     Serve {
@@ -49,7 +54,8 @@ enum Command {
         listen: Option<String>,
     },
     /// Run in live-reload dev mode: watches `bebox.toml` and handlers, hot-swapping Cartridges
-    /// on save without restarting `dimedb` or dropping SSE streams.
+    /// on save without restarting `dimedb` or dropping SSE streams. Automatically loads `.env`
+    /// from the project directory if present (unless `--no-env-file` is passed).
     Dev {
         /// Override `[server].listen`.
         #[arg(long)]
@@ -57,6 +63,13 @@ enum Command {
         /// File watch poll interval in milliseconds.
         #[arg(long, default_value_t = 150)]
         interval_ms: u64,
+        /// Load environment variables from this `.env` file (default: `.env` in the project
+        /// directory if present). Real process environment variables always take precedence.
+        #[arg(long, conflicts_with = "no_env_file")]
+        env_file: Option<PathBuf>,
+        /// Do not auto-load `.env` from the project directory.
+        #[arg(long)]
+        no_env_file: bool,
     },
     /// Build a slim standalone native binary (`--target native`) or a cloud-ready container
     /// `Dockerfile` (`--target image` for Railway, Fly.io, Render, Cloudflare Containers, Docker).
@@ -218,7 +231,11 @@ async fn main() -> ExitCode {
     let source = FsSource::new(&cli.dir);
 
     match cli.command {
-        Command::Check => match compile_project(&source, &cli.config) {
+        Command::Check { symbolic } => match if symbolic {
+            compile_project_symbolic(&source, &cli.config)
+        } else {
+            compile_project(&source, &cli.config)
+        } {
             Ok(compiled) => {
                 let sql_summary = match (&compiled.sql_config, &compiled.sql_catalog) {
                     (Some(scfg), Some(cat)) => {
@@ -274,7 +291,7 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Plan => match compile_project(&source, &cli.config) {
+        Command::Plan => match compile_project_symbolic(&source, &cli.config) {
             Ok(compiled) => {
                 let plan = unsworn_core::plan::Plan::of(&compiled.unsworn_project);
                 println!(
@@ -402,12 +419,34 @@ async fn main() -> ExitCode {
         Command::Dev {
             listen,
             interval_ms,
+            env_file,
+            no_env_file,
         } => {
+            let env_spec = if no_env_file {
+                EnvFile::None
+            } else if let Some(path) = env_file {
+                EnvFile::Path(path)
+            } else {
+                EnvFile::Default
+            };
+            let dev_env = match load_dev_env(&cli.dir, &env_spec) {
+                Ok((loaded_path, vars)) => {
+                    if let Some(p) = loaded_path {
+                        eprintln!("loaded {} dev env var(s) from {}", vars.len(), p.display());
+                    }
+                    vars
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let dev_source = FsSource::new(&cli.dir).with_env_fallback(dev_env);
             if let Err(e) = open_and_serve(
-                &source,
+                &dev_source,
                 &cli.config,
                 listen,
-                Some((cli.dir.as_path(), interval_ms)),
+                Some((cli.dir.as_path(), interval_ms, env_spec)),
             )
             .await
             {

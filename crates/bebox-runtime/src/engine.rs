@@ -3,7 +3,7 @@
 //! QuickJS-NG, Tier 2 native Rust, and hot-swappable versioned [`CartridgeSlot`]s
 //! inside one live stateful binary.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -820,6 +820,7 @@ pub struct BeboxEngine {
     gen_write_lock: Mutex<()>,
     keys: Arc<KeyCache>,
     project_root: Option<PathBuf>,
+    dev_env: ArcSwap<HashMap<String, String>>,
     startup_admin: AdminConfig,
     startup_workers: BTreeMap<String, WorkerConfig>,
     inflight_idem: Mutex<HashSet<String>>,
@@ -1091,12 +1092,13 @@ impl BeboxEngine {
         .into_iter()
         .collect();
 
+        let initial_dev_env = source.env_fallback_map();
         for (ver, bytes) in persisted_list {
             if skip_persisted.contains(&ver) {
                 continue;
             }
             if let Ok(cart) = Cartridge::from_bytes(&bytes) {
-                let src = CartridgeSource::new(&cart);
+                let src = CartridgeSource::new(&cart).with_env_fallback(initial_dev_env.clone());
                 if let Ok(slot) = CartridgeSlot::build_from_source(
                     &src,
                     "bebox.toml",
@@ -1142,6 +1144,7 @@ impl BeboxEngine {
             gen_write_lock: Mutex::new(()),
             keys,
             project_root,
+            dev_env: ArcSwap::from_pointee(initial_dev_env),
             startup_admin,
             startup_workers,
             inflight_idem: Mutex::new(HashSet::new()),
@@ -1555,6 +1558,11 @@ impl BeboxEngine {
         Ok(())
     }
 
+    /// Replaces the live dev `.env` fallback map used when compiling hot-swapped Cartridges.
+    pub fn set_dev_env(&self, env: HashMap<String, String>) {
+        self.dev_env.store(Arc::new(env));
+    }
+
     /// Validates a [`CartridgeOp`] against `startup_workers` (`BBX-03`),
     /// `unsworn plan --diff`, and `rodedb::diff_catalogs` BEFORE committing
     /// or proposing it to Raft.
@@ -1566,7 +1574,8 @@ impl BeboxEngine {
         let current_sql_cat = current_compiled.sql_catalog.as_ref();
         match op {
             CartridgeOp::Deploy(cartridge) | CartridgeOp::Stage(cartridge) => {
-                let src = CartridgeSource::new(cartridge);
+                let src = CartridgeSource::new(cartridge)
+                    .with_env_fallback(self.dev_env.load().as_ref().clone());
                 let compiled = compile_project(&src, "bebox.toml")?;
                 if !self.startup_admin.allow_dynamic_workers
                     && compiled.workers != self.startup_workers
@@ -1792,7 +1801,8 @@ impl BeboxEngine {
         cartridge: &Cartridge,
         raft_index: u64,
     ) -> Result<Arc<CartridgeSlot>, String> {
-        let src = CartridgeSource::new(cartridge);
+        let src =
+            CartridgeSource::new(cartridge).with_env_fallback(self.dev_env.load().as_ref().clone());
         CartridgeSlot::build_from_source(
             &src,
             "bebox.toml",

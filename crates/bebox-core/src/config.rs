@@ -719,6 +719,10 @@ pub trait ProjectSource {
     fn exists(&self, path: &str) -> bool;
     fn list(&self, dir: &str) -> Result<Vec<String>, String>;
     fn env(&self, key: &str) -> Option<String>;
+    /// Optional fallback environment map loaded from a dev `.env` file (process env still wins).
+    fn env_fallback_map(&self) -> HashMap<String, String> {
+        HashMap::new()
+    }
     /// Optional real filesystem root (present for [`FsSource`]; `None` for in-memory or Cartridge sources).
     fn fs_root(&self) -> Option<&std::path::Path> {
         None
@@ -726,6 +730,159 @@ pub trait ProjectSource {
     /// True only for static `boxc`-embedded `CartridgeSource`s compiled into the binary itself.
     fn allows_embedded_aot(&self) -> bool {
         false
+    }
+}
+
+/// Which `.env` file (if any) `bebox dev` loads as fallback environment variables.
+/// Real process environment variables always take precedence.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum EnvFile {
+    /// Do not load any `.env` file (`bebox serve`, or `bebox dev --no-env-file`).
+    #[default]
+    None,
+    /// Load `<root>/.env` if present; silently ignore if absent.
+    Default,
+    /// Load an explicit path (relative to `<root>` or absolute); error if missing.
+    Path(std::path::PathBuf),
+}
+
+impl EnvFile {
+    pub fn resolve_path(&self, root: &std::path::Path) -> Option<std::path::PathBuf> {
+        match self {
+            EnvFile::None => None,
+            EnvFile::Default => Some(root.join(".env")),
+            EnvFile::Path(p) => {
+                if p.is_absolute() {
+                    Some(p.clone())
+                } else {
+                    Some(root.join(p))
+                }
+            }
+        }
+    }
+}
+
+/// Loads variables from a `.env` file according to `spec`.
+/// Returns `(loaded_path, vars)` when a file was read, or `(None, empty)` when
+/// skipped or when `EnvFile::Default` does not exist.
+pub fn load_dev_env(
+    root: &std::path::Path,
+    spec: &EnvFile,
+) -> Result<(Option<std::path::PathBuf>, HashMap<String, String>), String> {
+    let Some(path) = spec.resolve_path(root) else {
+        return Ok((None, HashMap::new()));
+    };
+    if matches!(spec, EnvFile::Default) && !path.exists() {
+        return Ok((None, HashMap::new()));
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("could not read env file `{}`: {e}", path.display()))?;
+    let vars =
+        parse_dotenv(&text).map_err(|e| format!("invalid env file `{}`: {e}", path.display()))?;
+    Ok((Some(path), vars))
+}
+
+/// Parses `.env` format (`KEY=VALUE`, optional `export ` prefix, single/double
+/// quotes, `#` comments). Later lines override earlier lines in the same file.
+pub fn parse_dotenv(text: &str) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export ")
+            .or_else(|| line.strip_prefix("export\t"))
+            .map(str::trim_start)
+            .unwrap_or(line);
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            return Err(format!("line {line_no}: expected KEY=VALUE"));
+        };
+        let key = raw_key.trim();
+        if key.is_empty()
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || key.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return Err(format!("line {line_no}: invalid variable name `{key}`"));
+        }
+        let val = parse_dotenv_value(raw_val.trim_start(), line_no)?;
+        out.insert(key.to_string(), val);
+    }
+    Ok(out)
+}
+
+fn parse_dotenv_value(raw: &str, line_no: usize) -> Result<String, String> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {
+                        return Err(format!(
+                            "line {line_no}: unterminated escape in double-quoted value"
+                        ));
+                    }
+                },
+                other => out.push(other),
+            }
+        }
+        if !closed {
+            return Err(format!("line {line_no}: unterminated double-quoted value"));
+        }
+        let trailing = chars.as_str().trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return Err(format!(
+                "line {line_no}: unexpected text after closing quote: `{trailing}`"
+            ));
+        }
+        return Ok(out);
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let Some((inner, after)) = rest.split_once('\'') else {
+            return Err(format!("line {line_no}: unterminated single-quoted value"));
+        };
+        let trailing = after.trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return Err(format!(
+                "line {line_no}: unexpected text after closing quote: `{trailing}`"
+            ));
+        }
+        return Ok(inner.to_string());
+    }
+    let mut end = raw.len();
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            end = i;
+            break;
+        }
+    }
+    Ok(raw[..end].trim_end().to_string())
+}
+
+/// Splits the body of `{env.<inner>}` into `(name, optional_default)` on the
+/// first `:-` separator (e.g. `PORT:-8080` -> `("PORT", Some("8080"))`).
+pub fn parse_env_expr(inner: &str) -> (&str, Option<&str>) {
+    match inner.split_once(":-") {
+        Some((name, default)) => (name.trim(), Some(default)),
+        None => (inner.trim(), None),
     }
 }
 
@@ -803,6 +960,7 @@ pub struct CartridgeSource<'a> {
     cartridge: &'a Cartridge,
     config_file: String,
     env: HashMap<String, String>,
+    env_fallback: HashMap<String, String>,
     allow_embedded_aot: bool,
 }
 
@@ -812,6 +970,7 @@ impl<'a> CartridgeSource<'a> {
             cartridge,
             config_file: "bebox.toml".to_string(),
             env: HashMap::new(),
+            env_fallback: HashMap::new(),
             allow_embedded_aot: false,
         }
     }
@@ -824,12 +983,18 @@ impl<'a> CartridgeSource<'a> {
             cartridge,
             config_file: "bebox.toml".to_string(),
             env: HashMap::new(),
+            env_fallback: HashMap::new(),
             allow_embedded_aot: true,
         }
     }
 
     pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
         self.env = env;
+        self
+    }
+
+    pub fn with_env_fallback(mut self, env_fallback: HashMap<String, String>) -> Self {
+        self.env_fallback = env_fallback;
         self
     }
 }
@@ -903,6 +1068,11 @@ impl ProjectSource for CartridgeSource<'_> {
             .get(key)
             .cloned()
             .or_else(|| std::env::var(key).ok())
+            .or_else(|| self.env_fallback.get(key).cloned())
+    }
+
+    fn env_fallback_map(&self) -> HashMap<String, String> {
+        self.env_fallback.clone()
     }
 
     fn allows_embedded_aot(&self) -> bool {
@@ -1020,11 +1190,22 @@ pub fn pack_cartridge(
 /// Filesystem-backed [`ProjectSource`] rooted at a project directory.
 pub struct FsSource {
     root: std::path::PathBuf,
+    env_fallback: HashMap<String, String>,
 }
 
 impl FsSource {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            env_fallback: HashMap::new(),
+        }
+    }
+
+    /// Attaches fallback environment variables (e.g. loaded from a dev `.env` file).
+    /// Real process environment variables always take precedence.
+    pub fn with_env_fallback(mut self, env_fallback: HashMap<String, String>) -> Self {
+        self.env_fallback = env_fallback;
+        self
     }
 
     /// Resolves a project-relative path inside `self.root`, rejecting `..`, root prefixes,
@@ -1090,7 +1271,13 @@ impl ProjectSource for FsSource {
     }
 
     fn env(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok()
+        std::env::var(key)
+            .ok()
+            .or_else(|| self.env_fallback.get(key).cloned())
+    }
+
+    fn env_fallback_map(&self) -> HashMap<String, String> {
+        self.env_fallback.clone()
     }
 
     fn fs_root(&self) -> Option<&std::path::Path> {
@@ -1190,6 +1377,10 @@ fn compile_project_inner(
     let mut table: toml::Table =
         toml::from_str(&raw_src).map_err(|e| format!("invalid TOML in `{config_file}`: {e}"))?;
 
+    // Reject `{env.*}` placed in unsupported `bebox`-native fields instead of
+    // silently treating them as literal strings.
+    validate_bebox_native_env_usage(&table)?;
+
     // 1. Extract `[app]`
     let app: AppConfig = match table.remove("app") {
         Some(v) => v
@@ -1206,9 +1397,10 @@ fn compile_project_inner(
     #[cfg(feature = "sql")]
     let (sql_config, sql_schema_sql, sql_catalog, sql_queries) = match table.remove("sql") {
         Some(v) => {
-            let cfg: SqlConfig = v
+            let mut cfg: SqlConfig = v
                 .try_into()
                 .map_err(|e| format!("invalid `[sql]` section: {e}"))?;
+            cfg.dir = resolve_env_template(source, &cfg.dir, symbolic)?;
             let schema_sql = if let Some(ref sql) = cfg.schema_sql {
                 Some(sql.clone())
             } else if let Some(ref path) = cfg.schema {
@@ -1331,6 +1523,17 @@ fn compile_project_inner(
         None => None,
     };
     if let Some(ref mut c) = cluster {
+        c.listen = resolve_env_template(source, &c.listen, symbolic)?;
+        if let Some(ref sl) = c.state_listen {
+            c.state_listen = Some(resolve_env_template(source, sl, symbolic)?);
+        }
+        for peer in &mut c.peers {
+            peer.addr = resolve_env_template(source, &peer.addr, symbolic)?;
+            if let Some(ref sa) = peer.state_addr {
+                peer.state_addr = Some(resolve_env_template(source, sa, symbolic)?);
+            }
+            peer.url = resolve_env_template(source, &peer.url, symbolic)?;
+        }
         if let Some(ref tok) = c.auth_token {
             let resolved = resolve_env_template(source, tok, symbolic)?;
             if !symbolic && resolved.trim().is_empty() {
@@ -1341,7 +1544,8 @@ fn compile_project_inner(
             }
             c.auth_token = Some(resolved);
         }
-        if !is_loopback_addr(&c.listen)
+        if (!symbolic || !c.listen.contains("__BEBOX_ENV_"))
+            && !is_loopback_addr(&c.listen)
             && c.auth_token
                 .as_deref()
                 .map(str::trim)
@@ -1354,7 +1558,8 @@ fn compile_project_inner(
             ));
         }
         let state_listen = c.effective_state_listen();
-        if !is_loopback_addr(&state_listen)
+        if (!symbolic || !state_listen.contains("__BEBOX_ENV_"))
+            && !is_loopback_addr(&state_listen)
             && c.auth_token
                 .as_deref()
                 .map(str::trim)
@@ -1452,6 +1657,11 @@ fn compile_project_inner(
         if let Some(ref v) = b.endpoint {
             b.endpoint = Some(resolve_env_template(source, v, symbolic)?);
         }
+        b.bucket = resolve_env_template(source, &b.bucket, symbolic)?;
+        b.region = resolve_env_template(source, &b.region, symbolic)?;
+        if let Some(ref v) = b.prefix {
+            b.prefix = Some(resolve_env_template(source, v, symbolic)?);
+        }
         if let Some(ref v) = b.access_key_id {
             b.access_key_id = Some(resolve_env_template(source, v, symbolic)?);
         }
@@ -1467,7 +1677,10 @@ fn compile_project_inner(
         if b.enabled {
             let _ = b.wal_interval_ms()?;
             let _ = b.snapshot_interval_ms()?;
-            if !b.is_local_file_store() && b.bucket.trim().is_empty() {
+            if !b.is_local_file_store()
+                && (!symbolic || !b.bucket.contains("__BEBOX_ENV_"))
+                && b.bucket.trim().is_empty()
+            {
                 return Err("`[backup].bucket` cannot be empty".to_string());
             }
             if !b.is_local_file_store()
@@ -1490,6 +1703,12 @@ fn compile_project_inner(
         None => BTreeMap::new(),
     };
     for w in workers.values_mut() {
+        if let Some(ref url) = w.url {
+            w.url = Some(resolve_env_template(source, url, symbolic)?);
+        }
+        if let Some(ref cwd) = w.cwd {
+            w.cwd = Some(resolve_env_template(source, cwd, symbolic)?);
+        }
         let mut resolved_env = BTreeMap::new();
         for (k, v) in &w.env {
             resolved_env.insert(k.clone(), resolve_env_template(source, v, symbolic)?);
@@ -1505,9 +1724,11 @@ fn compile_project_inner(
                     .as_table()
                     .ok_or_else(|| "`[state]` must be a TOML table".to_string())?
                     .clone();
-                let state_cfg: StateConfig = TomlValue::Table(state_table.clone())
-                    .try_into()
-                    .map_err(|e| format!("invalid `[state]` config: {e}"))?;
+                let mut state_cfg: StateConfig =
+                    TomlValue::Table(state_table.clone())
+                        .try_into()
+                        .map_err(|e| format!("invalid `[state]` config: {e}"))?;
+                state_cfg.dir = resolve_env_template(source, &state_cfg.dir, symbolic)?;
 
                 let schema_toml = if let Some(schema_path) = &state_cfg.schema {
                     source.read_text(schema_path).ok_or_else(|| {
@@ -2157,18 +2378,120 @@ fn resolve_env_template(
             out.push_str(&rest[start..]);
             return Ok(out);
         };
-        let key = &after[..end];
-        match source.env(key) {
-            Some(val) => out.push_str(&val),
-            None if symbolic => {
+        let (key, default) = parse_env_expr(&after[..end]);
+        if key.is_empty() {
+            return Err(
+                "empty environment variable name in `{env.*}` (use `{env.VAR}` or `{env.VAR:-default}`)"
+                    .to_string(),
+            );
+        }
+        match (source.env(key), default) {
+            (Some(val), Some(def)) if val.is_empty() => {
+                if symbolic {
+                    out.push_str(&format!("__BEBOX_ENV_{key}__"));
+                } else {
+                    out.push_str(def);
+                }
+            }
+            (Some(val), _) => out.push_str(&val),
+            (None, _) if symbolic => {
                 out.push_str(&format!("__BEBOX_ENV_{key}__"));
             }
-            None => return Err(format!("missing required environment variable `{key}`")),
+            (None, Some(def)) => out.push_str(def),
+            (None, None) => {
+                return Err(format!(
+                    "missing required environment variable `{key}` (set `{key}` or provide a default with `{{env.{key}:-default}}`)"
+                ));
+            }
         }
         rest = &after[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn is_allowed_bebox_env_path(path: &str) -> bool {
+    matches!(
+        path,
+        "state.dir"
+            | "sql.dir"
+            | "admin.token"
+            | "admin.listen"
+            | "cluster.listen"
+            | "cluster.state_listen"
+            | "cluster.auth_token"
+            | "cluster.peers[].addr"
+            | "cluster.peers[].state_addr"
+            | "cluster.peers[].url"
+            | "tls.cert"
+            | "tls.key"
+            | "tls.domains[]"
+            | "tls.acme_email"
+            | "tls.acme_directory"
+            | "tls.cache_dir"
+            | "tls.http_listen"
+            | "backup.endpoint"
+            | "backup.bucket"
+            | "backup.region"
+            | "backup.prefix"
+            | "backup.access_key_id"
+            | "backup.secret_access_key"
+            | "backup.session_token"
+            | "backup.encryption_key"
+    ) || (path.starts_with("workers.")
+        && (path.ends_with(".url") || path.ends_with(".cwd") || path.contains(".env.")))
+}
+
+fn check_toml_env_recursive(
+    val: &TomlValue,
+    norm_path: &str,
+    display_path: &str,
+) -> Result<(), String> {
+    match val {
+        TomlValue::String(s) => {
+            if s.contains("{env.") && !is_allowed_bebox_env_path(norm_path) {
+                return Err(format!(
+                    "`{display_path}` does not support `{{env.*}}` substitution; use a literal value here"
+                ));
+            }
+        }
+        TomlValue::Array(arr) => {
+            let next_norm = format!("{norm_path}[]");
+            for (i, item) in arr.iter().enumerate() {
+                check_toml_env_recursive(item, &next_norm, &format!("{display_path}[{i}]"))?;
+            }
+        }
+        TomlValue::Table(tbl) => {
+            for (k, v) in tbl {
+                let next_norm = if norm_path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{norm_path}.{k}")
+                };
+                let next_display = if display_path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{display_path}.{k}")
+                };
+                check_toml_env_recursive(v, &next_norm, &next_display)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_bebox_native_env_usage(table: &toml::Table) -> Result<(), String> {
+    const NATIVE_SECTIONS: &[&str] = &[
+        "app", "state", "sql", "stream", "job", "cron", "workflow", "admin", "cluster", "tls",
+        "backup", "workers",
+    ];
+    for &sec in NATIVE_SECTIONS {
+        if let Some(val) = table.get(sec) {
+            check_toml_env_recursive(val, sec, sec)?;
+        }
+    }
+    Ok(())
 }
 
 fn is_loopback_addr(addr: &str) -> bool {
@@ -2412,4 +2735,157 @@ fn validate_static_route_dirs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_default_syntax_and_expanded_bebox_allowlist() {
+        let cfg = r#"
+[app]
+name = "env-test"
+
+[state]
+dir = "{env.STATE_DIR:-data/custom-state}"
+preset = "ledger"
+
+[sql]
+dir = "{env.SQL_DIR:-data/custom-sql}"
+
+[admin]
+token = "{env.ADMIN_TOK:-dev-admin-secret}"
+listen = "{env.ADMIN_LISTEN:-127.0.0.1:9099}"
+
+[cluster]
+node_id = 1
+listen = "{env.CLUSTER_LISTEN:-127.0.0.1:9101}"
+state_listen = "{env.CLUSTER_STATE_LISTEN:-127.0.0.1:10101}"
+auth_token = "{env.CLUSTER_TOK:-dev-cluster-tok}"
+
+[[cluster.peers]]
+id = 1
+addr = "{env.PEER1_ADDR:-127.0.0.1:9101}"
+state_addr = "{env.PEER1_STATE_ADDR:-127.0.0.1:10101}"
+url = "{env.PEER1_URL:-http://127.0.0.1:8080}"
+
+[backup]
+enabled = true
+endpoint = "{env.S3_ENDPOINT:-https://r2.example.com}"
+bucket = "{env.S3_BUCKET:-dev-bucket}"
+region = "{env.S3_REGION:-auto}"
+prefix = "{env.S3_PREFIX:-staging/app}"
+access_key_id = "{env.S3_KEY:-ak}"
+secret_access_key = "{env.S3_SECRET:-sk}"
+
+[workers.py]
+command = ["python3", "worker.py"]
+extensions = [".py"]
+cwd = "{env.WORKER_CWD:-.}"
+url = "{env.WORKER_URL:-http://127.0.0.1:4000}"
+env = { MODEL = "{env.MODEL_NAME:-default-model}" }
+
+[[route]]
+path = "/ping"
+method = "GET"
+respond = { status = 200, text = "ok" }
+"#;
+        // Defaults apply when env vars are unset or empty.
+        let src = MemorySource::default()
+            .with_text("bebox.toml", cfg)
+            .with_env("S3_BUCKET", "")
+            .with_env("S3_REGION", "us-east-1");
+        let compiled = compile_project(&src, "bebox.toml").expect("compile with defaults");
+        assert_eq!(
+            compiled.state_config.as_ref().unwrap().dir,
+            "data/custom-state"
+        );
+        assert_eq!(compiled.sql_config.as_ref().unwrap().dir, "data/custom-sql");
+        assert_eq!(compiled.admin.token.as_deref(), Some("dev-admin-secret"));
+        assert_eq!(compiled.admin.listen.as_deref(), Some("127.0.0.1:9099"));
+        let cl = compiled.cluster.as_ref().unwrap();
+        assert_eq!(cl.listen, "127.0.0.1:9101");
+        assert_eq!(cl.state_listen.as_deref(), Some("127.0.0.1:10101"));
+        assert_eq!(cl.peers[0].addr, "127.0.0.1:9101");
+        assert_eq!(cl.peers[0].state_addr.as_deref(), Some("127.0.0.1:10101"));
+        assert_eq!(cl.peers[0].url, "http://127.0.0.1:8080");
+        let bk = compiled.backup.as_ref().unwrap();
+        assert_eq!(bk.bucket, "dev-bucket");
+        assert_eq!(bk.region, "us-east-1");
+        assert_eq!(bk.prefix.as_deref(), Some("staging/app"));
+        let w = &compiled.workers["py"];
+        assert_eq!(w.cwd.as_deref(), Some("."));
+        assert_eq!(w.url.as_deref(), Some("http://127.0.0.1:4000"));
+        assert_eq!(
+            w.env.get("MODEL").map(String::as_str),
+            Some("default-model")
+        );
+
+        // Symbolic compilation also succeeds with no env vars set.
+        let sym = compile_project_symbolic(
+            &MemorySource::default().with_text("bebox.toml", cfg),
+            "bebox.toml",
+        )
+        .expect("symbolic compile");
+        assert!(sym.backup.is_some());
+    }
+
+    #[test]
+    fn env_rejected_in_unsupported_bebox_native_fields() {
+        let cases = [
+            (
+                "[app]\nname = \"{env.APP_NAME}\"\n[[route]]\npath = \"/\"\nmethod = \"GET\"\nrespond = { status = 200, text = \"ok\" }\n",
+                "app.name",
+            ),
+            (
+                "[workers.py]\ncommand = [\"{env.PY_BIN}\", \"w.py\"]\nextensions = [\".py\"]\n[[route]]\npath = \"/\"\nmethod = \"GET\"\nrespond = { status = 200, text = \"ok\" }\n",
+                "workers.py.command[0]",
+            ),
+            (
+                "[backup]\nendpoint = \"file:///tmp/b\"\nwal_interval = \"{env.WAL_INT}\"\n[[route]]\npath = \"/\"\nmethod = \"GET\"\nrespond = { status = 200, text = \"ok\" }\n",
+                "backup.wal_interval",
+            ),
+        ];
+        for (toml_str, expected_path) in cases {
+            let src = MemorySource::default().with_text("bebox.toml", toml_str);
+            let err = compile_project(&src, "bebox.toml")
+                .err()
+                .expect("must fail");
+            assert!(
+                err.contains(expected_path) && err.contains("does not support `{env.*}`"),
+                "unexpected error for {expected_path}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_dotenv() {
+        let parsed = parse_dotenv(
+            r#"
+# comment
+FOO=bar
+export BAZ="line1\nline2" # trailing
+SINGLE='raw \n value'
+URL=https://example.com#hash
+INLINE=abc # comment
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(parsed.get("BAZ").map(String::as_str), Some("line1\nline2"));
+        assert_eq!(
+            parsed.get("SINGLE").map(String::as_str),
+            Some(r"raw \n value")
+        );
+        assert_eq!(
+            parsed.get("URL").map(String::as_str),
+            Some("https://example.com#hash")
+        );
+        assert_eq!(parsed.get("INLINE").map(String::as_str), Some("abc"));
+
+        assert!(parse_dotenv("BADLINE").is_err());
+        assert!(parse_dotenv("9BAD=1").is_err());
+        assert!(parse_dotenv("UNCLOSED=\"abc").is_err());
+    }
 }

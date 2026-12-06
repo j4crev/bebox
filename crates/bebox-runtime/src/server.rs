@@ -404,7 +404,7 @@ pub async fn open_and_serve(
     source: &dyn ProjectSource,
     config_file: &str,
     listen_override: Option<String>,
-    dev_watch: Option<(&Path, u64)>,
+    dev_watch: Option<(&Path, u64, bebox_core::EnvFile)>,
 ) -> Result<(), String> {
     let outbound = Arc::new(HyperOutbound::new(tokio::runtime::Handle::current()));
     let client = outbound.client().clone();
@@ -463,13 +463,13 @@ pub async fn open_and_serve(
         (eng, None)
     };
 
-    let _dev_stop = dev_watch.map(|(dir, interval_ms)| {
+    let _dev_stop = dev_watch.map(|(dir, interval_ms, env_file)| {
         tracing::info!(
             dir = %dir.display(),
             interval_ms,
             "bebox dev live reload enabled (Cartridge hot-swap on save)"
         );
-        DevReloader::new(dir, config_file, Arc::clone(&engine))
+        DevReloader::with_env_file(dir, config_file, env_file, Arc::clone(&engine))
             .spawn(Duration::from_millis(interval_ms.max(50)))
     });
 

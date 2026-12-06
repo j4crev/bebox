@@ -43,7 +43,7 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
 
 ## Conventions
 
-- **Environment variables (`{env.VAR}`):** Supported in designated string fields (see [Environment Variables (`{env.VAR}`)](#environment-variables-envvar) below). Variables are read from the process environment—`.env` files are not auto-loaded.
+- **Environment variables (`{env.VAR}`):** Supported in designated string fields with optional defaults (`{env.VAR:-default}`; see [Environment Variables (`{env.VAR}`)](#environment-variables-envvar) below). `bebox dev` auto-loads `.env` when present; production commands read from the process environment only.
 - **Relative paths:** Paths like `[state].dir`, `[sql].dir`, `[tls].cache_dir`, handler files, and `[workers.*].cwd` resolve relative to the directory containing `bebox.toml` (so `cd my-app && bebox dev` and `bebox -C my-app dev` behave identically). Absolute paths are used as-is.
 - **Durations:** Strings such as `"500ms"`, `"5s"`, `"1m"`, `"1h"`, `"1d"`.
 - **Byte sizes:** 1024-based strings such as `"256KB"`, `"1MB"`, `"10MB"`.
@@ -53,41 +53,44 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
 
 ## Environment Variables (`{env.VAR}`)
 
-`bebox.toml` supports substituting environment variables with `{env.VAR}` syntax (not `$VAR` or `${VAR}`). Substitution runs after TOML parsing on the supported string fields below; referencing an unset variable fails config validation.
+`bebox.toml` supports substituting environment variables with `{env.VAR}` (required) or `{env.VAR:-default}` (falls back to `default` when `VAR` is unset or empty). Substitution runs after TOML parsing on the supported string fields below; referencing an unset variable without `:-default` fails config validation.
 
 ### Supported fields
 
-| Section | Fields that expand `{env.VAR}` |
+| Section | Fields that expand `{env.VAR}` / `{env.VAR:-default}` |
 | :--- | :--- |
 | `[admin]` | `token`, `listen` |
-| `[cluster]` | `auth_token` |
+| `[cluster]` | `listen`, `state_listen`, `auth_token`, `peers[].addr`, `peers[].state_addr`, `peers[].url` |
 | `[tls]` | `cert`, `key`, `domains`, `acme_email`, `acme_directory`, `cache_dir`, `http_listen` |
-| `[backup]` | `endpoint`, `access_key_id`, `secret_access_key`, `session_token`, `encryption_key` |
-| `[workers.<name>]` | `env.*` values |
-| `[auth.<name>]` | JWT: `url`/`jwks_url`, `secret`, `issuer`, `audience`<br>API key: `keys`, `url`, `headers.*`<br>Webhook: `secret` |
+| `[backup]` | `endpoint`, `bucket`, `region`, `prefix`, `access_key_id`, `secret_access_key`, `session_token`, `encryption_key` |
+| `[state]` & `[sql]` | `dir` |
+| `[workers.<name>]` | `url`, `cwd`, `env.*` values |
+| `[server]` *(via `unsworn`)* | `listen`, `admin_listen`, `trusted_proxies` |
+| `[auth.<name>]` | JWT: `url`/`jwks_url`, `secret`, `public_key`, `issuer`, `audience`, `protected_resource.*`<br>API key: `keys`, `url`, `headers.*`<br>Webhook: `secret` |
 | `[outbound.<name>]` | `url`, `headers.*` |
-| `[store]` | `url`, `token` |
-| `[[route]]` & `[mcp]` | `proxy` / `proxy.upstreams` |
+| `[store]` & `[telemetry]` | `[store]` `url`, `token`, `prefix`; `[telemetry]` `service_name` |
+| `[defaults]`, `[policies.*]`, `[[route]]`, `[mcp]` | `cors.origins`, `origin.allow`, `ip.allow`/`deny`, `response_headers.set`, `proxy`/`proxy.upstreams`, `host`, `redirect.to`, `respond.text`/`headers`, `static.dir` |
 
-> **Limitations:** There is no default-value fallback syntax (like `${VAR:-default}`), and non-string fields (integers, booleans, durations) cannot use `{env.VAR}`. In any string field **not** listed above—such as `[server].listen`, `[state].dir`, `[sql].dir`, `[backup].bucket`/`region`/`prefix`, `[cluster].listen`/`peers`, `[workers.*].url`/`cwd`, `cors.origins`, `origin.allow`, `ip`, or `response_headers`—`{env.VAR}` is left as a literal string rather than expanded.
+> **Syntax & validation:** Use `{env.VAR}` or `{env.VAR:-default}` (not `$VAR` or `${VAR}`). Non-string fields (integers, booleans, durations) cannot use `{env.*}`, and placing `{env.*}` in an unsupported string field fails config validation rather than silently treating it as a literal.
 
-### Supplying variables (`.env` files are not auto-loaded)
+### Supplying variables (`.env` in `dev` vs. production)
 
-`bebox` reads variables from the process environment (`std::env::var`). It does **not** automatically load `.env` files, and excludes `.env` / `.env.*` from Docker images, `.cartridge` bundles, and static routes.
+In production (`bebox serve`, containers, and cloud deploys), `bebox` reads variables from the process environment (`std::env::var`) and never loads `.env` files (and excludes `.env` / `.env.*` from Docker images, `.cartridge` bundles, and static routes).
 
-- **Local development:** Export variables in your shell, pass them inline, or source a local `.env` file before running `bebox`:
+- **Local development (`bebox dev`):** Automatically loads `.env` from the project directory when present and hot-reloads when `.env` changes. Real process environment variables always take precedence over `.env`. Pass `--env-file <path>` to load a custom file, or `--no-env-file` to disable `.env` loading.
+- **Shell / `serve` / `check`:** Export variables in your shell, pass them inline, or source a local `.env` file before running `bebox`:
 
   ```bash
   # Inline
-  BEBOX_ADMIN_TOKEN=dev-secret bebox dev
+  BEBOX_ADMIN_TOKEN=dev-secret bebox serve
 
   # From a local .env file (bash/zsh)
   set -a && source .env && set +a
-  bebox dev
+  bebox serve
   ```
 
 - **Containers / VPS / Cloud:** Pass variables at runtime via `docker run --env-file .env ...` (or `-e VAR=...`), systemd `EnvironmentFile=`, or your host's secrets manager (Railway, Fly.io, Render, etc.).
-- **CLI behavior:** `bebox pack` and `bebox build` (`--target image` / `--target native`) compile symbolically and do **not** require runtime `{env.VAR}` secrets on the build machine. `bebox check`, `bebox plan`, `bebox dev`, and `bebox serve` resolve `{env.VAR}` eagerly, so referenced variables must be present in the environment when running them.
+- **CLI behavior:** `bebox plan`, `bebox check --symbolic`, `bebox pack`, and `bebox build` (`--target image` / `--target native`) compile symbolically and do **not** require runtime `{env.VAR}` secrets on the build machine. `bebox check` (without `--symbolic`), `bebox dev`, and `bebox serve` resolve `{env.VAR}` eagerly.
 
 ### Secret isolation & built-in runtime env vars
 
