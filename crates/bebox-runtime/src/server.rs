@@ -28,6 +28,9 @@ use tokio::sync::mpsc;
 #[cfg(feature = "tls")]
 use crate::acme::{AcmeManager, AcmeRenewalOutcome, spawn_background_acme};
 #[cfg(feature = "cluster")]
+use crate::branch::BranchManager;
+use crate::branch::{CreateBranchRequest, decode_base64};
+#[cfg(feature = "cluster")]
 use crate::cluster::BeboxClusterNode;
 use crate::dev::DevReloader;
 use crate::engine::{BeboxEngine, SystemClock, SystemRng};
@@ -893,8 +896,21 @@ async fn serve_one(
         }
     };
 
-    // 5. Transparent follower -> leader HTTP/HTTPS forwarding when clustered.
+    // 5. Transparent follower -> leader / peer HTTP/HTTPS forwarding when clustered,
+    //    plus Ephemeral CoW Branch routing (`X-Bebox-Branch`).
+    #[cfg(feature = "cluster")]
     let mut effective_peer_ip = peer_ip;
+    #[cfg(not(feature = "cluster"))]
+    let effective_peer_ip = peer_ip;
+
+    let branch_hdr = parts
+        .headers
+        .get("x-bebox-branch")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     #[cfg(feature = "cluster")]
     {
         let query_str = parts.uri.query().unwrap_or("");
@@ -918,18 +934,12 @@ async fn serve_one(
             effective_peer_ip = orig_ip;
         }
 
-        let is_mutating = matches!(parts.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-        if is_mutating
-            && verified_forward_ip.is_none()
-            && let Some(cluster) = &state.cluster
-            && cluster.forward_to_leader()
-        {
-            let target_leader = if cluster.state_role().is_some() {
-                cluster.state_leader_url()
-            } else {
-                cluster.leader_url()
-            };
-            if let Some(leader_url) = target_leader {
+        if let Some(ref bid) = branch_hdr {
+            if verified_forward_ip.is_none()
+                && let Some(cluster) = &state.cluster
+                && let Some(owner_id) = BranchManager::parse_owner_node_id(bid)
+                && let Some(peer_url) = cluster.peer_url(owner_id)
+            {
                 let sig = cluster.sign_forward_header(
                     "app",
                     parts.method.as_str(),
@@ -941,7 +951,7 @@ async fn serve_one(
                 );
                 return forward_http_to_leader(
                     &state.client,
-                    &leader_url,
+                    &peer_url,
                     &path,
                     query_str,
                     &parts.method,
@@ -951,6 +961,42 @@ async fn serve_one(
                     collected,
                 )
                 .await;
+            }
+        } else {
+            let is_mutating = matches!(parts.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+            if is_mutating
+                && verified_forward_ip.is_none()
+                && let Some(cluster) = &state.cluster
+                && cluster.forward_to_leader()
+            {
+                let target_leader = if cluster.state_role().is_some() {
+                    cluster.state_leader_url()
+                } else {
+                    cluster.leader_url()
+                };
+                if let Some(leader_url) = target_leader {
+                    let sig = cluster.sign_forward_header(
+                        "app",
+                        parts.method.as_str(),
+                        &path,
+                        query_str,
+                        peer_ip,
+                        Some(&collected),
+                        now_secs,
+                    );
+                    return forward_http_to_leader(
+                        &state.client,
+                        &leader_url,
+                        &path,
+                        query_str,
+                        &parts.method,
+                        &parts.headers,
+                        peer_ip,
+                        sig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
+                        collected,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -962,11 +1008,43 @@ async fn serve_one(
         parts.headers.remove("x-bebox-client-ip");
     }
 
-    let req_bytes = http::Request::from_parts(parts, collected);
-    let handled = state
-        .engine
-        .handle_request_with_tls(req_bytes, effective_peer_ip, is_tls)
-        .await;
+    let handled = if let Some(bid) = branch_hdr {
+        let now_ms = state.engine.clock.now_ms();
+        let Some(branch) = state.engine.branches.get(&bid, now_ms) else {
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": format!("branch `{bid}` not found or expired") }),
+            );
+        };
+        let branch_token_ok = parts
+            .headers
+            .get("x-bebox-branch-token")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|tok| branch.verify_token(tok.trim()));
+        let admin_ok = state
+            .engine
+            .verify_admin_request_on_port(&parts.headers, effective_peer_ip, false)
+            .is_ok();
+        if !branch_token_ok && !admin_ok {
+            return json_resp(
+                StatusCode::UNAUTHORIZED,
+                serde_json::json!({
+                    "error": "branch request requires a valid `X-Bebox-Branch-Token` header or admin credentials"
+                }),
+            );
+        }
+        let req_bytes = http::Request::from_parts(parts, collected);
+        state
+            .engine
+            .handle_request_on_branch(branch, req_bytes, effective_peer_ip, is_tls)
+            .await
+    } else {
+        let req_bytes = http::Request::from_parts(parts, collected);
+        state
+            .engine
+            .handle_request_with_tls(req_bytes, effective_peer_ip, is_tls)
+            .await
+    };
 
     let mut builder = http::Response::builder().status(handled.status);
     let mut has_hsts = false;
@@ -1083,6 +1161,7 @@ async fn serve_admin(
         #[cfg(not(feature = "cluster"))]
         let cluster_info = serde_json::Value::Null;
 
+        let now_ms = state.engine.clock.now_ms();
         return json_resp(
             StatusCode::OK,
             serde_json::json!({
@@ -1092,6 +1171,8 @@ async fn serve_admin(
                 "shadow_version": state.engine.shadow_version(),
                 "loaded_versions": state.engine.loaded_versions(),
                 "pku_hw": state.engine.pku.status().hardware_enabled,
+                "active_branches": state.engine.branches.active_count(now_ms),
+                "branch_overlay_bytes": state.engine.branches.total_overlay_bytes(),
                 "cluster": cluster_info,
             }),
         );
@@ -1115,6 +1196,26 @@ async fn serve_admin(
             );
         }
     };
+
+    // Ephemeral CoW Branches admin endpoints (`/_bebox/branches*`) are node-local so
+    // any cluster node can fork and host isolated branches horizontally. Operations
+    // naming a branch owned by another peer (`n{id}_{hex}`) transparently forward there.
+    if path == "/_bebox/branches" || path.starts_with("/_bebox/branches/") {
+        return serve_branch_admin(
+            &state,
+            &path,
+            &query,
+            &method,
+            &headers_clone,
+            check_ip,
+            #[cfg(feature = "cluster")]
+            verified_forward_ip.is_some(),
+            #[cfg(feature = "cluster")]
+            now_secs,
+            body_bytes,
+        )
+        .await;
+    }
 
     // If clustered and this node is a follower, transparently forward mutating admin calls to leader.
     #[cfg(feature = "cluster")]
@@ -1456,6 +1557,300 @@ async fn serve_admin(
         StatusCode::NOT_FOUND,
         serde_json::json!({ "error": format!("unknown admin endpoint `{path}`") }),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_branch_admin(
+    state: &ServerState,
+    path: &str,
+    query: &str,
+    method: &http::Method,
+    headers: &http::HeaderMap,
+    check_ip: IpAddr,
+    #[cfg(feature = "cluster")] already_forwarded: bool,
+    #[cfg(feature = "cluster")] now_secs: u64,
+    body_bytes: Bytes,
+) -> http::Response<BoxBody> {
+    #[cfg(not(feature = "cluster"))]
+    let _ = (query, check_ip);
+
+    // `POST /_bebox/branches`: create 1 or N ephemeral branches on this node.
+    if path == "/_bebox/branches" && *method == http::Method::POST {
+        let req: CreateBranchRequest = if body_bytes.is_empty() {
+            CreateBranchRequest {
+                count: 1,
+                ..Default::default()
+            }
+        } else {
+            match serde_json::from_slice(&body_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                    );
+                }
+            }
+        };
+
+        // If `from_branch` belongs to another cluster peer, forward creation to that peer.
+        #[cfg(feature = "cluster")]
+        if !already_forwarded
+            && let Some(ref pid) = req.from_branch
+            && let Some(cluster) = &state.cluster
+            && let Some(owner_id) = BranchManager::parse_owner_node_id(pid)
+            && let Some(peer_url) = cluster.peer_url(owner_id)
+        {
+            let sig = cluster.sign_forward_header(
+                "admin",
+                method.as_str(),
+                path,
+                query,
+                check_ip,
+                None,
+                now_secs,
+            );
+            return forward_http_to_leader(
+                &state.client,
+                &peer_url,
+                path,
+                query,
+                method,
+                headers,
+                check_ip,
+                sig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
+                body_bytes,
+            )
+            .await;
+        }
+
+        let eng = Arc::clone(&state.engine);
+        let res = tokio::task::spawn_blocking(move || eng.create_branches(req)).await;
+        return match res {
+            Ok(Ok(branches)) => {
+                if branches.len() == 1 {
+                    json_resp(
+                        StatusCode::CREATED,
+                        serde_json::json!({
+                            "branch": branches[0],
+                            "branches": branches,
+                        }),
+                    )
+                } else {
+                    json_resp(
+                        StatusCode::CREATED,
+                        serde_json::json!({
+                            "count": branches.len(),
+                            "branches": branches,
+                        }),
+                    )
+                }
+            }
+            Ok(Err(e)) => json_resp(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+            Err(e) => json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": e.to_string() }),
+            ),
+        };
+    }
+
+    // `GET /_bebox/branches`: list active branches hosted on this node.
+    if path == "/_bebox/branches" && *method == http::Method::GET {
+        let now_ms = state.engine.clock.now_ms();
+        let branches = state.engine.branches.list(now_ms);
+        let total_overlay_bytes = state.engine.branches.total_overlay_bytes();
+        return json_resp(
+            StatusCode::OK,
+            serde_json::json!({
+                "active": branches.len(),
+                "total_overlay_bytes": total_overlay_bytes,
+                "branches": branches,
+            }),
+        );
+    }
+
+    // Per-branch endpoints: `/_bebox/branches/{id}[/diff|/cartridge|/advance-clock]`
+    let Some(rest) = path.strip_prefix("/_bebox/branches/") else {
+        return json_resp(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("unknown branch endpoint `{path}`") }),
+        );
+    };
+    let (branch_id, sub) = match rest.split_once('/') {
+        Some((id, s)) => (id, Some(s)),
+        None => (rest, None),
+    };
+    if branch_id.is_empty() {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": "missing branch id" }),
+        );
+    }
+
+    // Transparent peer forwarding if this branch lives on another cluster node.
+    #[cfg(feature = "cluster")]
+    if !already_forwarded
+        && let Some(cluster) = &state.cluster
+        && let Some(owner_id) = BranchManager::parse_owner_node_id(branch_id)
+        && let Some(peer_url) = cluster.peer_url(owner_id)
+    {
+        let sig = cluster.sign_forward_header(
+            "admin",
+            method.as_str(),
+            path,
+            query,
+            check_ip,
+            None,
+            now_secs,
+        );
+        return forward_http_to_leader(
+            &state.client,
+            &peer_url,
+            path,
+            query,
+            method,
+            headers,
+            check_ip,
+            sig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
+            body_bytes,
+        )
+        .await;
+    }
+
+    let now_ms = state.engine.clock.now_ms();
+    match (sub, method) {
+        (None, &http::Method::GET) => match state.engine.branches.get(branch_id, now_ms) {
+            Some(br) => json_resp(StatusCode::OK, serde_json::json!(br.summary(false))),
+            None => json_resp(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": format!("branch `{branch_id}` not found or expired") }),
+            ),
+        },
+        (None, &http::Method::DELETE) => match state.engine.branches.remove(branch_id) {
+            Some(_) => json_resp(StatusCode::OK, serde_json::json!({ "deleted": branch_id })),
+            None => json_resp(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": format!("branch `{branch_id}` not found or expired") }),
+            ),
+        },
+        (Some("diff"), &http::Method::GET) => match state.engine.branches.get(branch_id, now_ms) {
+            Some(br) => match br.diff_json() {
+                Ok(diff) => json_resp(StatusCode::OK, diff),
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e }),
+                ),
+            },
+            None => json_resp(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({ "error": format!("branch `{branch_id}` not found or expired") }),
+            ),
+        },
+        (Some("advance-clock"), &http::Method::POST) => {
+            let Some(br) = state.engine.branches.get(branch_id, now_ms) else {
+                return json_resp(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": format!("branch `{branch_id}` not found or expired") }),
+                );
+            };
+            let v: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                    );
+                }
+            };
+            let Some(delta_ms) = v.get("delta_ms").and_then(|x| x.as_i64()) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "missing integer `delta_ms`" }),
+                );
+            };
+            let offset = br.advance_clock(delta_ms);
+            json_resp(
+                StatusCode::OK,
+                serde_json::json!({
+                    "id": branch_id,
+                    "clock_offset_ms": offset,
+                    "now_ms": br.now_ms(state.engine.clock.as_ref()),
+                }),
+            )
+        }
+        (Some("cartridge"), &http::Method::POST) => {
+            let is_json = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(|ct| ct.to_ascii_lowercase().contains("json"))
+                .unwrap_or_else(|| body_bytes.first() == Some(&b'{'));
+            let (raw_cart, files, allow_breaking) = if is_json {
+                #[derive(serde::Deserialize, Default)]
+                struct UpdateCartReq {
+                    #[serde(default)]
+                    cartridge_base64: Option<String>,
+                    #[serde(default)]
+                    files: std::collections::BTreeMap<String, String>,
+                    #[serde(default)]
+                    allow_breaking_ddl: bool,
+                }
+                let parsed: UpdateCartReq = match serde_json::from_slice(&body_bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        );
+                    }
+                };
+                let cart_bytes = match parsed.cartridge_base64 {
+                    Some(b64) => match decode_base64(&b64) {
+                        Ok(b) => Some(b),
+                        Err(e) => {
+                            return json_resp(
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({ "error": e }),
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                (cart_bytes, parsed.files, parsed.allow_breaking_ddl)
+            } else {
+                (
+                    Some(body_bytes.to_vec()),
+                    std::collections::BTreeMap::new(),
+                    false,
+                )
+            };
+
+            let eng = Arc::clone(&state.engine);
+            let bid = branch_id.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                eng.update_branch_cartridge(&bid, raw_cart.as_deref(), &files, allow_breaking)
+            })
+            .await;
+            match res {
+                Ok(Ok(summary)) => json_resp(StatusCode::OK, serde_json::json!(summary)),
+                Ok(Err(e)) => {
+                    let status = if e.contains("not found or expired") {
+                        StatusCode::NOT_FOUND
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    json_resp(status, serde_json::json!({ "error": e }))
+                }
+                Err(e) => json_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
+        _ => json_resp(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": format!("unknown branch endpoint `{method} {path}`") }),
+        ),
+    }
 }
 
 fn execute_cartridge_op(

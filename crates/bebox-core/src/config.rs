@@ -668,12 +668,81 @@ impl BackupConfig {
     }
 }
 
+/// `[branches]` section of `bebox.toml` configuring Ephemeral Copy-on-Write Branches.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BranchesConfig {
+    /// Whether ephemeral CoW branches may be created on this node (default: `true`).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Maximum number of concurrent live branches on this node (default: `128`).
+    #[serde(default = "default_max_active_branches")]
+    pub max_active: usize,
+    /// Default branch TTL in seconds when omitted by the caller (default: `900` = 15m).
+    #[serde(default = "default_branch_ttl_secs")]
+    pub default_ttl_secs: u64,
+    /// Maximum allowed branch TTL in seconds (default: `3600` = 1h).
+    #[serde(default = "default_max_branch_ttl_secs")]
+    pub max_ttl_secs: u64,
+    /// Maximum CoW overlay memory budget per branch in MiB (default: `32` MiB).
+    #[serde(default = "default_branch_max_overlay_mb")]
+    pub max_overlay_mb: usize,
+    /// Maximum aggregate CoW overlay memory across all active branches in MiB (default: `512` MiB).
+    #[serde(default = "default_branch_max_total_overlay_mb")]
+    pub max_total_overlay_mb: usize,
+    /// Whether callers may attach a per-branch candidate `.cartridge` or file patch (default: `true`).
+    #[serde(default = "default_true")]
+    pub allow_candidate_cartridge: bool,
+    /// Default outbound HTTP policy for new branches (`"block"`, `"mock"`, `"readonly"`, `"live"`).
+    #[serde(default = "default_branch_outbound")]
+    pub default_outbound: String,
+}
+
+fn default_max_active_branches() -> usize {
+    128
+}
+
+fn default_branch_ttl_secs() -> u64 {
+    900
+}
+
+fn default_max_branch_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_branch_max_overlay_mb() -> usize {
+    32
+}
+
+fn default_branch_max_total_overlay_mb() -> usize {
+    512
+}
+
+fn default_branch_outbound() -> String {
+    "block".to_string()
+}
+
+impl Default for BranchesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_active: default_max_active_branches(),
+            default_ttl_secs: default_branch_ttl_secs(),
+            max_ttl_secs: default_max_branch_ttl_secs(),
+            max_overlay_mb: default_branch_max_overlay_mb(),
+            max_total_overlay_mb: default_branch_max_total_overlay_mb(),
+            allow_candidate_cartridge: true,
+            default_outbound: default_branch_outbound(),
+        }
+    }
+}
+
 /// Compiled result of a `bebox.toml` project.
 pub struct CompiledBebox {
     pub app: AppConfig,
     pub unsworn_project: Arc<Project>,
     pub unsworn_toml: String,
     pub admin: AdminConfig,
+    pub branches: BranchesConfig,
     pub cluster: Option<ClusterConfig>,
     pub tls: Option<TlsConfig>,
     pub backup: Option<BackupConfig>,
@@ -1646,6 +1715,31 @@ fn compile_project_inner(
         }
     }
 
+    let branches: BranchesConfig = match table.remove("branches") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[branches]` section: {e}"))?,
+        None => BranchesConfig::default(),
+    };
+    if branches.max_active == 0 && branches.enabled {
+        return Err("`[branches].max_active` must be >= 1 when enabled".into());
+    }
+    if branches.default_ttl_secs == 0 || branches.max_ttl_secs == 0 {
+        return Err("`[branches].default_ttl_secs` and `max_ttl_secs` must be >= 1".into());
+    }
+    if branches.default_ttl_secs > branches.max_ttl_secs {
+        return Err("`[branches].default_ttl_secs` cannot exceed `max_ttl_secs`".into());
+    }
+    if !matches!(
+        branches.default_outbound.as_str(),
+        "block" | "mock" | "readonly" | "live"
+    ) {
+        return Err(format!(
+            "invalid `[branches].default_outbound` `{}` (expected `block`, `mock`, `readonly`, or `live`)",
+            branches.default_outbound
+        ));
+    }
+
     let mut backup: Option<BackupConfig> = match table.remove("backup") {
         Some(v) => Some(
             v.try_into()
@@ -2179,6 +2273,7 @@ fn compile_project_inner(
         unsworn_project: Arc::new(unsworn_project),
         unsworn_toml,
         admin,
+        branches,
         cluster,
         tls,
         backup,
@@ -2483,8 +2578,8 @@ fn check_toml_env_recursive(
 
 fn validate_bebox_native_env_usage(table: &toml::Table) -> Result<(), String> {
     const NATIVE_SECTIONS: &[&str] = &[
-        "app", "state", "sql", "stream", "job", "cron", "workflow", "admin", "cluster", "tls",
-        "backup", "workers",
+        "app", "state", "sql", "stream", "job", "cron", "workflow", "admin", "branches", "cluster",
+        "tls", "backup", "workers",
     ];
     for &sec in NATIVE_SECTIONS {
         if let Some(val) = table.get(sec) {

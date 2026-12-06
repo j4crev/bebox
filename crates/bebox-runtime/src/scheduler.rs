@@ -59,6 +59,10 @@ impl SchedulerTickReport {
 pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickReport, String> {
     let mut report = SchedulerTickReport::default();
 
+    // Ephemeral CoW branches are node-local, so every node (leader and followers)
+    // reaps its own expired branches to release `rodedb`/`dimedb` snapshot pins.
+    let _ = engine.reap_expired_branches();
+
     // Leader-only execution prevents double-firing across multi-node Raft clusters.
     if !engine.system_db.is_leader() {
         return Ok(report);

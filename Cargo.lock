@@ -899,7 +899,7 @@ dependencies = [
 [[package]]
 name = "dimedb"
 version = "0.5.2"
-source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
+source = "git+https://github.com/j4crev/dimedb?branch=main#8f5dc3270ea5ac3c17f8d4942392778caff3b13e"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -909,7 +909,7 @@ dependencies = [
 [[package]]
 name = "dimedb-consensus"
 version = "0.5.2"
-source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
+source = "git+https://github.com/j4crev/dimedb?branch=main#8f5dc3270ea5ac3c17f8d4942392778caff3b13e"
 dependencies = [
  "chacha20poly1305",
  "crc32c",
@@ -922,7 +922,7 @@ dependencies = [
 [[package]]
 name = "dimedb-derive"
 version = "0.5.2"
-source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
+source = "git+https://github.com/j4crev/dimedb?branch=main#8f5dc3270ea5ac3c17f8d4942392778caff3b13e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -932,7 +932,7 @@ dependencies = [
 [[package]]
 name = "dimedb-wasm"
 version = "0.5.2"
-source = "git+https://github.com/j4crev/dimedb?branch=main#cb61cace560adf2f71c1b2c3bae886e4c614b885"
+source = "git+https://github.com/j4crev/dimedb?branch=main#8f5dc3270ea5ac3c17f8d4942392778caff3b13e"
 dependencies = [
  "dimedb",
  "dimedb-consensus",
@@ -1058,7 +1058,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2713,7 +2713,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2910,8 +2910,8 @@ dependencies = [
 
 [[package]]
 name = "rodedb"
-version = "0.1.0"
-source = "git+https://github.com/j4crev/rodedb?branch=main#29e7f9253843e479d23d7fa5049491642579b764"
+version = "0.1.1"
+source = "git+https://github.com/j4crev/rodedb?branch=main#c0d55edd0ee137cec12d0aec93385d7b1c7f67fe"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -3008,7 +3008,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4129,7 +4129,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

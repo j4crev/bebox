@@ -118,7 +118,8 @@ bebox build --target native --dist
 ## Documentation
 
 - **[Getting Started](docs/getting-started.md)** — Writing handlers in TypeScript, Rust, Go, and Python, using `[state]` and `[sql]`, clustering, and TLS.
-- **[Configuration Reference](docs/reference.md)** — Every `bebox.toml` section and option (routing, auth, policies, MCP, `[state]`, `[sql]`, streams, jobs, crons, workflows, workers, TLS, clustering, and backups).
+- **[Configuration Reference](docs/reference.md)** — Every `bebox.toml` section and option (routing, auth, policies, MCP, `[state]`, `[sql]`, `[branches]`, streams, jobs, crons, workflows, workers, TLS, clustering, and backups).
+- **[Ephemeral CoW Branches](docs/branches.md)** — Microsecond Copy-on-Write backend forks, AI agent swarm sandboxes, per-branch candidate Cartridges, outbound mocking, and structured diffs.
 - **[MCP for AI Agents](docs/mcp.md)** — Exposing REST routes or standalone handlers as authenticated, rate-limited remote MCP tools (or fronting an existing MCP server).
 - **[Cloud Deployment](docs/cloud.md)** — Deploying to Railway, Fly.io, Render, Cloudflare, Vercel, and Docker.
 - **[Architecture](docs/architecture.md)** — How the runtime, embedded databases, security model, clustering, and simulation work.

@@ -127,11 +127,11 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
          use std::path::Path;\n\
          use std::sync::Arc;\n\
          use bebox_core::ReadSetCache;\n\
-         use bebox_runtime::FusedStateBackend;\n\
+         use bebox_runtime::{{FusedStateBackend, FusedStateBranch}};\n\
          use dimedb::disk::Dir;\n\
          use dimedb::program::{{Program, Verdict}};\n\
          use dimedb::table::{{Row, Table}};\n\
-         use dimedb::{{Decode, Encode, Engine, Lookup, Options, Outcome, Tables}};\n\
+         use dimedb::{{Branch, Decode, Encode, Engine, Lookup, Options, Outcome, Tables}};\n\
          use dimedb_wasm::dynamic::{{DynamicChangeEvent, DynamicRowChange, DynamicSchema}};\n\
          use serde::{{Deserialize, Serialize}};\n\
          use serde_json::{{Value, json}};\n\
@@ -520,14 +520,7 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
              pub tier0: Tier0Engine,\n\
              pub schema: Arc<DynamicSchema>,\n\
          }}\n\n\
-         impl FusedStateBackend for Tier0FusedState {{\n\
-             fn schema(&self) -> &DynamicSchema {{\n\
-                 &self.schema\n\
-             }}\n\n\
-             fn published_seq(&self) -> u64 {{\n\
-                 self.tier0.engine.published_seq()\n\
-             }}\n\n\
-             fn get_json(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {{"
+         fn tier0_get_json(s: &Tier0State, table: &str, key: &Value) -> Result<Option<Value>, String> {{"
     )
     .unwrap();
 
@@ -538,7 +531,7 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
             out,
             "        if table.eq_ignore_ascii_case({:?}) {{\n\
                  let k = {parse_k}?;\n\
-                 return Ok(self.tier0.engine.read(|s| s.{tid}.get(&k).map(|r| r.to_json())));\n\
+                 return Ok(s.{tid}.get(&k).map(|r| r.to_json()));\n\
              }}",
             t.name
         )
@@ -547,7 +540,7 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     writeln!(
         out,
         "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
-         fn list_json(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {{\n\
+         fn tier0_list_json(s: &Tier0State, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {{\n\
              let cap = if limit == 0 {{ 50 }} else {{ limit.min(1000) }};"
     )
     .unwrap();
@@ -563,22 +556,20 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                      Some(ak) if !ak.is_null() => Some({parse_after}?),\n\
                      _ => None,\n\
                  }};\n\
-                 return Ok(self.tier0.engine.read(|s| {{\n\
-                     let mut rows = Vec::new();\n\
-                     let mut last_key: Option<Value> = None;\n\
-                     for (k, r) in s.{tid}.iter() {{\n\
-                         if let Some(ref ak) = after_k {{\n\
-                             if k <= ak {{ continue; }}\n\
-                         }}\n\
-                         if rows.len() >= cap {{\n\
-                             return json!({{ \"rows\": rows, \"next_cursor\": last_key }});\n\
-                         }}\n\
-                         let kj = {key_json};\n\
-                         last_key = Some(kj.clone());\n\
-                         rows.push(json!({{ \"key\": kj, \"row\": r.to_json() }}));\n\
+                 let mut rows = Vec::new();\n\
+                 let mut last_key: Option<Value> = None;\n\
+                 for (k, r) in s.{tid}.iter() {{\n\
+                     if let Some(ref ak) = after_k {{\n\
+                         if k <= ak {{ continue; }}\n\
                      }}\n\
-                     json!({{ \"rows\": rows, \"next_cursor\": Value::Null }})\n\
-                 }}));\n\
+                     if rows.len() >= cap {{\n\
+                         return Ok(json!({{ \"rows\": rows, \"next_cursor\": last_key }}));\n\
+                     }}\n\
+                     let kj = {key_json};\n\
+                     last_key = Some(kj.clone());\n\
+                     rows.push(json!({{ \"key\": kj, \"row\": r.to_json() }}));\n\
+                 }}\n\
+                 return Ok(json!({{ \"rows\": rows, \"next_cursor\": Value::Null }}));\n\
              }}",
             t.name
         )
@@ -587,7 +578,7 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     writeln!(
         out,
         "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
-         fn find_json(&self, table: &str, index: &str, value: &Value, limit: usize) -> Result<Value, String> {{\n\
+         fn tier0_find_json(s: &Tier0State, table: &str, index: &str, value: &Value, limit: usize) -> Result<Value, String> {{\n\
              let cap = if limit == 0 {{ 50 }} else {{ limit.min(1000) }};\n\
              let field_name = index.strip_prefix(\"by_\").unwrap_or(index);"
     )
@@ -598,17 +589,15 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
         writeln!(
             out,
             "        if table.eq_ignore_ascii_case({:?}) {{\n\
-                 return Ok(self.tier0.engine.read(|s| {{\n\
-                     let mut matched = Vec::new();\n\
-                     for (k, r) in s.{tid}.iter() {{\n\
-                         let rj = r.to_json();\n\
-                         if rj.get(field_name) == Some(value) {{\n\
-                             matched.push(json!({{ \"key\": {key_json}, \"row\": rj }}));\n\
-                             if matched.len() >= cap {{ break; }}\n\
-                         }}\n\
+                 let mut matched = Vec::new();\n\
+                 for (k, r) in s.{tid}.iter() {{\n\
+                     let rj = r.to_json();\n\
+                     if rj.get(field_name) == Some(value) {{\n\
+                         matched.push(json!({{ \"key\": {key_json}, \"row\": rj }}));\n\
+                         if matched.len() >= cap {{ break; }}\n\
                      }}\n\
-                     json!({{ \"rows\": matched }})\n\
-                 }}));\n\
+                 }}\n\
+                 return Ok(json!({{ \"rows\": matched }}));\n\
              }}",
             t.name
         )
@@ -617,8 +606,8 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     writeln!(
         out,
         "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
-         fn call_json(&self, command: &str, request_id: u128, args: &Value) -> Result<Value, String> {{\n\
-             let cmd = match () {{"
+         fn tier0_parse_cmd(command: &str, args: &Value) -> Result<Tier0Command, String> {{\n\
+             Ok(match () {{"
     )
     .unwrap();
 
@@ -654,9 +643,9 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     writeln!(
         out,
         "            _ => return Err(format!(\"unknown command `{{command}}`\")),\n\
-             }};\n\
-             let outcome = self.tier0.call(request_id, cmd)?;\n\
-             Ok(match outcome {{\n\
+             }})\n    }}\n\n\
+         fn tier0_outcome_json(outcome: Outcome<Tier0Reply>) -> Value {{\n\
+             match outcome {{\n\
                  Outcome::Done(r) => json!({{ \"outcome\": \"done\", \"reply\": r.to_json() }}),\n\
                  Outcome::Rejected(r) => json!({{ \"outcome\": \"rejected\", \"reply\": r.to_json() }}),\n\
                  Outcome::IdConflict => json!({{ \"outcome\": \"id_conflict\" }}),\n\
@@ -667,28 +656,18 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                  Outcome::TooManyIds => json!({{ \"outcome\": \"too_many_ids\" }}),\n\
                  Outcome::DiskFull => json!({{ \"outcome\": \"disk_full\" }}),\n\
                  Outcome::Unknown => json!({{ \"outcome\": \"unknown\" }}),\n\
-             }})\n    }}\n\n\
-         fn lookup_json(&self, request_id: u128) -> Result<Value, String> {{\n\
-             let found = self.tier0.lookup(request_id)?;\n\
-             Ok(match found {{\n\
+             }}\n    }}\n\n\
+         fn tier0_lookup_json(found: Lookup<Tier0Reply>) -> Value {{\n\
+             match found {{\n\
                  Lookup::Done(r) => json!({{ \"state\": \"applied\", \"reply\": r.to_json() }}),\n\
                  Lookup::NotYet => json!({{ \"state\": \"not_applied\", \"retryable\": true }}),\n\
                  Lookup::Never => json!({{ \"state\": \"not_applied\", \"retryable\": false }}),\n\
                  Lookup::Forgotten => json!({{ \"state\": \"unknown\" }}),\n\
-             }})\n    }}\n\n\
-         fn spawn_change_forwarder(\n\
-             &self,\n\
-             cache: Arc<ReadSetCache>,\n\
-             tx: broadcast::Sender<DynamicChangeEvent>,\n\
-         ) -> Result<(), String> {{\n\
-             let mut sub = self.tier0.engine.subscribe();\n\
-             std::thread::Builder::new()\n\
-                 .name(\"bebox-tier0-change-feed\".into())\n\
-                 .spawn(move || {{\n\
-                     while let Ok(ev) = sub.recv() {{\n\
-                         let mut changes = Vec::with_capacity(ev.changes.len());\n\
-                         for w in ev.changes {{\n\
-                             match w {{"
+             }}\n    }}\n\n\
+         fn tier0_writes_to_changes(writes: Vec<Tier0Write>) -> Vec<DynamicRowChange> {{\n\
+             let mut changes = Vec::with_capacity(writes.len());\n\
+             for w in writes {{\n\
+                 match w {{"
     )
     .unwrap();
 
@@ -697,20 +676,20 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
         let key_json = to_json_expr("k", &t.key);
         writeln!(
             out,
-            "                                Tier0Write::{tbl_variant}(Row::Put(k, r)) => {{\n\
-                                     changes.push(DynamicRowChange {{\n\
-                                         table: {:?}.to_string(),\n\
-                                         key: {key_json},\n\
-                                         row: Some(r.to_json()),\n\
-                                     }});\n\
-                                 }}\n\
-                                 Tier0Write::{tbl_variant}(Row::Delete(k)) => {{\n\
-                                     changes.push(DynamicRowChange {{\n\
-                                         table: {:?}.to_string(),\n\
-                                         key: {key_json},\n\
-                                         row: None,\n\
-                                     }});\n\
-                                 }}",
+            "                    Tier0Write::{tbl_variant}(Row::Put(k, r)) => {{\n\
+                         changes.push(DynamicRowChange {{\n\
+                             table: {:?}.to_string(),\n\
+                             key: {key_json},\n\
+                             row: Some(r.to_json()),\n\
+                         }});\n\
+                     }}\n\
+                     Tier0Write::{tbl_variant}(Row::Delete(k)) => {{\n\
+                         changes.push(DynamicRowChange {{\n\
+                             table: {:?}.to_string(),\n\
+                             key: {key_json},\n\
+                             row: None,\n\
+                         }});\n\
+                     }}",
             t.name, t.name
         )
         .unwrap();
@@ -718,22 +697,122 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
 
     writeln!(
         out,
-        "                            }}\n\
-                         }}\n\
-                         let dyn_ev = DynamicChangeEvent {{\n\
-                             seq: ev.seq,\n\
-                             now_ms: ev.now_ms,\n\
-                             request_id: ev.request_id,\n\
-                             changes,\n\
-                         }};\n\
-                         cache.invalidate_change(&dyn_ev);\n\
-                         let _ = tx.send(dyn_ev);\n\
+        "                }}\n\
+             }}\n\
+             changes\n\
+         }}\n\n\
+         pub struct Tier0FusedBranch {{\n\
+             pub branch: Branch<Tier0Program>,\n\
+         }}\n\n\
+         impl FusedStateBranch for Tier0FusedBranch {{\n\
+             fn base_seq(&self) -> u64 {{ self.branch.base_seq() }}\n\
+             fn seq(&self) -> u64 {{ self.branch.seq() }}\n\
+             fn overlay_rows(&self) -> usize {{ self.branch.diff().len() }}\n\
+             fn overlay_bytes(&self) -> usize {{ self.branch.diff().len().saturating_mul(128) }}\n\
+             fn get_json(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {{\n\
+                 tier0_get_json(self.branch.state(), table, key)\n\
+             }}\n\
+             fn list_json(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {{\n\
+                 tier0_list_json(self.branch.state(), table, after, limit)\n\
+             }}\n\
+             fn find_json(&self, table: &str, index: &str, value: &Value, limit: usize) -> Result<Value, String> {{\n\
+                 tier0_find_json(self.branch.state(), table, index, value, limit)\n\
+             }}\n\
+             fn call_json_with_changes(\n\
+                 &mut self,\n\
+                 command: &str,\n\
+                 request_id: u128,\n\
+                 args: &Value,\n\
+                 now_ms: Option<u64>,\n\
+             ) -> Result<(Value, Vec<DynamicRowChange>), String> {{\n\
+                 let cmd = tier0_parse_cmd(command, args)?;\n\
+                 let ts_ms = now_ms.unwrap_or_else(|| {{\n\
+                     std::time::SystemTime::now()\n\
+                         .duration_since(std::time::UNIX_EPOCH)\n\
+                         .map_or(0, |d| d.as_millis() as u64)\n\
+                 }});\n\
+                 let (outcome, writes) = self.branch.call_with_writes(request_id, &cmd, ts_ms);\n\
+                 Ok((tier0_outcome_json(outcome), tier0_writes_to_changes(writes)))\n\
+             }}\n\
+             fn lookup_json(&self, request_id: u128) -> Result<Value, String> {{\n\
+                 let found = self.branch.lookup(request_id).map_err(|e| format!(\"{{e:?}}\"))?;\n\
+                 Ok(tier0_lookup_json(found))\n\
+             }}\n\
+             fn diff_json(&self) -> Result<Value, String> {{\n\
+                 let changes = tier0_writes_to_changes(self.branch.diff());\n\
+                 let mut by_table: std::collections::BTreeMap<String, (Vec<Value>, Vec<Value>)> = std::collections::BTreeMap::new();\n\
+                 for ch in changes {{\n\
+                     let entry = by_table.entry(ch.table).or_default();\n\
+                     match ch.row {{\n\
+                         Some(r) => entry.0.push(json!({{ \"key\": ch.key, \"row\": r }})),\n\
+                         None => entry.1.push(ch.key),\n\
                      }}\n\
-                 }})\n\
-                 .map(|_| ())\n\
-                 .map_err(|e| format!(\"failed to spawn Tier 0 change-feed thread: {{e}}\"))\n\
-         }}\n\
-     }}"
+                 }}\n\
+                 let mut tables = serde_json::Map::new();\n\
+                 for (name, (puts, deletes)) in by_table {{\n\
+                     tables.insert(name, json!({{ \"puts\": puts, \"deletes\": deletes }}));\n\
+                 }}\n\
+                 Ok(json!({{\n\
+                     \"base_seq\": self.branch.base_seq(),\n\
+                     \"seq\": self.branch.seq(),\n\
+                     \"tables\": Value::Object(tables),\n\
+                 }}))\n\
+             }}\n\
+             fn fork(&self) -> Result<Box<dyn FusedStateBranch>, String> {{\n\
+                 Ok(Box::new(Tier0FusedBranch {{ branch: self.branch.fork() }}))\n\
+             }}\n\
+         }}\n\n\
+         impl FusedStateBackend for Tier0FusedState {{\n\
+             fn schema(&self) -> &DynamicSchema {{\n\
+                 &self.schema\n\
+             }}\n\n\
+             fn published_seq(&self) -> u64 {{\n\
+                 self.tier0.engine.published_seq()\n\
+             }}\n\n\
+             fn get_json(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {{\n\
+                 self.tier0.engine.read(|s| tier0_get_json(s, table, key))\n\
+             }}\n\n\
+             fn list_json(&self, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {{\n\
+                 self.tier0.engine.read(|s| tier0_list_json(s, table, after, limit))\n\
+             }}\n\n\
+             fn find_json(&self, table: &str, index: &str, value: &Value, limit: usize) -> Result<Value, String> {{\n\
+                 self.tier0.engine.read(|s| tier0_find_json(s, table, index, value, limit))\n\
+             }}\n\n\
+             fn call_json(&self, command: &str, request_id: u128, args: &Value) -> Result<Value, String> {{\n\
+                 let cmd = tier0_parse_cmd(command, args)?;\n\
+                 let outcome = self.tier0.call(request_id, cmd)?;\n\
+                 Ok(tier0_outcome_json(outcome))\n\
+             }}\n\n\
+             fn lookup_json(&self, request_id: u128) -> Result<Value, String> {{\n\
+                 Ok(tier0_lookup_json(self.tier0.lookup(request_id)?))\n\
+             }}\n\n\
+             fn fork_branch(&self) -> Result<Box<dyn FusedStateBranch>, String> {{\n\
+                 Ok(Box::new(Tier0FusedBranch {{ branch: self.tier0.engine.fork_branch() }}))\n\
+             }}\n\n\
+             fn spawn_change_forwarder(\n\
+                 &self,\n\
+                 cache: Arc<ReadSetCache>,\n\
+                 tx: broadcast::Sender<DynamicChangeEvent>,\n\
+             ) -> Result<(), String> {{\n\
+                 let mut sub = self.tier0.engine.subscribe();\n\
+                 std::thread::Builder::new()\n\
+                     .name(\"bebox-tier0-change-feed\".into())\n\
+                     .spawn(move || {{\n\
+                         while let Ok(ev) = sub.recv() {{\n\
+                             let dyn_ev = DynamicChangeEvent {{\n\
+                                 seq: ev.seq,\n\
+                                 now_ms: ev.now_ms,\n\
+                                 request_id: ev.request_id,\n\
+                                 changes: tier0_writes_to_changes(ev.changes),\n\
+                             }};\n\
+                             cache.invalidate_change(&dyn_ev);\n\
+                             let _ = tx.send(dyn_ev);\n\
+                         }}\n\
+                     }})\n\
+                     .map(|_| ())\n\
+                     .map_err(|e| format!(\"failed to spawn Tier 0 change-feed thread: {{e}}\"))\n\
+             }}\n\
+         }}"
     )
     .unwrap();
 

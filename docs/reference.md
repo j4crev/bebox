@@ -17,6 +17,7 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
   - [`[server]`](#server)
   - [`[tls]`](#tls)
   - [`[admin]`](#admin)
+  - [`[branches]`](#branches)
 - **Routing, Security & Policies**
   - [`[auth.<name>]`](#authname)
   - [`[defaults]` & `[policies.<name>]`](#defaults--policiesname)
@@ -191,7 +192,7 @@ hsts              = true
 
 ## `[admin]`
 
-Configures the `/_bebox/*` control-plane endpoints (`deploy`, `rollback`, `status`, `jobs`, `crons`, `workflows`, `tls`, `backup`).
+Configures the `/_bebox/*` control-plane endpoints (`deploy`, `rollback`, `status`, `branches`, `jobs`, `crons`, `workflows`, `tls`, `backup`).
 
 ```toml
 [admin]
@@ -204,7 +205,36 @@ allow_dynamic_workers = false
 | :--- | :--- | :--- | :--- |
 | `token` | string | none | Bearer token required on `/_bebox/*` (supports `{env.VAR}`). Required for any non-loopback client or non-loopback `admin.listen`. |
 | `listen` | string | main listener | Optional dedicated bind address for `/_bebox/*` (supports `{env.VAR}`). |
-| `allow_dynamic_workers` | bool | `false` | Allow hot-deployed Cartridges to add or modify `[workers.*]` OS commands. Keep `false` unless intentionally needed. |
+| `allow_dynamic_workers` | bool | `false` | Allow hot-deployed Cartridges (or per-branch candidate Cartridges) to add or modify `[workers.*]` OS commands. Keep `false` unless intentionally needed. |
+
+---
+
+## `[branches]`
+
+Configures in-process **Ephemeral Copy-on-Write Branches** (`/_bebox/branches*` and `X-Bebox-Branch` routing). See [Ephemeral CoW Branches](branches.md) for API and CLI details.
+
+```toml
+[branches]
+enabled                   = true
+max_active                = 128
+default_ttl_secs          = 900
+max_ttl_secs              = 3600
+max_overlay_mb            = 32
+max_total_overlay_mb      = 512
+allow_candidate_cartridge = true
+default_outbound          = "block"
+```
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | bool | `true` | Enable or disable `POST /_bebox/branches` and ephemeral branch creation. |
+| `max_active` | integer | `128` | Maximum simultaneous active branches hosted on this node. |
+| `default_ttl_secs` | integer | `900` | Default branch TTL in seconds when omitted by the caller. |
+| `max_ttl_secs` | integer | `3600` | Upper bound on caller-requested `ttl_secs`. |
+| `max_overlay_mb` | integer | `32` | Maximum CoW overlay memory per branch in MiB. |
+| `max_total_overlay_mb` | integer | `512` | Aggregate CoW overlay cap across all active branches on this node in MiB. |
+| `allow_candidate_cartridge` | bool | `true` | Allow callers to attach a per-branch `.cartridge` bundle or inline `files` override. |
+| `default_outbound` | string | `"block"` | Default outbound HTTP policy (`"block"`, `"mock"`, `"readonly"`, or `"live"`). |
 
 ---
 

@@ -183,6 +183,7 @@ where
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let quick_mode = args.iter().any(|a| a == "--quick");
     let json_out = args
         .windows(2)
         .find(|w| w[0] == "--json")
@@ -500,6 +501,116 @@ handler = "handlers/wallet.ts#getAccount"
         )
         .await,
     );
+
+    // 6b. Ephemeral CoW Branches (bulk-fork 100 branches, isolated QuickJS writes/reads, diff, teardown)
+    {
+        let t_fork = Instant::now();
+        let created = engine
+            .create_branches(bebox_runtime::branch::CreateBranchRequest {
+                count: 100,
+                ttl_secs: Some(300),
+                ..Default::default()
+            })
+            .expect("bulk-fork 100 branches");
+        let fork_us = t_fork.elapsed().as_micros() as f64;
+        let branch_handles: Arc<Vec<Arc<bebox_runtime::branch::BeboxBranch>>> = Arc::new(
+            created
+                .iter()
+                .map(|s| {
+                    engine
+                        .branches
+                        .get(&s.id, engine.clock.now_ms())
+                        .expect("branch exists")
+                })
+                .collect(),
+        );
+
+        let br_write_seq = Arc::new(AtomicU64::new(500_000));
+        let t_wr = Instant::now();
+        let mut wr_lat_ns: Vec<u64> = Vec::with_capacity(1_600);
+        let mut handles = Vec::new();
+        for w in 0..16usize {
+            let eng = Arc::clone(&engine);
+            let brs = Arc::clone(&branch_handles);
+            let seq = Arc::clone(&br_write_seq);
+            handles.push(tokio::spawn(async move {
+                let mut local = Vec::with_capacity(100);
+                for i in 0..100usize {
+                    let br = Arc::clone(&brs[(w * 7 + i) % brs.len()]);
+                    let id = seq.fetch_add(1, Ordering::Relaxed);
+                    let req = http::Request::builder()
+                        .method("POST")
+                        .uri("/accounts")
+                        .header("x-api-key", "dev-key")
+                        .header("content-type", "application/json")
+                        .body(Bytes::from(format!(r#"{{"account":{id},"balance":100}}"#)))
+                        .unwrap();
+                    let t0 = Instant::now();
+                    let resp = eng.handle_request_on_branch(br, req, ip, false).await;
+                    assert_eq!(resp.status.as_u16(), 201);
+                    local.push(t0.elapsed().as_nanos() as u64);
+                }
+                local
+            }));
+        }
+        for h in handles {
+            wr_lat_ns.extend(h.await.unwrap());
+        }
+        let wr_elapsed = t_wr.elapsed();
+        let notes = format!(
+            "100 branches forked in {fork_us:.0} µs ({:.1} µs/branch); POST /accounts on CoW overlay (zero fsync)",
+            fork_us / 100.0
+        );
+        results.push(summarize(
+            "cow_branch_ts_write_c16",
+            "CoW Branches",
+            16,
+            wr_lat_ns,
+            wr_elapsed,
+            &notes,
+        ));
+
+        let t_diff = Instant::now();
+        for br in branch_handles.iter() {
+            let _ = br.diff_json().expect("branch diff");
+        }
+        let diff_us = t_diff.elapsed().as_micros() as f64;
+        for s in &created {
+            engine.branches.remove(&s.id);
+        }
+        println!(
+            "  [branches] bulk-fork 100 branches: {:.1} µs total ({:.2} µs/branch) | 100 diff_json(): {:.1} µs total ({:.2} µs/branch)",
+            fork_us,
+            fork_us / 100.0,
+            diff_us,
+            diff_us / 100.0
+        );
+    }
+
+    if quick_mode {
+        println!();
+        println!(
+            "| Scenario | Category | Concurrency | Requests | Throughput (req/s) | p50 (µs) | p95 (µs) | p99 (µs) | Notes |"
+        );
+        println!("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |");
+        for r in &results {
+            println!(
+                "| `{}` | {} | {} | {} | {} | {:.1} | {:.1} | {:.1} | {} |",
+                r.name,
+                r.category,
+                r.concurrency,
+                r.requests,
+                fmt_commas(r.rps.round() as u64),
+                r.p50_us,
+                r.p95_us,
+                r.p99_us,
+                r.notes,
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        return;
+    }
 
     // 7. Live HTTP/1.1 TCP Loopback Server (Hyper keep-alive pool @ 16 clients)
     {

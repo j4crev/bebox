@@ -76,10 +76,11 @@ mod imp {
     use bebox_abi::{KeyBound, ReadSet as AbiReadSet, SqlRangeDep};
     use bebox_core::ReadSetCache;
     use bebox_core::config::SqlMirrorConfig;
-    use dimedb_wasm::dynamic::DynamicChangeEvent;
+    use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicRowChange};
     use rodedb::{
-        EngineOptions, FileDir, JsonValue as RodeJson, QueryResult, ReadSet as RodeReadSet,
-        RowChangeKind, SimDir, Store, Tx, Value as RodeValue,
+        Branch as RodeBranch, BranchSnapshot as RodeBranchSnapshot, EngineOptions, FileDir,
+        JsonValue as RodeJson, QueryResult, ReadSet as RodeReadSet, RowChangeKind, SimDir, Store,
+        Tx, Value as RodeValue,
     };
     use serde_json::{Map as JsonMap, Value as JsonVal, json};
     use tokio::sync::broadcast;
@@ -95,6 +96,19 @@ mod imp {
     pub enum AppTx {
         File(Tx<FileDir>),
         Sim(Tx<SimDir>),
+    }
+
+    /// Consistent `(Catalog, StoreSnapshot)` handle for bulk-forking `[sql]` branches.
+    #[derive(Clone)]
+    pub enum AppSqlBranchSnapshot {
+        File(RodeBranchSnapshot<FileDir>),
+        Sim(RodeBranchSnapshot<SimDir>),
+    }
+
+    /// Persistent multi-request ephemeral CoW branch over `[sql]` (`rodedb`).
+    pub enum AppSqlBranch {
+        File(RodeBranch<FileDir>),
+        Sim(RodeBranch<SimDir>),
     }
 
     const OUTBOX_DDL: &str = "CREATE TABLE IF NOT EXISTS __bebox_outbox (\
@@ -161,6 +175,38 @@ mod imp {
             match self {
                 AppSql::File(s) => s.engine().snapshot().seq(),
                 AppSql::Sim(s) => s.engine().snapshot().seq(),
+            }
+        }
+
+        /// Captures a wait-free consistent snapshot handle for bulk-forking `[sql]` branches.
+        pub fn snapshot_for_branch(&self) -> AppSqlBranchSnapshot {
+            match self {
+                AppSql::File(s) => AppSqlBranchSnapshot::File(s.snapshot_for_branch()),
+                AppSql::Sim(s) => AppSqlBranchSnapshot::Sim(s.snapshot_for_branch()),
+            }
+        }
+
+        /// Forks a persistent multi-request ephemeral CoW branch over `[sql]`.
+        pub fn fork_branch(&self) -> AppSqlBranch {
+            match self {
+                AppSql::File(s) => AppSqlBranch::File(s.fork_branch()),
+                AppSql::Sim(s) => AppSqlBranch::Sim(s.fork_branch()),
+            }
+        }
+
+        /// Forks a persistent ephemeral CoW branch from a shared [`AppSqlBranchSnapshot`].
+        pub fn fork_branch_from_snapshot(
+            &self,
+            snap: &AppSqlBranchSnapshot,
+        ) -> Result<AppSqlBranch, String> {
+            match (self, snap) {
+                (AppSql::File(s), AppSqlBranchSnapshot::File(bs)) => {
+                    Ok(AppSqlBranch::File(s.fork_branch_from_snapshot(bs)))
+                }
+                (AppSql::Sim(s), AppSqlBranchSnapshot::Sim(bs)) => {
+                    Ok(AppSqlBranch::Sim(s.fork_branch_from_snapshot(bs)))
+                }
+                _ => Err("mismatched AppSql / AppSqlBranchSnapshot storage backend".to_string()),
             }
         }
 
@@ -995,10 +1041,212 @@ mod imp {
             }
         }
     }
+
+    impl AppSqlBranch {
+        #[inline]
+        pub fn base_seq(&self) -> u64 {
+            match self {
+                AppSqlBranch::File(b) => b.base_seq(),
+                AppSqlBranch::Sim(b) => b.base_seq(),
+            }
+        }
+
+        #[inline]
+        pub fn seq(&self) -> u64 {
+            match self {
+                AppSqlBranch::File(b) => b.seq(),
+                AppSqlBranch::Sim(b) => b.seq(),
+            }
+        }
+
+        #[inline]
+        pub fn overlay_bytes(&self) -> usize {
+            match self {
+                AppSqlBranch::File(b) => b.overlay_bytes(),
+                AppSqlBranch::Sim(b) => b.overlay_bytes(),
+            }
+        }
+
+        #[inline]
+        pub fn overlay_keys(&self) -> usize {
+            match self {
+                AppSqlBranch::File(b) => b.overlay_keys(),
+                AppSqlBranch::Sim(b) => b.overlay_keys(),
+            }
+        }
+
+        #[inline]
+        pub fn row_change_count(&self) -> usize {
+            match self {
+                AppSqlBranch::File(b) => b.row_change_count(),
+                AppSqlBranch::Sim(b) => b.row_change_count(),
+            }
+        }
+
+        pub fn fork(&self) -> AppSqlBranch {
+            match self {
+                AppSqlBranch::File(b) => AppSqlBranch::File(b.fork()),
+                AppSqlBranch::Sim(b) => AppSqlBranch::Sim(b.fork()),
+            }
+        }
+
+        pub fn begin_tx(&self) -> AppTx {
+            match self {
+                AppSqlBranch::File(b) => AppTx::File(b.begin_tx()),
+                AppSqlBranch::Sim(b) => AppTx::Sim(b.begin_tx()),
+            }
+        }
+
+        pub fn commit_tx(&mut self, tx: AppTx) -> Result<u64, String> {
+            match (self, tx) {
+                (AppSqlBranch::File(b), AppTx::File(t)) => b
+                    .commit_tx(t)
+                    .map(|(seq, _)| seq)
+                    .map_err(|e| e.to_string()),
+                (AppSqlBranch::Sim(b), AppTx::Sim(t)) => b
+                    .commit_tx(t)
+                    .map(|(seq, _)| seq)
+                    .map_err(|e| e.to_string()),
+                _ => Err("mismatched AppSqlBranch / AppTx backend".to_string()),
+            }
+        }
+
+        pub fn query_sql_json(&mut self, sql: &str, params: &[JsonVal]) -> Result<JsonVal, String> {
+            let rode_params: Vec<RodeValue> = params.iter().map(json_to_rode_value).collect();
+            let res = match self {
+                AppSqlBranch::File(b) => b.query_sql(sql, &rode_params).map(|(r, _, _)| r),
+                AppSqlBranch::Sim(b) => b.query_sql(sql, &rode_params).map(|(r, _, _)| r),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(query_result_to_json(&res))
+        }
+
+        pub fn exec_ddl(&mut self, sql: &str) -> Result<(), String> {
+            match self {
+                AppSqlBranch::File(b) => b.apply_schema_sql(sql).map(|_| ()),
+                AppSqlBranch::Sim(b) => b.apply_schema_sql(sql).map(|_| ()),
+            }
+            .map_err(|e| e.to_string())
+        }
+
+        /// Synchronously applies `[state]` (`dimedb`) `DynamicRowChange`s to any
+        /// matching `[[sql.mirror]]` target tables inside this branch's SQL overlay.
+        pub fn apply_mirror_changes(
+            &mut self,
+            mirrors: &[SqlMirrorConfig],
+            changes: &[DynamicRowChange],
+        ) -> Result<(), String> {
+            if mirrors.is_empty() || changes.is_empty() {
+                return Ok(());
+            }
+            let mut matching = Vec::new();
+            for ch in changes {
+                for mirror in mirrors {
+                    if mirror.from == ch.table {
+                        matching.push((mirror, ch));
+                    }
+                }
+            }
+            if matching.is_empty() {
+                return Ok(());
+            }
+            let mut tx = self.begin_tx();
+            for (mirror, ch) in matching {
+                let key_val = json_to_rode_value(&ch.key);
+                match &ch.row {
+                    Some(row_json) => {
+                        let row_val = RodeValue::Json(json_to_rode_json(row_json));
+                        let sql = format!(
+                            "INSERT INTO {} ({}, {}) VALUES ($1, $2) \
+                             ON CONFLICT ({}) DO UPDATE SET {} = excluded.{}",
+                            mirror.to,
+                            mirror.key_column,
+                            mirror.row_column,
+                            mirror.key_column,
+                            mirror.row_column,
+                            mirror.row_column
+                        );
+                        tx.query_sql(&sql, &[key_val, row_val])?;
+                    }
+                    None => {
+                        let sql =
+                            format!("DELETE FROM {} WHERE {} = $1", mirror.to, mirror.key_column);
+                        tx.query_sql(&sql, &[key_val])?;
+                    }
+                }
+            }
+            let _ = self.commit_tx(tx)?;
+            Ok(())
+        }
+
+        /// Returns a structured JSON diff of all logical row mutations in this `[sql]` branch.
+        pub fn diff_json(&self) -> JsonVal {
+            let (changes, catalog) = match self {
+                AppSqlBranch::File(b) => (b.diff(), b.catalog().clone()),
+                AppSqlBranch::Sim(b) => (b.diff(), b.catalog().clone()),
+            };
+            let mut by_table: BTreeMap<String, (Vec<JsonVal>, Vec<JsonVal>)> = BTreeMap::new();
+            for ch in changes {
+                if ch.table == OUTBOX_TABLE {
+                    continue;
+                }
+                let table_schema = catalog.table(&ch.table).ok();
+                let decode_row_obj = |row: &rodedb::Row| -> JsonVal {
+                    let mut m = JsonMap::new();
+                    if let Some(ts) = table_schema {
+                        for (col, val) in ts.columns.iter().zip(row.values.iter()) {
+                            m.insert(col.name.clone(), rode_value_to_json(val));
+                        }
+                    } else {
+                        for (idx, val) in row.values.iter().enumerate() {
+                            m.insert(format!("col_{idx}"), rode_value_to_json(val));
+                        }
+                    }
+                    JsonVal::Object(m)
+                };
+                let entry = by_table.entry(ch.table.clone()).or_default();
+                match ch.kind {
+                    RowChangeKind::Put => {
+                        let new_obj = ch
+                            .new_row
+                            .as_ref()
+                            .map(decode_row_obj)
+                            .unwrap_or(JsonVal::Null);
+                        let old_obj = ch.old_row.as_ref().map(decode_row_obj);
+                        entry.0.push(json!({
+                            "row": new_obj,
+                            "previous": old_obj,
+                        }));
+                    }
+                    RowChangeKind::Delete => {
+                        let old_obj = ch
+                            .old_row
+                            .as_ref()
+                            .map(decode_row_obj)
+                            .unwrap_or(JsonVal::Null);
+                        entry.1.push(old_obj);
+                    }
+                }
+            }
+            let mut tables_obj = JsonMap::new();
+            for (tname, (puts, deletes)) in by_table {
+                tables_obj.insert(tname, json!({ "puts": puts, "deletes": deletes }));
+            }
+            json!({
+                "base_seq": self.base_seq(),
+                "seq": self.seq(),
+                "overlay_keys": self.overlay_keys(),
+                "overlay_bytes": self.overlay_bytes(),
+                "tables": JsonVal::Object(tables_obj),
+            })
+        }
+    }
 }
 
 #[cfg(feature = "sql")]
-pub use imp::{AppSql, AppTx, merge_rode_read_set, rode_value_to_json};
+pub use imp::{
+    AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, merge_rode_read_set, rode_value_to_json,
+};
 
 #[cfg(not(feature = "sql"))]
 mod stub {
@@ -1009,8 +1257,8 @@ mod stub {
     use bebox_abi::ReadSet as AbiReadSet;
     use bebox_core::ReadSetCache;
     use bebox_core::config::SqlMirrorConfig;
-    use dimedb_wasm::dynamic::DynamicChangeEvent;
-    use serde_json::Value as JsonVal;
+    use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicRowChange};
+    use serde_json::{Value as JsonVal, json};
     use tokio::sync::broadcast;
 
     const SQL_DISABLED_ERR: &str =
@@ -1021,6 +1269,58 @@ mod stub {
 
     /// Zero-sized stub transaction used when `bebox-runtime` is compiled without the `sql` feature.
     pub struct AppTx;
+
+    #[derive(Clone)]
+    pub struct AppSqlBranchSnapshot;
+
+    pub struct AppSqlBranch;
+
+    impl AppSqlBranch {
+        pub fn base_seq(&self) -> u64 {
+            0
+        }
+        pub fn seq(&self) -> u64 {
+            0
+        }
+        pub fn overlay_bytes(&self) -> usize {
+            0
+        }
+        pub fn overlay_keys(&self) -> usize {
+            0
+        }
+        pub fn row_change_count(&self) -> usize {
+            0
+        }
+        pub fn fork(&self) -> Self {
+            AppSqlBranch
+        }
+        pub fn begin_tx(&self) -> AppTx {
+            AppTx
+        }
+        pub fn commit_tx(&mut self, _tx: AppTx) -> Result<u64, String> {
+            Err(SQL_DISABLED_ERR.to_string())
+        }
+        pub fn query_sql_json(
+            &mut self,
+            _sql: &str,
+            _params: &[JsonVal],
+        ) -> Result<JsonVal, String> {
+            Err(SQL_DISABLED_ERR.to_string())
+        }
+        pub fn exec_ddl(&mut self, _sql: &str) -> Result<(), String> {
+            Err(SQL_DISABLED_ERR.to_string())
+        }
+        pub fn apply_mirror_changes(
+            &mut self,
+            _mirrors: &[SqlMirrorConfig],
+            _changes: &[DynamicRowChange],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        pub fn diff_json(&self) -> JsonVal {
+            json!({ "base_seq": 0, "seq": 0, "overlay_keys": 0, "overlay_bytes": 0, "tables": {} })
+        }
+    }
 
     impl AppSql {
         pub fn open_file(
@@ -1139,6 +1439,21 @@ mod stub {
         ) -> Result<(), String> {
             Ok(())
         }
+
+        pub fn snapshot_for_branch(&self) -> AppSqlBranchSnapshot {
+            AppSqlBranchSnapshot
+        }
+
+        pub fn fork_branch(&self) -> AppSqlBranch {
+            AppSqlBranch
+        }
+
+        pub fn fork_branch_from_snapshot(
+            &self,
+            _snap: &AppSqlBranchSnapshot,
+        ) -> Result<AppSqlBranch, String> {
+            Ok(AppSqlBranch)
+        }
     }
 
     impl AppTx {
@@ -1177,4 +1492,4 @@ mod stub {
 }
 
 #[cfg(not(feature = "sql"))]
-pub use stub::{AppSql, AppTx, merge_rode_read_set};
+pub use stub::{AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, merge_rode_read_set};

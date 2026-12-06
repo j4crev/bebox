@@ -408,6 +408,7 @@ impl BeboxClusterNode {
             engine.set_sql_replicator(rep);
         }
         let _ = engine_slot.set(Arc::downgrade(&engine));
+        engine.branches.set_node_id(cfg.node_id);
 
         let cluster_node = Arc::new(Self {
             node_id: cfg.node_id,
@@ -567,6 +568,14 @@ impl BeboxClusterNode {
 
     pub fn forward_to_leader(&self) -> bool {
         self.forward_to_leader
+    }
+
+    /// Returns the HTTP URL of a specific cluster peer if it is another node.
+    pub fn peer_url(&self, id: NodeId) -> Option<String> {
+        if id == self.node_id {
+            return None;
+        }
+        self.peer_urls.get(&id).cloned()
     }
 
     /// Returns the HTTP URL of the current System/Cartridge Raft leader if it is another peer.
