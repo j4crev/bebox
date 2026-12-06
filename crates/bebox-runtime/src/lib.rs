@@ -9,6 +9,7 @@ pub const BEBOX_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(feature = "tls")]
 pub mod acme;
 pub mod backup;
+pub mod branch;
 #[cfg(feature = "cluster")]
 pub mod cluster;
 pub mod dev;
@@ -40,6 +41,10 @@ pub use backup::{
     BackupManager, BackupManifest, BackupStatus, BackupTickReport, RestoreReport, SnapshotMeta,
     WalSegmentMeta, load_backup_manifest, maybe_auto_restore_on_boot, parse_pitr_timestamp_ms,
     restore_to_fs, spawn_background_backup,
+};
+pub use branch::{
+    BeboxBranch, BranchManager, BranchMockRule, BranchOutboundPolicy, BranchOutbox, BranchSummary,
+    CreateBranchRequest, FusedStateBranch, StateBranch,
 };
 #[cfg(feature = "cluster")]
 pub use cluster::BeboxClusterNode;

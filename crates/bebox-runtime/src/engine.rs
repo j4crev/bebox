@@ -8,8 +8,8 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -20,9 +20,9 @@ use bebox_abi::{
 #[cfg(feature = "sql")]
 use bebox_core::config::check_sql_schema_safety;
 use bebox_core::config::{
-    AdminConfig, CartridgeSource, CompiledBebox, ProjectSource, SqlMirrorConfig, StreamRoute,
-    WorkerConfig, check_plan_safety, compile_project, pack_cartridge, resolve_project_path,
-    split_handler_ref,
+    AdminConfig, BranchesConfig, CartridgeSource, CompiledBebox, ProjectSource, SqlMirrorConfig,
+    StreamRoute, WorkerConfig, check_plan_safety, compile_project, pack_cartridge,
+    resolve_project_path, split_handler_ref,
 };
 use bebox_core::{
     DurableJournal, JobRow, JobStatus, MAX_STORED_CARTRIDGES, ReadSetCache, RequestStore,
@@ -49,6 +49,11 @@ use unsworn_core::policy::HandlerRef;
 use unsworn_core::project::Action;
 use unsworn_proto::{HeaderValues, Json as ProtoJson};
 
+use crate::branch::{
+    BeboxBranch, BranchManager, BranchOutboundPolicy, BranchOutbox, BranchRecordedJob,
+    BranchRecordedOutbound, BranchRecordedWorkflow, BranchStoredResponse, BranchSummary,
+    CreateBranchRequest, FusedStateBranch, OverlayProjectSource, StateBranch, decode_base64,
+};
 use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
@@ -276,6 +281,10 @@ pub trait FusedStateBackend: Send + Sync {
         cache: Arc<ReadSetCache>,
         tx: broadcast::Sender<DynamicChangeEvent>,
     ) -> Result<(), String>;
+    /// Forks an ephemeral Copy-on-Write branch over this fused state backend.
+    fn fork_branch(&self) -> Result<Box<dyn FusedStateBranch>, String> {
+        Err("fused state backend does not implement CoW branching".to_string())
+    }
 }
 
 /// Receipt returned when a [`CartridgeOp`] is applied to a live [`BeboxEngine`].
@@ -326,6 +335,7 @@ impl CartridgeSlot {
         raft_index: u64,
         keys: Arc<KeyCache>,
         pku: &PkuVault,
+        seal_unversioned: bool,
     ) -> Result<Arc<Self>, String> {
         let mut compiled_raw = compile_project(source, config_file)?;
         // Seal `[outbound.*]` credential headers into the hardware PKU vault (`v{version}:...`)
@@ -336,13 +346,17 @@ impl CartridgeSlot {
                 if let Some(svc_mut) = Arc::get_mut(svc) {
                     for (hdr, val) in &mut svc_mut.headers {
                         vault_secrets.insert(format!("v{version}:{svc_name}:{hdr}"), val.clone());
-                        vault_secrets.insert(format!("{svc_name}:{hdr}"), val.clone());
+                        if seal_unversioned {
+                            vault_secrets.insert(format!("{svc_name}:{hdr}"), val.clone());
+                        }
                         zeroize_string(val);
                     }
                 } else {
                     for (hdr, val) in &svc.headers {
                         vault_secrets.insert(format!("v{version}:{svc_name}:{hdr}"), val.clone());
-                        vault_secrets.insert(format!("{svc_name}:{hdr}"), val.clone());
+                        if seal_unversioned {
+                            vault_secrets.insert(format!("{svc_name}:{hdr}"), val.clone());
+                        }
                     }
                 }
             }
@@ -472,6 +486,7 @@ impl CartridgeSlot {
         native: &NativeHandlerRuntime,
         pku: &Arc<PkuVault>,
         shadow_mode: bool,
+        allow_workers: bool,
         shadow_blocked_by_state: &AtomicBool,
     ) -> Result<HandlerResponse, CallError> {
         let export_name = handler.name.as_deref().unwrap_or("handler");
@@ -480,6 +495,11 @@ impl CartridgeSlot {
                 shadow_blocked_by_state.store(true, Ordering::Release);
                 return Err(CallError::Handler(
                     "shadow execution may not invoke Tier 3 subprocess workers".to_string(),
+                ));
+            }
+            if !allow_workers {
+                return Err(CallError::Handler(
+                    "ephemeral branch blocked Tier 3 subprocess worker (pass `allow_workers: true` to opt in)".to_string(),
                 ));
             }
             run_blocking_io(|| {
@@ -676,6 +696,42 @@ impl AppState {
         }
     }
 
+    /// Captures a wait-free immutable snapshot handle for bulk-forking `[state]` branches.
+    pub fn snapshot_for_branch(
+        &self,
+    ) -> Option<Arc<dimedb::core::Snapshot<dimedb_wasm::dynamic::DynamicProgram>>> {
+        match self {
+            AppState::Embedded(e) => Some(e.snapshot()),
+            AppState::Fused(_) => None,
+            #[cfg(feature = "cluster")]
+            AppState::Cluster(_) => None,
+        }
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`StateBranch`] over this `[state]` backend.
+    pub fn fork_branch(&self) -> Result<StateBranch, String> {
+        match self {
+            AppState::Embedded(e) => e.fork_branch().map(|b| StateBranch::Dynamic(Box::new(b))),
+            AppState::Fused(f) => f.fork_branch().map(StateBranch::Fused),
+            #[cfg(feature = "cluster")]
+            AppState::Cluster(c) => c.fork_branch().map(|b| StateBranch::Dynamic(Box::new(b))),
+        }
+    }
+
+    /// Forks an ephemeral Copy-on-Write [`StateBranch`] from an optional shared
+    /// `dimedb` snapshot (falling back to [`Self::fork_branch`] when `None`).
+    pub fn fork_branch_from_snapshot(
+        &self,
+        snap: Option<&dimedb::core::Snapshot<dimedb_wasm::dynamic::DynamicProgram>>,
+    ) -> Result<StateBranch, String> {
+        match (self, snap) {
+            (AppState::Embedded(e), Some(s)) => e
+                .fork_branch_from_snapshot(s, Default::default())
+                .map(|b| StateBranch::Dynamic(Box::new(b))),
+            _ => self.fork_branch(),
+        }
+    }
+
     pub fn call_json(
         &self,
         command: &str,
@@ -838,6 +894,9 @@ pub struct BeboxEngine {
     pub clock: Arc<dyn BoxClock>,
     pub rng: Arc<dyn BoxRng>,
     pub outbound: Arc<dyn OutboundExecutor>,
+    pub branches: BranchManager,
+    config_file: String,
+    base_memory_files: RwLock<BTreeMap<String, Vec<u8>>>,
     shadow_reports: Mutex<Vec<ShadowReport>>,
     change_tx: broadcast::Sender<DynamicChangeEvent>,
     sql_change_tx: broadcast::Sender<SqlStreamEvent>,
@@ -1043,8 +1102,55 @@ impl BeboxEngine {
         // Store all declared `[outbound.*]` credential headers inside the hardware
         // PKU-protected vault (scrubbing them from `CompiledBebox` heap strings!).
         let pku = Arc::new(PkuVault::new());
-        let initial_slot =
-            CartridgeSlot::build_from_source(source, config_file, 1, 0, Arc::clone(&keys), &pku)?;
+        let initial_slot = CartridgeSlot::build_from_source(
+            source,
+            config_file,
+            1,
+            0,
+            Arc::clone(&keys),
+            &pku,
+            true,
+        )?;
+        let mut initial_memory_files = BTreeMap::new();
+        if project_root.is_none() {
+            if let Some(cfg_bytes) = source.read_bytes(config_file) {
+                initial_memory_files.insert(config_file.to_string(), cfg_bytes);
+            }
+            if let Some(lock_bytes) = source.read_bytes("bebox.lock") {
+                initial_memory_files.insert("bebox.lock".to_string(), lock_bytes);
+            }
+            for route in &initial_slot.compiled.unsworn_project.routes {
+                if let Action::Handler(h) = &route.action
+                    && !h.file.ends_with(".__sse")
+                    && let Some(b) = source.read_bytes(&h.file)
+                {
+                    initial_memory_files.insert(h.file.clone(), b);
+                }
+            }
+            for func in initial_slot.compiled.unsworn_project.functions.values() {
+                if let Some(b) = source.read_bytes(&func.handler.file) {
+                    initial_memory_files.insert(func.handler.file.clone(), b);
+                }
+            }
+            if let Some(ref sql_cfg) = initial_slot.compiled.sql_config
+                && let Some(ref schema_path) = sql_cfg.schema
+                && let Some(b) = source.read_bytes(schema_path)
+            {
+                initial_memory_files.insert(schema_path.clone(), b);
+            }
+            if let Some(ref st_cfg) = initial_slot.compiled.state_config {
+                if let Some(ref schema_path) = st_cfg.schema
+                    && let Some(b) = source.read_bytes(schema_path)
+                {
+                    initial_memory_files.insert(schema_path.clone(), b);
+                }
+                if let Some(ref rules_path) = st_cfg.rules
+                    && let Some(b) = source.read_bytes(rules_path)
+                {
+                    initial_memory_files.insert(rules_path.clone(), b);
+                }
+            }
+        }
         let startup_admin = initial_slot.compiled.admin.clone();
         let startup_workers = initial_slot.compiled.workers.clone();
 
@@ -1106,6 +1212,7 @@ impl BeboxEngine {
                     0,
                     Arc::clone(&keys),
                     &pku,
+                    true,
                 ) && (startup_admin.allow_dynamic_workers
                     || slot.compiled.workers == startup_workers)
                 {
@@ -1162,6 +1269,9 @@ impl BeboxEngine {
             clock,
             rng,
             outbound,
+            branches: BranchManager::new(),
+            config_file: config_file.to_string(),
+            base_memory_files: RwLock::new(initial_memory_files),
             shadow_reports: Mutex::new(Vec::new()),
             change_tx,
             sql_change_tx,
@@ -1810,7 +1920,400 @@ impl BeboxEngine {
             raft_index,
             Arc::clone(&self.keys),
             &self.pku,
+            true,
         )
+    }
+
+    /// Compiles a branch-scoped candidate [`CartridgeSlot`] from either a packed
+    /// `.cartridge` bundle or inline file overrides layered over the active project/cartridge.
+    ///
+    /// Uses a dedicated high slot version (`>= 1_000_000`) and `seal_unversioned = false`
+    /// so branch cartridges never overwrite production PKU vault secrets or active slots.
+    fn compile_branch_cartridge(
+        &self,
+        cartridge_bytes: Option<&[u8]>,
+        files: &BTreeMap<String, String>,
+    ) -> Result<(Arc<CartridgeSlot>, String, Option<String>), String> {
+        let cfg = &self.compiled().branches;
+        if !cfg.allow_candidate_cartridge {
+            return Err("per-branch candidate cartridges are disabled in `[branches]`".to_string());
+        }
+        let branch_ver = self.branches.alloc_candidate_slot_version();
+        let dev_env = self.dev_env.load().as_ref().clone();
+        let (slot, label) = if let Some(raw) = cartridge_bytes {
+            let cart = Cartridge::from_bytes(raw)?;
+            let orig_ver = cart.manifest.version;
+            if files.is_empty() {
+                let src = CartridgeSource::new(&cart).with_env_fallback(dev_env);
+                let slot = CartridgeSlot::build_from_source(
+                    &src,
+                    "bebox.toml",
+                    branch_ver,
+                    0,
+                    Arc::clone(&self.keys),
+                    &self.pku,
+                    false,
+                )?;
+                (slot, format!("candidate:cartridge-v{orig_ver}"))
+            } else {
+                let overrides: BTreeMap<String, Vec<u8>> = files
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.trim_start_matches("./").replace('\\', "/"),
+                            v.as_bytes().to_vec(),
+                        )
+                    })
+                    .collect();
+                let src = OverlayProjectSource::from_cartridge(cart, overrides, dev_env);
+                let slot = CartridgeSlot::build_from_source(
+                    &src,
+                    "bebox.toml",
+                    branch_ver,
+                    0,
+                    Arc::clone(&self.keys),
+                    &self.pku,
+                    false,
+                )?;
+                (slot, format!("candidate:cartridge-v{orig_ver}+patch"))
+            }
+        } else {
+            let overrides: BTreeMap<String, Vec<u8>> = files
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.trim_start_matches("./").replace('\\', "/"),
+                        v.as_bytes().to_vec(),
+                    )
+                })
+                .collect();
+            let active_ver = self.active_version();
+            let persisted_cart = self
+                .system_db
+                .load_persisted_cartridges()
+                .1
+                .into_iter()
+                .find(|(v, _)| *v == active_ver)
+                .and_then(|(_, bytes)| Cartridge::from_bytes(&bytes).ok());
+            let (src, cfg_file) = if let Some(cart) = persisted_cart {
+                (
+                    OverlayProjectSource::from_cartridge(cart, overrides, dev_env),
+                    "bebox.toml".to_string(),
+                )
+            } else if let Some(ref root) = self.project_root {
+                (
+                    OverlayProjectSource::from_fs(root.clone(), overrides, dev_env),
+                    self.config_file.clone(),
+                )
+            } else {
+                let base_mem = self.base_memory_files.read().unwrap().clone();
+                (
+                    OverlayProjectSource::from_memory(base_mem, overrides, dev_env),
+                    self.config_file.clone(),
+                )
+            };
+            let slot = CartridgeSlot::build_from_source(
+                &src,
+                &cfg_file,
+                branch_ver,
+                0,
+                Arc::clone(&self.keys),
+                &self.pku,
+                false,
+            )?;
+            (slot, format!("candidate:patch-b{branch_ver}"))
+        };
+
+        if !self.startup_admin.allow_dynamic_workers
+            && slot.compiled.workers != self.startup_workers
+        {
+            return Err(
+                "branch candidate cartridge may not add or modify `[workers.*]` unless `[admin].allow_dynamic_workers = true`"
+                    .to_string(),
+            );
+        }
+        let sql_ddl = slot.compiled.sql_schema_sql.clone();
+        Ok((slot, label, sql_ddl))
+    }
+
+    /// Creates one or more isolated Ephemeral CoW Branches (`count >= 1`, sharing
+    /// a single base snapshot when bulk-forked).
+    pub fn create_branches(&self, req: CreateBranchRequest) -> Result<Vec<BranchSummary>, String> {
+        let gen_snap = self.generations.load();
+        let cfg = &gen_snap.active_slot.compiled.branches;
+        if !cfg.enabled {
+            return Err("ephemeral branches are disabled (`[branches].enabled = false`)".into());
+        }
+        let count = req.count.max(1);
+        if count > cfg.max_active {
+            return Err(format!(
+                "requested branch count ({count}) exceeds `[branches].max_active` ({})",
+                cfg.max_active
+            ));
+        }
+
+        let now_ms = self.clock.now_ms();
+        let ttl_secs = req
+            .ttl_secs
+            .unwrap_or(cfg.default_ttl_secs)
+            .clamp(1, cfg.max_ttl_secs);
+        let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+        let max_overlay_mb = req
+            .max_overlay_mb
+            .unwrap_or(cfg.max_overlay_mb)
+            .clamp(1, cfg.max_overlay_mb);
+        let max_overlay_bytes = max_overlay_mb.saturating_mul(1024 * 1024);
+
+        let outbound_name = req.outbound.as_deref().unwrap_or(&cfg.default_outbound);
+        let outbound_policy = BranchOutboundPolicy::from_name(outbound_name, req.mocks)?;
+
+        // Resolve optional parent branch (for nested branch-of-a-branch).
+        let parent_branch = match &req.from_branch {
+            Some(pid) => Some(
+                self.branches
+                    .get(pid, now_ms)
+                    .ok_or_else(|| format!("parent branch `{pid}` not found or expired"))?,
+            ),
+            None => None,
+        };
+
+        // Resolve branch CartridgeSlot (candidate bundle/patch, loaded version, parent, or active).
+        let (slot, cartridge_label, candidate_sql_ddl) =
+            if req.cartridge_base64.is_some() || !req.files.is_empty() {
+                let raw_bytes = match &req.cartridge_base64 {
+                    Some(b64) => Some(decode_base64(b64)?),
+                    None => None,
+                };
+                self.compile_branch_cartridge(raw_bytes.as_deref(), &req.files)?
+            } else if let Some(ver) = req.cartridge_version {
+                let s = gen_snap
+                    .slots
+                    .get(&ver)
+                    .cloned()
+                    .ok_or_else(|| format!("cartridge version {ver} is not loaded"))?;
+                (s, format!("version:v{ver}"), None)
+            } else if let Some(ref parent) = parent_branch {
+                (
+                    parent.cartridge_slot(),
+                    parent.cartridge_label.read().unwrap().clone(),
+                    None,
+                )
+            } else {
+                (
+                    Arc::clone(&gen_snap.active_slot),
+                    format!("active:v{}", gen_snap.active_version),
+                    None,
+                )
+            };
+
+        // Check SQL schema safety if a candidate cartridge supplies modified SQL DDL.
+        #[cfg(feature = "sql")]
+        if let Some(ref new_cat) = slot.compiled.sql_catalog
+            && let Some(ref cur_cat) = gen_snap.active_slot.compiled.sql_catalog
+            && candidate_sql_ddl.is_some()
+        {
+            let _ = check_sql_schema_safety(Some(cur_cat), Some(new_cat), req.allow_breaking_ddl)?;
+        }
+
+        // Capture shared base snapshots ONCE so bulk-forked branches pin one epoch.
+        let shared_state_snap = if parent_branch.is_none() {
+            self.state.as_ref().and_then(|s| s.snapshot_for_branch())
+        } else {
+            None
+        };
+        let shared_sql_snap = if parent_branch.is_none() {
+            self.sql.as_ref().map(|s| s.snapshot_for_branch())
+        } else {
+            None
+        };
+
+        let mut created = Vec::with_capacity(count);
+        let mut summaries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let state_branch = if let Some(ref parent) = parent_branch {
+                match &parent.state {
+                    Some(m) => Some(Mutex::new(m.lock().unwrap().fork()?)),
+                    None => None,
+                }
+            } else if let Some(ref app_state) = self.state {
+                Some(Mutex::new(
+                    app_state.fork_branch_from_snapshot(shared_state_snap.as_deref())?,
+                ))
+            } else {
+                None
+            };
+
+            let mut sql_branch = if let Some(ref parent) = parent_branch {
+                parent.sql.as_ref().map(|m| m.lock().unwrap().fork())
+            } else if let Some(ref app_sql) = self.sql {
+                match &shared_sql_snap {
+                    Some(snap) => Some(app_sql.fork_branch_from_snapshot(snap)?),
+                    None => Some(app_sql.fork_branch()),
+                }
+            } else {
+                None
+            };
+
+            if let (Some(sb), Some(ddl)) = (&mut sql_branch, &candidate_sql_ddl) {
+                sb.exec_ddl(ddl)?;
+            }
+
+            let id = self.branches.generate_branch_id();
+            let token = self.branches.generate_branch_token();
+            let clock_off = parent_branch
+                .as_ref()
+                .map_or(0, |p| p.clock_offset_ms.load(Ordering::Relaxed));
+
+            let branch = Arc::new(BeboxBranch {
+                id,
+                token,
+                parent_branch_id: parent_branch.as_ref().map(|p| p.id.clone()),
+                created_at_ms: now_ms,
+                expires_at_ms: AtomicU64::new(expires_at_ms),
+                clock_offset_ms: AtomicI64::new(clock_off),
+                max_overlay_bytes,
+                outbound: outbound_policy.clone(),
+                allow_workers: req.allow_workers,
+                cartridge: RwLock::new(Arc::clone(&slot)),
+                cartridge_label: RwLock::new(cartridge_label.clone()),
+                state: state_branch,
+                sql: sql_branch.map(Mutex::new),
+                outbox: Mutex::new(BranchOutbox::default()),
+                idempotency: Mutex::new(BTreeMap::new()),
+                request_count: AtomicU64::new(0),
+            });
+            summaries.push(branch.summary(true));
+            created.push(branch);
+        }
+
+        self.branches.insert_batch(created, cfg, now_ms)?;
+        Ok(summaries)
+    }
+
+    /// Hot-swaps a per-branch candidate Cartridge (from raw `.cartridge` bytes
+    /// and/or inline file overrides) on one existing branch without affecting
+    /// production or any other branch.
+    pub fn update_branch_cartridge(
+        &self,
+        branch_id: &str,
+        cartridge_bytes: Option<&[u8]>,
+        files: &BTreeMap<String, String>,
+        allow_breaking_ddl: bool,
+    ) -> Result<BranchSummary, String> {
+        let now_ms = self.clock.now_ms();
+        let branch = self
+            .branches
+            .get(branch_id, now_ms)
+            .ok_or_else(|| format!("branch `{branch_id}` not found or expired"))?;
+        let (slot, label, sql_ddl) = self.compile_branch_cartridge(cartridge_bytes, files)?;
+        #[cfg(feature = "sql")]
+        if let Some(ref new_cat) = slot.compiled.sql_catalog
+            && let Some(ref cur_cat) = branch.cartridge_slot().compiled.sql_catalog
+            && sql_ddl.is_some()
+        {
+            let _ = check_sql_schema_safety(Some(cur_cat), Some(new_cat), allow_breaking_ddl)?;
+        }
+        #[cfg(not(feature = "sql"))]
+        let _ = allow_breaking_ddl;
+        if let (Some(sql_mtx), Some(ddl)) = (&branch.sql, &sql_ddl) {
+            sql_mtx.lock().unwrap().exec_ddl(ddl)?;
+        }
+        branch.set_cartridge(slot, label);
+        Ok(branch.summary(false))
+    }
+
+    /// Reaps any expired ephemeral branches and returns the number removed.
+    pub fn reap_expired_branches(&self) -> usize {
+        self.branches.reap_expired(self.clock.now_ms())
+    }
+
+    /// Returns the active `[branches]` configuration.
+    pub fn branches_config(&self) -> BranchesConfig {
+        self.active_slot().compiled.branches.clone()
+    }
+
+    /// Executes one HTTP request isolated inside an ephemeral Copy-on-Write branch.
+    pub async fn handle_request_on_branch(
+        self: &Arc<Self>,
+        branch: Arc<BeboxBranch>,
+        req: http::Request<Bytes>,
+        peer_ip: IpAddr,
+        tls: bool,
+    ) -> HandledResponse {
+        let branch_slot = branch.cartridge_slot();
+        let client_ip = branch_slot.client_ip.resolve(peer_ip, req.headers());
+        let trusted_peer = branch_slot.client_ip.trusts(peer_ip);
+        let raw_query = req.uri().query().map(String::from);
+
+        if let Some(revoked) =
+            self.check_revoked_credential(&branch_slot, req.headers(), raw_query.as_deref())
+        {
+            return revoked_handled_response(
+                revoked,
+                req.uri().path().to_string(),
+                branch_slot.version,
+                self.dev,
+            );
+        }
+
+        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let is_mutating = matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+
+        let idempotency_hdr = match req.headers().get("idempotency-key") {
+            None => None,
+            Some(raw_val) => match raw_val.to_str() {
+                Ok("") => None,
+                Ok(s)
+                    if s.len() <= MAX_IDEMPOTENCY_KEY_LEN
+                        && !s.bytes().any(|b| b < 0x20 || b == 0x7f) =>
+                {
+                    Some(s.to_string())
+                }
+                _ => {
+                    return json_handled_error(
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "error": format!(
+                                "invalid `Idempotency-Key` header (must be valid ASCII/UTF-8 without control characters and <= {MAX_IDEMPOTENCY_KEY_LEN} bytes)"
+                            )
+                        }),
+                        req.uri().path().to_string(),
+                        branch_slot.version,
+                    );
+                }
+            },
+        };
+
+        let req_body_hash = if is_mutating && idempotency_hdr.is_some() {
+            Sha256::digest(req.body()).to_vec()
+        } else {
+            Vec::new()
+        };
+
+        branch.request_count.fetch_add(1, Ordering::Relaxed);
+        let raw_headers = req.headers().clone();
+        let (mut handled_resp, _, _) = self
+            .run_on_slot(
+                &branch_slot,
+                req,
+                raw_headers,
+                raw_query,
+                req_body_hash,
+                client_ip,
+                trusted_peer,
+                tls,
+                seq,
+                idempotency_hdr,
+                false,
+                None,
+                Some(Arc::clone(&branch)),
+            )
+            .await;
+
+        if let Ok(hv) = http::HeaderValue::from_str(&branch.id) {
+            handled_resp.headers.insert("x-bebox-branch", hv);
+        }
+        handled_resp
     }
 
     /// Subscribes to live `dimedb` change events (used by reactive `[[stream]]` SSE routes).
@@ -1872,6 +2375,7 @@ impl BeboxEngine {
                 seq,
                 None,
                 false,
+                None,
                 None,
             )
             .await;
@@ -2072,6 +2576,7 @@ impl BeboxEngine {
                 idempotency_hdr,
                 false,
                 None,
+                None,
             )
             .await;
 
@@ -2094,6 +2599,7 @@ impl BeboxEngine {
                     shadow_id,
                     true,
                     pre_shadow_tx,
+                    None,
                 )
                 .await;
             if !blocked_by_db {
@@ -2132,6 +2638,7 @@ impl BeboxEngine {
         explicit_id: Option<String>,
         shadow_mode: bool,
         pre_shadow_tx: Option<AppTx>,
+        branch: Option<Arc<BeboxBranch>>,
     ) -> (HandledResponse, bool, Option<Value>) {
         let shadow_blocked_by_state = Arc::new(AtomicBool::new(false));
         let host = RequestHost {
@@ -2152,6 +2659,7 @@ impl BeboxEngine {
             shadow_mode,
             shadow_blocked_by_state: Arc::clone(&shadow_blocked_by_state),
             shadow_tx: Arc::new(Mutex::new(pre_shadow_tx)),
+            branch: branch.clone(),
             executed_version: AtomicU64::new(slot.version),
             replayed_idem: Mutex::new(None),
             pending_idem_store: Mutex::new(None),
@@ -2213,23 +2721,41 @@ impl BeboxEngine {
                         hdr_pairs.push((k.as_str().to_string(), s.to_string()));
                     }
                 }
-                let row = StoredHttpRow {
-                    status: status_code,
-                    headers: hdr_pairs,
-                    body: body_out.to_vec(),
-                    stored_at_ms: self.clock.now_ms(),
-                    req_body_hash: pending.req_body_hash,
-                };
-                let sys = Arc::clone(&self.system_db);
-                let _ = run_blocking_io(move || {
-                    sys.put_idempotent_scoped(
+                if let Some(ref br) = branch {
+                    let composite = encode_composite_key(&[
                         &pending.principal_scope,
                         &pending.method,
                         &pending.path,
                         &pending.idem_key,
-                        row,
-                    )
-                });
+                    ]);
+                    br.idempotency.lock().unwrap().insert(
+                        composite,
+                        BranchStoredResponse {
+                            body_hash: pending.req_body_hash,
+                            status: status_code,
+                            headers: hdr_pairs,
+                            body: body_out.to_vec(),
+                        },
+                    );
+                } else {
+                    let row = StoredHttpRow {
+                        status: status_code,
+                        headers: hdr_pairs,
+                        body: body_out.to_vec(),
+                        stored_at_ms: self.clock.now_ms(),
+                        req_body_hash: pending.req_body_hash,
+                    };
+                    let sys = Arc::clone(&self.system_db);
+                    let _ = run_blocking_io(move || {
+                        sys.put_idempotent_scoped(
+                            &pending.principal_scope,
+                            &pending.method,
+                            &pending.path,
+                            &pending.idem_key,
+                            row,
+                        )
+                    });
+                }
             }
         }
 
@@ -2893,6 +3419,7 @@ impl BeboxEngine {
             shadow_tx: Arc::new(Mutex::new(None)),
             shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
+            branch: None,
             workflow_id,
             workflow_suspend: Arc::clone(&workflow_suspend),
         });
@@ -2904,6 +3431,7 @@ impl BeboxEngine {
             &self.native,
             &self.pku,
             false,
+            true,
             &shadow_blocked,
         );
 
@@ -2937,12 +3465,83 @@ struct RequestCapHost {
     shadow_tx: Arc<Mutex<Option<AppTx>>>,
     shadow_tx_ids: Mutex<BTreeSet<u64>>,
     next_tx_id: AtomicU64,
+    branch: Option<Arc<BeboxBranch>>,
     workflow_id: Option<String>,
     workflow_suspend: Arc<Mutex<Option<WorkflowSuspend>>>,
 }
 
+impl RequestCapHost {
+    fn check_branch_budget(&self, br: &BeboxBranch) -> Result<(), String> {
+        self.engine
+            .branches
+            .check_overlay_budget(br, &self.engine.branches_config())
+    }
+
+    fn apply_branch_mirrors(
+        &self,
+        br: &BeboxBranch,
+        changes: &[dimedb_wasm::dynamic::DynamicRowChange],
+    ) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let Some(ref sql_cfg) = self.slot.compiled.sql_config else {
+            return Ok(());
+        };
+        if sql_cfg.mirrors.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref sql_mtx) = br.sql {
+            sql_mtx
+                .lock()
+                .unwrap()
+                .apply_mirror_changes(&sql_cfg.mirrors, changes)?;
+        }
+        Ok(())
+    }
+
+    fn execute_live_outbound(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout: Duration,
+        max_response: u64,
+        req: &OutboundRequest,
+    ) -> Result<OutboundResponse, String> {
+        // Host trampoline: unlock the PKU memory domain briefly to read outbound
+        // credentials, execute the call, and automatically re-lock before returning
+        // to the caller (even across panics).
+        self.engine.pku.with_domain_unlocked(|| {
+            let vault = self.engine.pku.read_all_secrets();
+            let mut injected = BTreeMap::new();
+            for (k, v) in headers {
+                let resolved = vault
+                    .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
+                    .or_else(|| vault.get(&format!("{}:{k}", req.service)))
+                    .cloned()
+                    .unwrap_or_else(|| v.clone());
+                injected.insert(k.clone(), resolved);
+            }
+            self.engine.outbound.execute_with_limits(
+                url,
+                &injected,
+                req,
+                timeout,
+                usize::try_from(max_response).unwrap_or(16 * 1024 * 1024),
+            )
+        })
+    }
+}
+
 impl BoxHost for RequestCapHost {
     fn state_get(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {
+        if let Some(ref br) = self.branch {
+            let st = br
+                .state
+                .as_ref()
+                .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+            return st.lock().unwrap().get_json(table, key);
+        }
         let state = self
             .engine
             .state
@@ -2958,6 +3557,13 @@ impl BoxHost for RequestCapHost {
         after: Option<&Value>,
         limit: usize,
     ) -> Result<Value, String> {
+        if let Some(ref br) = self.branch {
+            let st = br
+                .state
+                .as_ref()
+                .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+            return st.lock().unwrap().list_json(table, after, limit);
+        }
         let state = self
             .engine
             .state
@@ -2974,6 +3580,13 @@ impl BoxHost for RequestCapHost {
         value: &Value,
         limit: usize,
     ) -> Result<Value, String> {
+        if let Some(ref br) = self.branch {
+            let st = br
+                .state
+                .as_ref()
+                .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+            return st.lock().unwrap().find_json(table, index, value, limit);
+        }
         let state = self
             .engine
             .state
@@ -2987,6 +3600,23 @@ impl BoxHost for RequestCapHost {
         if self.shadow_mode {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not mutate dimedb state".to_string());
+        }
+        if let Some(ref br) = self.branch {
+            self.check_branch_budget(br)?;
+            let st = br
+                .state
+                .as_ref()
+                .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+            let now_ms = br.now_ms(self.engine.clock.as_ref());
+            let (res, changes) = st.lock().unwrap().call_json_with_changes(
+                command,
+                request_id,
+                args,
+                Some(now_ms),
+            )?;
+            self.apply_branch_mirrors(br, &changes)?;
+            self.check_branch_budget(br)?;
+            return Ok(res);
         }
         let state = self
             .engine
@@ -3015,6 +3645,13 @@ impl BoxHost for RequestCapHost {
     }
 
     fn state_lookup(&self, request_id: u128) -> Result<Value, String> {
+        if let Some(ref br) = self.branch {
+            let st = br
+                .state
+                .as_ref()
+                .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+            return st.lock().unwrap().lookup_json(request_id);
+        }
         let state = self
             .engine
             .state
@@ -3024,6 +3661,16 @@ impl BoxHost for RequestCapHost {
     }
 
     fn sql_query(&self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        if let Some(ref br) = self.branch {
+            self.check_branch_budget(br)?;
+            let sql_mtx = br
+                .sql
+                .as_ref()
+                .ok_or_else(|| "no [sql] configured in bebox.toml".to_string())?;
+            let res = sql_mtx.lock().unwrap().query_sql_json(sql, params)?;
+            self.check_branch_budget(br)?;
+            return Ok(res);
+        }
         let app_sql = self
             .engine
             .sql
@@ -3057,12 +3704,21 @@ impl BoxHost for RequestCapHost {
     }
 
     fn sql_tx_begin(&self) -> Result<u64, String> {
+        let id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref br) = self.branch {
+            let sql_mtx = br
+                .sql
+                .as_ref()
+                .ok_or_else(|| "no [sql] configured in bebox.toml".to_string())?;
+            let tx = sql_mtx.lock().unwrap().begin_tx();
+            self.open_txs.lock().unwrap().insert(id, tx);
+            return Ok(id);
+        }
         let app_sql = self
             .engine
             .sql
             .as_ref()
             .ok_or_else(|| "no [sql] configured in bebox.toml".to_string())?;
-        let id = self.next_tx_id.fetch_add(1, Ordering::Relaxed);
         if self.shadow_mode {
             // Share one CoW shadow overlay across all `sql.query`, `sql.exec`,
             // and `sql.tx` operations within the same shadow request so writes
@@ -3099,6 +3755,41 @@ impl BoxHost for RequestCapHost {
     }
 
     fn sql_tx_commit(&self, tx_id: u64) -> Result<Value, String> {
+        if let Some(ref br) = self.branch {
+            let tx = self
+                .open_txs
+                .lock()
+                .unwrap()
+                .remove(&tx_id)
+                .ok_or_else(|| format!("unknown or closed sql tx `{tx_id}`"))?;
+            let staged = self
+                .staged_outbox
+                .lock()
+                .unwrap()
+                .remove(&tx_id)
+                .unwrap_or_default();
+            self.check_branch_budget(br)?;
+            let sql_mtx = br
+                .sql
+                .as_ref()
+                .ok_or_else(|| "no [sql] configured in bebox.toml".to_string())?;
+            let seq = sql_mtx.lock().unwrap().commit_tx(tx)?;
+            self.check_branch_budget(br)?;
+            if !staged.is_empty() {
+                let mut outbox = br.outbox.lock().unwrap();
+                for entry in staged {
+                    outbox.jobs.push(BranchRecordedJob {
+                        id: entry.id,
+                        queue: entry.queue,
+                        payload: entry.payload,
+                        run_at_ms: entry.run_at_ms,
+                        dedupe_key: entry.dedupe_key,
+                        recorded_at_ms: entry.created_at_ms,
+                    });
+                }
+            }
+            return Ok(json!({ "committed": true, "seq": seq, "branch": br.id }));
+        }
         if self.shadow_mode {
             if !self.shadow_tx_ids.lock().unwrap().remove(&tx_id) {
                 return Err(format!("unknown or closed sql tx `{tx_id}`"));
@@ -3208,7 +3899,7 @@ impl BoxHost for RequestCapHost {
         if !self.slot.compiled.jobs.iter().any(|j| j.name == queue) {
             return Err(format!("unknown `[[job]]` queue `{queue}`"));
         }
-        let now_ms = self.engine.clock.now_ms();
+        let now_ms = self.now_ms();
         let run_at_ms = now_ms.saturating_add(delay_ms);
         let id = self.engine.next_unique_id("job");
         if self.shadow_mode {
@@ -3232,6 +3923,24 @@ impl BoxHost for RequestCapHost {
             cartridge_version: self.slot.version,
             created_at_ms: now_ms,
         };
+        if let Some(ref br) = self.branch {
+            if !self.open_txs.lock().unwrap().contains_key(&tx_id) {
+                return Err(format!("unknown or closed sql tx `{tx_id}`"));
+            }
+            self.staged_outbox
+                .lock()
+                .unwrap()
+                .entry(tx_id)
+                .or_default()
+                .push(entry);
+            return Ok(json!({
+                "id": id,
+                "queue": queue,
+                "run_at_ms": run_at_ms,
+                "staged": true,
+                "branch": br.id,
+            }));
+        }
         {
             let mut guard = self.open_txs.lock().unwrap();
             let tx = guard
@@ -3264,6 +3973,36 @@ impl BoxHost for RequestCapHost {
         if self.shadow_mode {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not invoke multi_commit".to_string());
+        }
+        if let Some(ref br) = self.branch {
+            self.check_branch_budget(br)?;
+            let state_mtx = br.state.as_ref().ok_or_else(|| {
+                "multi_commit requires [state] configured in bebox.toml".to_string()
+            })?;
+            let sql_mtx = br.sql.as_ref().ok_or_else(|| {
+                "multi_commit requires [sql] configured in bebox.toml".to_string()
+            })?;
+            let mut tx = sql_mtx.lock().unwrap().begin_tx();
+            let sql_res = tx.query_sql_json(sql_stmt, sql_params)?;
+            let now_ms = br.now_ms(self.engine.clock.as_ref());
+            let (state_res, changes) = state_mtx.lock().unwrap().call_json_with_changes(
+                state_command,
+                request_id,
+                state_args,
+                Some(now_ms),
+            )?;
+            let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
+            if committed {
+                let _ = sql_mtx.lock().unwrap().commit_tx(tx)?;
+                self.apply_branch_mirrors(br, &changes)?;
+                self.check_branch_budget(br)?;
+            }
+            return Ok(json!({
+                "committed": committed,
+                "raft_index": 0,
+                "state": state_res,
+                "sql": if committed { sql_res } else { Value::Null },
+            }));
         }
         let state =
             self.engine.state.as_ref().ok_or_else(|| {
@@ -3373,28 +4112,91 @@ impl BoxHost for RequestCapHost {
         let method = req.method.to_ascii_uppercase();
         svc.allows(&method, &req.path)?;
 
-        // Host trampoline: unlock the PKU memory domain briefly to read outbound
-        // credentials, execute the call, and automatically re-lock before returning
-        // to the caller (even across panics).
-        self.engine.pku.with_domain_unlocked(|| {
-            let vault = self.engine.pku.read_all_secrets();
-            let mut injected = BTreeMap::new();
-            for (k, v) in &svc.headers {
-                let resolved = vault
-                    .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
-                    .or_else(|| vault.get(&format!("{}:{k}", req.service)))
-                    .cloned()
-                    .unwrap_or_else(|| v.clone());
-                injected.insert(k.clone(), resolved);
+        if let Some(ref br) = self.branch {
+            let now_ms = br.now_ms(self.engine.clock.as_ref());
+            match &br.outbound {
+                BranchOutboundPolicy::Block => {
+                    return Err(format!(
+                        "ephemeral branch `{}` blocked outbound call `{} {} {}` (outbound policy = block)",
+                        br.id, method, req.service, req.path
+                    ));
+                }
+                BranchOutboundPolicy::Mock(rules) => {
+                    let rule = rules.iter().find(|r| r.matches(&req)).ok_or_else(|| {
+                        format!(
+                            "ephemeral branch `{}` has no mock rule matching `{} {} {}`",
+                            br.id, method, req.service, req.path
+                        )
+                    })?;
+                    let resp = rule.to_response();
+                    br.outbox
+                        .lock()
+                        .unwrap()
+                        .outbound_calls
+                        .push(BranchRecordedOutbound {
+                            service: req.service.clone(),
+                            method,
+                            path: req.path.clone(),
+                            mocked: true,
+                            status: resp.status,
+                            recorded_at_ms: now_ms,
+                        });
+                    return Ok(resp);
+                }
+                BranchOutboundPolicy::ReadOnly => {
+                    if !matches!(method.as_str(), "GET" | "HEAD") {
+                        return Err(format!(
+                            "ephemeral branch `{}` blocked non-readonly outbound call `{} {} {}`",
+                            br.id, method, req.service, req.path
+                        ));
+                    }
+                    let resp = self.execute_live_outbound(
+                        &svc.url,
+                        &svc.headers,
+                        svc.timeout,
+                        svc.max_response,
+                        &req,
+                    )?;
+                    br.outbox
+                        .lock()
+                        .unwrap()
+                        .outbound_calls
+                        .push(BranchRecordedOutbound {
+                            service: req.service.clone(),
+                            method,
+                            path: req.path.clone(),
+                            mocked: false,
+                            status: resp.status,
+                            recorded_at_ms: now_ms,
+                        });
+                    return Ok(resp);
+                }
+                BranchOutboundPolicy::Live => {
+                    let resp = self.execute_live_outbound(
+                        &svc.url,
+                        &svc.headers,
+                        svc.timeout,
+                        svc.max_response,
+                        &req,
+                    )?;
+                    br.outbox
+                        .lock()
+                        .unwrap()
+                        .outbound_calls
+                        .push(BranchRecordedOutbound {
+                            service: req.service.clone(),
+                            method,
+                            path: req.path.clone(),
+                            mocked: false,
+                            status: resp.status,
+                            recorded_at_ms: now_ms,
+                        });
+                    return Ok(resp);
+                }
             }
-            self.engine.outbound.execute_with_limits(
-                &svc.url,
-                &injected,
-                &req,
-                svc.timeout,
-                usize::try_from(svc.max_response).unwrap_or(16 * 1024 * 1024),
-            )
-        })
+        }
+
+        self.execute_live_outbound(&svc.url, &svc.headers, svc.timeout, svc.max_response, &req)
     }
 
     fn call_fn(&self, name: &str, args: &Value) -> Result<Value, String> {
@@ -3423,6 +4225,7 @@ impl BoxHost for RequestCapHost {
             context: Map::new(),
         };
 
+        let allow_workers = self.branch.as_ref().is_none_or(|b| b.allow_workers);
         let sub_cap: Arc<dyn BoxHost> = Arc::new(RequestCapHost {
             engine: Arc::clone(&self.engine),
             slot: Arc::clone(&self.slot),
@@ -3439,6 +4242,7 @@ impl BoxHost for RequestCapHost {
             shadow_tx: Arc::clone(&self.shadow_tx),
             shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
+            branch: self.branch.clone(),
             workflow_id: self.workflow_id.clone(),
             workflow_suspend: Arc::clone(&self.workflow_suspend),
         });
@@ -3452,6 +4256,7 @@ impl BoxHost for RequestCapHost {
                 &self.engine.native,
                 &self.engine.pku,
                 self.shadow_mode,
+                allow_workers,
                 &self.shadow_blocked_by_state,
             )
             .map_err(|e| e.to_string())?;
@@ -3464,7 +4269,11 @@ impl BoxHost for RequestCapHost {
     }
 
     fn now_ms(&self) -> u64 {
-        self.engine.clock.now_ms()
+        if let Some(ref br) = self.branch {
+            br.now_ms(self.engine.clock.as_ref())
+        } else {
+            self.engine.clock.now_ms()
+        }
     }
 
     fn rand_u64(&self) -> u64 {
@@ -3508,11 +4317,64 @@ impl BoxHost for RequestCapHost {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not enqueue live jobs".to_string());
         }
+        if let Some(ref br) = self.branch {
+            if !self.slot.compiled.jobs.iter().any(|j| j.name == queue) {
+                return Err(format!("unknown `[[job]]` queue `{queue}`"));
+            }
+            let now_ms = br.now_ms(self.engine.clock.as_ref());
+            let run_at_ms = now_ms.saturating_add(delay_ms);
+            let id = self.engine.next_unique_id("job");
+            let mut outbox = br.outbox.lock().unwrap();
+            if let Some(dk) = dedupe_key
+                && let Some(existing) = outbox
+                    .jobs
+                    .iter()
+                    .find(|j| j.queue == queue && j.dedupe_key.as_deref() == Some(dk))
+            {
+                return Ok(json!({
+                    "id": existing.id,
+                    "queue": queue,
+                    "run_at_ms": existing.run_at_ms,
+                    "deduplicated": true,
+                    "branch": br.id,
+                }));
+            }
+            outbox.jobs.push(BranchRecordedJob {
+                id: id.clone(),
+                queue: queue.to_string(),
+                payload: payload.clone(),
+                run_at_ms,
+                dedupe_key: dedupe_key.map(str::to_string),
+                recorded_at_ms: now_ms,
+            });
+            return Ok(json!({
+                "id": id,
+                "queue": queue,
+                "run_at_ms": run_at_ms,
+                "deduplicated": false,
+                "branch": br.id,
+            }));
+        }
         self.engine
             .enqueue_job_for_slot(&self.slot, queue, payload, delay_ms, dedupe_key)
     }
 
     fn get_job(&self, job_id: &str) -> Result<Option<Value>, String> {
+        if let Some(ref br) = self.branch {
+            let outbox = br.outbox.lock().unwrap();
+            if let Some(j) = outbox.jobs.iter().find(|j| j.id == job_id) {
+                return Ok(Some(json!({
+                    "id": j.id,
+                    "queue": j.queue,
+                    "payload": j.payload,
+                    "status": "pending",
+                    "run_at_ms": j.run_at_ms,
+                    "dedupe_key": j.dedupe_key,
+                    "recorded_at_ms": j.recorded_at_ms,
+                    "branch": br.id,
+                })));
+            }
+        }
         Ok(self.engine.system_db.get_job(job_id).map(|j| j.to_json()))
     }
 
@@ -3520,6 +4382,12 @@ impl BoxHost for RequestCapHost {
         if self.shadow_mode {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not cancel live jobs".to_string());
+        }
+        if let Some(ref br) = self.branch {
+            let mut outbox = br.outbox.lock().unwrap();
+            let before = outbox.jobs.len();
+            outbox.jobs.retain(|j| j.id != job_id);
+            return Ok(outbox.jobs.len() < before);
         }
         let now_ms = self.engine.clock.now_ms();
         run_blocking_io(|| self.engine.system_db.cancel_job(job_id, now_ms))
@@ -3535,11 +4403,53 @@ impl BoxHost for RequestCapHost {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not start live workflows".to_string());
         }
+        if let Some(ref br) = self.branch {
+            if !self.slot.compiled.workflows.iter().any(|w| w.name == name) {
+                return Err(format!("unknown `[[workflow]]` `{name}`"));
+            }
+            let now_ms = br.now_ms(self.engine.clock.as_ref());
+            let id = match run_id.filter(|s| !s.is_empty()) {
+                Some(custom) => custom.to_string(),
+                None => self.engine.next_unique_id("wf"),
+            };
+            let mut outbox = br.outbox.lock().unwrap();
+            let created = if outbox.workflows.iter().any(|w| w.id == id) {
+                false
+            } else {
+                outbox.workflows.push(BranchRecordedWorkflow {
+                    id: id.clone(),
+                    name: name.to_string(),
+                    input: input.clone(),
+                    recorded_at_ms: now_ms,
+                });
+                true
+            };
+            return Ok(json!({
+                "id": id,
+                "name": name,
+                "created": created,
+                "cartridge_version": self.slot.version,
+                "branch": br.id,
+            }));
+        }
         self.engine
             .start_workflow_for_slot(&self.slot, name, input, run_id)
     }
 
     fn get_workflow(&self, workflow_id: &str) -> Result<Option<Value>, String> {
+        if let Some(ref br) = self.branch {
+            let outbox = br.outbox.lock().unwrap();
+            if let Some(w) = outbox.workflows.iter().find(|w| w.id == workflow_id) {
+                return Ok(Some(json!({
+                    "id": w.id,
+                    "name": w.name,
+                    "input": w.input,
+                    "status": "recorded",
+                    "recorded_at_ms": w.recorded_at_ms,
+                    "branch": br.id,
+                })));
+            }
+        }
         Ok(self
             .engine
             .system_db
@@ -3557,6 +4467,22 @@ impl BoxHost for RequestCapHost {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not signal live workflows".to_string());
         }
+        if let Some(ref br) = self.branch {
+            let exists = br
+                .outbox
+                .lock()
+                .unwrap()
+                .workflows
+                .iter()
+                .any(|w| w.id == workflow_id);
+            return Ok(json!({
+                "delivered": true,
+                "workflow_id": workflow_id,
+                "event": event,
+                "workflow_exists": exists,
+                "branch": br.id,
+            }));
+        }
         self.engine.signal_workflow(workflow_id, event, payload)
     }
 
@@ -3564,6 +4490,12 @@ impl BoxHost for RequestCapHost {
         if self.shadow_mode {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not cancel live workflows".to_string());
+        }
+        if let Some(ref br) = self.branch {
+            let mut outbox = br.outbox.lock().unwrap();
+            let before = outbox.workflows.len();
+            outbox.workflows.retain(|w| w.id != workflow_id);
+            return Ok(outbox.workflows.len() < before);
         }
         let now_ms = self.engine.clock.now_ms();
         run_blocking_io(|| self.engine.system_db.cancel_workflow(workflow_id, now_ms))
@@ -3706,6 +4638,7 @@ struct RequestHost {
     shadow_mode: bool,
     shadow_blocked_by_state: Arc<AtomicBool>,
     shadow_tx: Arc<Mutex<Option<AppTx>>>,
+    branch: Option<Arc<BeboxBranch>>,
     executed_version: AtomicU64,
     replayed_idem: Mutex<Option<(StoredHttpRow, u64)>>,
     pending_idem_store: Mutex<Option<PendingIdemStore>>,
@@ -3743,9 +4676,9 @@ impl PipelineHost for RequestHost {
     fn store(&self) -> Self::Store {
         let rseq = self.read_seq.load(Ordering::Acquire);
         let sql_rseq = self.sql_read_seq.load(Ordering::Acquire);
-        if self.shadow_mode {
-            // Shadow requests bypass the live HTTP cache so they always execute the
-            // staged cartridge code and never pollute production cache entries.
+        if self.shadow_mode || self.branch.is_some() {
+            // Shadow and ephemeral branch requests bypass the live HTTP cache so they
+            // always see branch/staged state and never pollute production cache entries.
             let clock = Arc::clone(&self.engine.clock);
             ReadSetCache::new_with_clock(Arc::new(move || clock.now_ms())).for_request_opt_seqs(
                 self.read_set.get().cloned(),
@@ -3761,7 +4694,11 @@ impl PipelineHost for RequestHost {
 
     #[inline]
     fn now_ms(&self) -> u64 {
-        self.engine.clock.now_ms()
+        if let Some(ref br) = self.branch {
+            br.now_ms(self.engine.clock.as_ref())
+        } else {
+            self.engine.clock.now_ms()
+        }
     }
 
     #[inline]
@@ -3913,78 +4850,129 @@ impl PipelineHost for RequestHost {
         {
             let composite =
                 encode_composite_key(&[p_scope, &request.method, &request.path, idem_key]);
-            if let Some(stored) = self.engine.system_db.get_idempotent_scoped(
-                p_scope,
-                &request.method,
-                &request.path,
-                idem_key,
-            ) {
-                if !stored.req_body_hash.is_empty()
-                    && !ct_eq(&stored.req_body_hash, &self.req_body_hash)
+            if let Some(ref br) = self.branch {
+                if let Some(stored) = br.idempotency.lock().unwrap().get(&composite).cloned() {
+                    if !stored.body_hash.is_empty()
+                        && !ct_eq(&stored.body_hash, &self.req_body_hash)
+                    {
+                        let mut proto_resp = unsworn_proto::Response::new(request.id, 422);
+                        proto_resp.json = Some(ProtoJson::Value(json!({
+                            "error": "Idempotency-Key cannot be reused with a different request payload"
+                        })));
+                        return Ok(Reply::Response {
+                            response: proto_resp,
+                            body: Body::Empty,
+                        });
+                    }
+                    if self.engine.dev {
+                        self.steps
+                            .lock()
+                            .unwrap()
+                            .push("Idempotency(BranchHit)".to_string());
+                    }
+                    let ver = self.slot.version;
+                    self.executed_version.store(ver, Ordering::Release);
+                    *self.replayed_idem.lock().unwrap() = Some((
+                        StoredHttpRow {
+                            status: stored.status,
+                            headers: stored.headers,
+                            body: stored.body,
+                            stored_at_ms: br.now_ms(self.engine.clock.as_ref()),
+                            req_body_hash: stored.body_hash,
+                        },
+                        ver,
+                    ));
+                    let proto_resp = unsworn_proto::Response::new(request.id, 200);
+                    return Ok(Reply::Response {
+                        response: proto_resp,
+                        body: Body::Empty,
+                    });
+                }
+            } else {
+                if let Some(stored) = self.engine.system_db.get_idempotent_scoped(
+                    p_scope,
+                    &request.method,
+                    &request.path,
+                    idem_key,
+                ) {
+                    if !stored.req_body_hash.is_empty()
+                        && !ct_eq(&stored.req_body_hash, &self.req_body_hash)
+                    {
+                        let mut proto_resp = unsworn_proto::Response::new(request.id, 422);
+                        proto_resp.json = Some(ProtoJson::Value(json!({
+                            "error": "Idempotency-Key cannot be reused with a different request payload"
+                        })));
+                        return Ok(Reply::Response {
+                            response: proto_resp,
+                            body: Body::Empty,
+                        });
+                    }
+                    if self.engine.dev {
+                        self.steps
+                            .lock()
+                            .unwrap()
+                            .push("Idempotency(Hit)".to_string());
+                    }
+                    let ver = self
+                        .engine
+                        .system_db
+                        .get_workflow_version_scoped(
+                            p_scope,
+                            &request.method,
+                            &request.path,
+                            idem_key,
+                        )
+                        .unwrap_or(self.slot.version);
+                    self.executed_version.store(ver, Ordering::Release);
+                    *self.replayed_idem.lock().unwrap() = Some((stored, ver));
+                    let proto_resp = unsworn_proto::Response::new(request.id, 200);
+                    return Ok(Reply::Response {
+                        response: proto_resp,
+                        body: Body::Empty,
+                    });
+                }
+
                 {
-                    let mut proto_resp = unsworn_proto::Response::new(request.id, 422);
-                    proto_resp.json = Some(ProtoJson::Value(json!({
-                        "error": "Idempotency-Key cannot be reused with a different request payload"
-                    })));
-                    return Ok(Reply::Response {
-                        response: proto_resp,
-                        body: Body::Empty,
-                    });
+                    let mut inflight = self.engine.inflight_idem.lock().unwrap();
+                    if !inflight.insert(composite.clone()) {
+                        let mut proto_resp = unsworn_proto::Response::new(request.id, 409);
+                        proto_resp.json = Some(ProtoJson::Value(json!({
+                            "error": "a request with this Idempotency-Key is currently in progress"
+                        })));
+                        return Ok(Reply::Response {
+                            response: proto_resp,
+                            body: Body::Empty,
+                        });
+                    }
                 }
-                if self.engine.dev {
-                    self.steps
-                        .lock()
-                        .unwrap()
-                        .push("Idempotency(Hit)".to_string());
-                }
-                let ver = self
-                    .engine
-                    .system_db
-                    .get_workflow_version_scoped(p_scope, &request.method, &request.path, idem_key)
-                    .unwrap_or(self.slot.version);
-                self.executed_version.store(ver, Ordering::Release);
-                *self.replayed_idem.lock().unwrap() = Some((stored, ver));
-                let proto_resp = unsworn_proto::Response::new(request.id, 200);
-                return Ok(Reply::Response {
-                    response: proto_resp,
-                    body: Body::Empty,
+                _inflight_guard = Some(InflightIdemGuard {
+                    engine: Arc::clone(&self.engine),
+                    key: composite,
                 });
-            }
 
-            {
-                let mut inflight = self.engine.inflight_idem.lock().unwrap();
-                if !inflight.insert(composite.clone()) {
-                    let mut proto_resp = unsworn_proto::Response::new(request.id, 409);
-                    proto_resp.json = Some(ProtoJson::Value(json!({
-                        "error": "a request with this Idempotency-Key is currently in progress"
-                    })));
-                    return Ok(Reply::Response {
-                        response: proto_resp,
-                        body: Body::Empty,
-                    });
+                let snap = self.engine.generations.load();
+                let active_ver = snap.active_slot.version;
+                let p_scope_owned = p_scope.clone();
+                let m_str = request.method.clone();
+                let p_str = request.path.clone();
+                let k_str = idem_key.clone();
+                let sys = Arc::clone(&self.engine.system_db);
+                let pinned = run_blocking_io(move || {
+                    sys.pin_workflow_version_scoped(
+                        &p_scope_owned,
+                        &m_str,
+                        &p_str,
+                        &k_str,
+                        active_ver,
+                    )
+                })
+                .unwrap_or(self.slot.version);
+                if let Some(pinned_slot) = snap.slots.get(&pinned) {
+                    exec_slot = Arc::clone(pinned_slot);
                 }
+                self.executed_version
+                    .store(exec_slot.version, Ordering::Release);
             }
-            _inflight_guard = Some(InflightIdemGuard {
-                engine: Arc::clone(&self.engine),
-                key: composite,
-            });
-
-            let snap = self.engine.generations.load();
-            let active_ver = snap.active_slot.version;
-            let p_scope_owned = p_scope.clone();
-            let m_str = request.method.clone();
-            let p_str = request.path.clone();
-            let k_str = idem_key.clone();
-            let sys = Arc::clone(&self.engine.system_db);
-            let pinned = run_blocking_io(move || {
-                sys.pin_workflow_version_scoped(&p_scope_owned, &m_str, &p_str, &k_str, active_ver)
-            })
-            .unwrap_or(self.slot.version);
-            if let Some(pinned_slot) = snap.slots.get(&pinned) {
-                exec_slot = Arc::clone(pinned_slot);
-            }
-            self.executed_version
-                .store(exec_slot.version, Ordering::Release);
         }
 
         let req_id = if principal_scope.is_some() {
@@ -4000,6 +4988,7 @@ impl PipelineHost for RequestHost {
             )
         });
         let journal_scope = if !self.shadow_mode
+            && self.branch.is_none()
             && is_mutating
             && let Some(ref p_scope) = principal_scope
         {
@@ -4025,6 +5014,7 @@ impl PipelineHost for RequestHost {
             context: request.context,
         };
 
+        let allow_workers = self.branch.as_ref().is_none_or(|b| b.allow_workers);
         let cap_host: Arc<dyn BoxHost> = Arc::new(RequestCapHost {
             engine: Arc::clone(&self.engine),
             slot: Arc::clone(&exec_slot),
@@ -4041,6 +5031,7 @@ impl PipelineHost for RequestHost {
             shadow_tx: Arc::clone(&self.shadow_tx),
             shadow_tx_ids: Mutex::new(BTreeSet::new()),
             next_tx_id: AtomicU64::new(1),
+            branch: self.branch.clone(),
             workflow_id: None,
             workflow_suspend: Arc::new(Mutex::new(None)),
         });
@@ -4058,6 +5049,7 @@ impl PipelineHost for RequestHost {
                 &self.engine.native,
                 &self.engine.pku,
                 shadow_mode,
+                allow_workers,
                 &self.shadow_blocked_by_state,
             )?
         } else {
@@ -4074,6 +5066,7 @@ impl PipelineHost for RequestHost {
                     &native,
                     &pku,
                     shadow_mode,
+                    allow_workers,
                     &shadow_blocked,
                 )
             })
@@ -4123,6 +5116,25 @@ impl PipelineHost for RequestHost {
             ForwardInfo, forward_context, response_headers, rewrite, rewrite_to,
         };
         use unsworn_core::project::Target;
+
+        if let Some(ref br) = self.branch {
+            let method = request.request.method().as_str();
+            let allowed = match &br.outbound {
+                BranchOutboundPolicy::Live => true,
+                BranchOutboundPolicy::ReadOnly => matches!(method, "GET" | "HEAD"),
+                BranchOutboundPolicy::Block | BranchOutboundPolicy::Mock(_) => false,
+            };
+            if !allowed {
+                return problem_response(Problem::new(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "ephemeral branch `{}` blocked upstream proxy call `{method}` (outbound policy = {})",
+                        br.id,
+                        br.outbound.as_str()
+                    ),
+                ));
+            }
+        }
 
         let (mut parts, body_enum) = request.request.into_parts();
         let body_bytes = match body_enum {

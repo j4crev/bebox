@@ -155,6 +155,11 @@ Multi-step handlers (*"reserve in `dimedb` → call external webhook via `ctx.fe
 
 `[[stream]]` routes subscribe directly to `[state]` (`state_table = "..."`) or `[sql]` (`sql_table = "..."`) live change feeds in-process and push column-named JSON row deltas + primary keys to HTTP Server-Sent Events clients (with optional `key_query` filtering and `unsworn-core` auth rules) with zero external pub/sub infrastructure.
 
+### 4.5 Ephemeral Copy-on-Write Branches & Per-Branch Candidate Cartridges
+**Why:** Running parallel AI agent swarms, speculative dry-runs, or PR previews against live data normally requires provisioning separate database clones and app containers—costing seconds to minutes and gigabytes of RAM per sandbox.
+
+Because both `dimedb` (`CowBTreeMap::fork_overlay()`) and `rodedb` (`Branch` over pinned MVCC `StoreSnapshot` + `Arc<BTreeMap>` overlay) support `O(1)` immutable snapshot sharing with `O(Δ)` in-memory write overlays, `BeboxEngine` can bulk-fork 100+ isolated backend sandboxes in microseconds. Each `BeboxBranch` pins `[state]` and `[sql]`, updates `[[sql.mirror]]` synchronously inside its overlay, enforces outbound isolation (`block`/`mock`/`readonly`/`live`), records jobs/workflows in an inspectable `outbox`, supports virtual clock offsets (`advance_clock`), and can even mount a per-branch candidate `CartridgeSlot` (bundle or inline file patch + additive SQL DDL) without touching production traffic, cache, or secrets. See [docs/branches.md](branches.md).
+
 ---
 
 ## 5. Workspace Layout & Roadmap

@@ -188,16 +188,156 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Materialize an isolated local branch copy of a backup snapshot (for previews, migrations, or `bebox sim`).
+    /// Manage live Ephemeral CoW Branches (`create`, `ls`, `inspect`, `diff`, `cartridge`, `advance-clock`, `rm`),
+    /// or materialize an isolated local branch copy from S3/R2 PITR backups (`bebox branch <name>`).
+    #[command(args_conflicts_with_subcommands = true)]
     Branch {
-        /// Branch name (created under `.bebox/branches/<name>`).
-        name: String,
-        /// Optional target PITR timestamp (`RFC3339` UTC or epoch ms).
+        #[command(subcommand)]
+        action: Option<BranchAction>,
+        /// Offline PITR backup branch name (created under `.bebox/branches/<name>`).
+        name: Option<String>,
+        /// Optional target PITR timestamp (`RFC3339` UTC or epoch ms) for offline backup branches.
         #[arg(long)]
         to: Option<String>,
-        /// Overwrite an existing local branch directory of the same name.
+        /// Overwrite an existing local offline backup branch directory of the same name.
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum BranchAction {
+    /// Fork one or more live Ephemeral CoW Branches on a running `bebox` server (`POST /_bebox/branches`).
+    Create {
+        /// Target `bebox` HTTP or HTTPS URL.
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        /// Admin Bearer token matching `[admin].token` (or `BEBOX_ADMIN_TOKEN`).
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        /// Optional path to a custom CA certificate PEM to trust.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Skip TLS certificate verification (for self-signed dev servers only).
+        #[arg(long)]
+        insecure: bool,
+        /// Number of sibling branches to bulk-fork against one shared snapshot.
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+        /// Optional parent branch ID to fork from (branch-of-a-branch).
+        #[arg(long)]
+        from_branch: Option<String>,
+        /// Optional TTL in seconds (clamped to `[branches].max_ttl_secs`).
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Optional per-branch overlay memory cap in MiB.
+        #[arg(long)]
+        max_overlay_mb: Option<usize>,
+        /// Outbound HTTP policy (`block`, `mock`, `readonly`, `live`).
+        #[arg(long)]
+        outbound: Option<String>,
+        /// Allow Tier 3 subprocess workers inside this branch.
+        #[arg(long)]
+        allow_workers: bool,
+        /// Pin an existing loaded Cartridge version on the server.
+        #[arg(long)]
+        cartridge_version: Option<u64>,
+        /// Path to a packed `.cartridge` file to run exclusively inside the new branch(es).
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
+        /// Inline project file override (`relative/path=local_file_path`) layered over the active project (repeatable).
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Allow breaking SQL DDL in a candidate Cartridge on this branch.
+        #[arg(long)]
+        allow_breaking_ddl: bool,
+    },
+    /// List active Ephemeral CoW Branches on a running `bebox` server (`GET /_bebox/branches`).
+    Ls {
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Inspect metadata and overlay stats for one branch (`GET /_bebox/branches/{id}`).
+    Inspect {
+        /// Branch ID.
+        id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Show the structured `[state]`, `[sql]`, and outbox diff for one branch (`GET /_bebox/branches/{id}/diff`).
+    Diff {
+        /// Branch ID.
+        id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Hot-swap a candidate `.cartridge` or file override onto one existing branch (`POST /_bebox/branches/{id}/cartridge`).
+    Cartridge {
+        /// Branch ID.
+        id: String,
+        /// Optional path to a packed `.cartridge` file.
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
+        /// Inline project file override (`relative/path=local_file_path`, repeatable).
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Allow breaking SQL DDL on this branch.
+        #[arg(long)]
+        allow_breaking_ddl: bool,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Advance a branch's virtual clock by `delta_ms` milliseconds (`POST /_bebox/branches/{id}/advance-clock`).
+    AdvanceClock {
+        /// Branch ID.
+        id: String,
+        /// Offset delta in milliseconds (e.g. `60000` for +1 minute).
+        delta_ms: i64,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Destroy an ephemeral branch and release its snapshot pins immediately (`DELETE /_bebox/branches/{id}`).
+    Rm {
+        /// Branch ID.
+        id: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
     },
 }
 
@@ -1039,7 +1179,24 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Command::Branch { name, to, force } => {
+        Command::Branch {
+            action: Some(action),
+            ..
+        } => {
+            return run_branch_action(action).await;
+        }
+        Command::Branch {
+            action: None,
+            name,
+            to,
+            force,
+        } => {
+            let Some(name) = name else {
+                eprintln!(
+                    "error: specify a branch subcommand (`create`, `ls`, `inspect`, `diff`, `cartridge`, `advance-clock`, `rm`) or an offline PITR backup branch name"
+                );
+                return ExitCode::FAILURE;
+            };
             if name.trim().is_empty()
                 || name.contains('/')
                 || name.contains('\\')
@@ -1334,9 +1491,384 @@ async fn run_upgrade(
     }
 }
 
+async fn run_branch_action(action: BranchAction) -> ExitCode {
+    match action {
+        BranchAction::Create {
+            url,
+            token,
+            ca_cert,
+            insecure,
+            count,
+            from_branch,
+            ttl,
+            max_overlay_mb,
+            outbound,
+            allow_workers,
+            cartridge_version,
+            cartridge,
+            files,
+            allow_breaking_ddl,
+        } => {
+            let cartridge_base64 = match cartridge {
+                Some(path) => match std::fs::read(&path) {
+                    Ok(bytes) => Some(encode_base64(&bytes)),
+                    Err(e) => {
+                        eprintln!("error reading cartridge `{}`: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let file_map = match parse_file_overrides(&files) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let payload = serde_json::json!({
+                "count": count.max(1),
+                "from_branch": from_branch,
+                "ttl_secs": ttl,
+                "max_overlay_mb": max_overlay_mb,
+                "outbound": outbound,
+                "allow_workers": allow_workers,
+                "cartridge_version": cartridge_version,
+                "cartridge_base64": cartridge_base64,
+                "files": file_map,
+                "allow_breaking_ddl": allow_breaking_ddl,
+            });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            let endpoint = format!("{}/_bebox/branches", url.trim_end_matches('/'));
+            send_admin_branch_req(
+                http::Method::POST,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                Some("application/json"),
+                body,
+            )
+            .await
+        }
+        BranchAction::Ls {
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            let endpoint = format!("{}/_bebox/branches", url.trim_end_matches('/'));
+            send_admin_branch_req(
+                http::Method::GET,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                None,
+                Bytes::new(),
+            )
+            .await
+        }
+        BranchAction::Inspect {
+            id,
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            let endpoint = format!("{}/_bebox/branches/{id}", url.trim_end_matches('/'));
+            send_admin_branch_req(
+                http::Method::GET,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                None,
+                Bytes::new(),
+            )
+            .await
+        }
+        BranchAction::Diff {
+            id,
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            let endpoint = format!("{}/_bebox/branches/{id}/diff", url.trim_end_matches('/'));
+            send_admin_branch_req(
+                http::Method::GET,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                None,
+                Bytes::new(),
+            )
+            .await
+        }
+        BranchAction::Cartridge {
+            id,
+            cartridge,
+            files,
+            allow_breaking_ddl,
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            if cartridge.is_none() && files.is_empty() {
+                eprintln!("error: specify `--cartridge <path>` and/or `--file <rel=local>`");
+                return ExitCode::FAILURE;
+            }
+            let cartridge_base64 = match cartridge {
+                Some(path) => match std::fs::read(&path) {
+                    Ok(bytes) => Some(encode_base64(&bytes)),
+                    Err(e) => {
+                        eprintln!("error reading cartridge `{}`: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let file_map = match parse_file_overrides(&files) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let payload = serde_json::json!({
+                "cartridge_base64": cartridge_base64,
+                "files": file_map,
+                "allow_breaking_ddl": allow_breaking_ddl,
+            });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            let endpoint = format!(
+                "{}/_bebox/branches/{id}/cartridge",
+                url.trim_end_matches('/')
+            );
+            send_admin_branch_req(
+                http::Method::POST,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                Some("application/json"),
+                body,
+            )
+            .await
+        }
+        BranchAction::AdvanceClock {
+            id,
+            delta_ms,
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            let payload = serde_json::json!({ "delta_ms": delta_ms });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            let endpoint = format!(
+                "{}/_bebox/branches/{id}/advance-clock",
+                url.trim_end_matches('/')
+            );
+            send_admin_branch_req(
+                http::Method::POST,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                Some("application/json"),
+                body,
+            )
+            .await
+        }
+        BranchAction::Rm {
+            id,
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            let endpoint = format!("{}/_bebox/branches/{id}", url.trim_end_matches('/'));
+            send_admin_branch_req(
+                http::Method::DELETE,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                None,
+                Bytes::new(),
+            )
+            .await
+        }
+    }
+}
+
+fn parse_file_overrides(
+    entries: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for entry in entries {
+        let Some((rel, local)) = entry.split_once('=') else {
+            return Err(format!(
+                "invalid `--file` value `{entry}` (expected `relative/path=local_file_path`)"
+            ));
+        };
+        let contents = std::fs::read_to_string(local)
+            .map_err(|e| format!("failed reading `--file` override `{local}`: {e}"))?;
+        map.insert(rel.trim().to_string(), contents);
+    }
+    Ok(map)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+async fn send_admin_branch_req(
+    method: http::Method,
+    endpoint: &str,
+    token: Option<&str>,
+    ca_cert: Option<&std::path::Path>,
+    insecure: bool,
+    content_type: Option<&str>,
+    body: Bytes,
+) -> ExitCode {
+    let extra_ca_bytes = match ca_cert {
+        Some(p) => match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("error reading --ca-cert `{}`: {e}", p.display());
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let extra_slices: Vec<&[u8]> = extra_ca_bytes
+        .as_deref()
+        .map(|b| vec![b])
+        .unwrap_or_default();
+    let client = match build_https_client(&extra_slices, insecure) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error initializing HTTPS client: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut builder = http::Request::builder().method(method).uri(endpoint);
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    if let Some(ct) = content_type {
+        builder = builder.header("content-type", ct);
+    }
+    let req = match builder.body(Full::new(body)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("invalid branch endpoint URL `{endpoint}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match client.request(req).await {
+        Ok(resp) => {
+            let status = resp.status();
+            let resp_body = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&resp_body) {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&parsed)
+                        .unwrap_or_else(|_| String::from_utf8_lossy(&resp_body).into_owned())
+                );
+            } else {
+                println!(
+                    "{} {}",
+                    status.as_u16(),
+                    String::from_utf8_lossy(&resp_body)
+                );
+            }
+            if status.is_success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("branch request failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_cli_supports_live_subcommands_and_offline_pitr() {
+        let parsed = Cli::try_parse_from([
+            "bebox",
+            "branch",
+            "create",
+            "--count",
+            "10",
+            "--ttl",
+            "60",
+            "--outbound",
+            "block",
+        ])
+        .expect("live branch create");
+        assert!(matches!(
+            parsed.command,
+            Command::Branch {
+                action: Some(BranchAction::Create { count: 10, .. }),
+                ..
+            }
+        ));
+
+        let offline = Cli::try_parse_from([
+            "bebox",
+            "branch",
+            "prod-debug",
+            "--to",
+            "2026-12-04T23:55:00Z",
+        ])
+        .expect("offline pitr branch");
+        assert!(matches!(
+            offline.command,
+            Command::Branch {
+                action: None,
+                name: Some(ref n),
+                ..
+            } if n == "prod-debug"
+        ));
+    }
 
     #[test]
     fn upgrade_points_to_github_not_bebox_run() {
