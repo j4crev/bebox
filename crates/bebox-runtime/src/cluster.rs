@@ -230,11 +230,7 @@ impl BeboxClusterNode {
         if let Some(ct) = cfg.compact_threshold {
             sys_raft_cfg.compact_threshold = ct;
         }
-        sys_raft_cfg.options = Options {
-            log_size: 4 << 20,
-            abort_on_writer_panic: true,
-            ..Options::default()
-        };
+        sys_raft_cfg.options = SystemDb::default_options();
 
         // When `[sql]` is configured without `[state]`, `sys_consensus` owns `[sql]` replication
         // and bundles `rodedb` CoW snapshots into Raft `InstallSnapshot`.

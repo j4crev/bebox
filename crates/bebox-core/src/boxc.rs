@@ -381,8 +381,8 @@ pub fn generate_native_crate(
     };
 
     let tier0_deps = if tier0_fused {
-        "dimedb = { git = \"https://github.com/j4crev/dimedb\", branch = \"main\" }\n\
-         dimedb-wasm = { git = \"https://github.com/j4crev/dimedb\", branch = \"main\" }\n\
+        "dimedb = \"0.6.0\"\n\
+         dimedb-wasm = \"0.6.0\"\n\
          serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
          serde_json = \"1.0.154\"\n"
             .to_string()

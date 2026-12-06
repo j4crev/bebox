@@ -12,8 +12,9 @@ use bebox_core::config::{
 use bebox_core::{BuildOptimizers, generate_container_image, generate_native_crate};
 use bebox_runtime::wasm::{WasmHandlerConfig, precompile_wasm};
 use bebox_runtime::{
-    BoxClock, SystemClock, build_https_client, build_object_store, derive_encryption_key,
-    load_backup_manifest, open_and_serve, parse_pitr_timestamp_ms, restore_to_fs,
+    BoxClock, HttpsClient, SystemClock, build_https_client, build_object_store,
+    derive_encryption_key, load_backup_manifest, open_and_serve, parse_pitr_timestamp_ms,
+    restore_to_fs,
 };
 use bebox_sim::SimBox;
 use bytes::Bytes;
@@ -160,6 +161,9 @@ enum Command {
         /// Build attestation verification mode passed to `install.sh` (`auto`, `1`, or `0`).
         #[arg(long)]
         verify: Option<String>,
+        /// Reinstall even if the target version matches the currently installed `bebox` version.
+        #[arg(long)]
+        force: bool,
     },
     /// Boot the entire backend in deterministic in-memory simulation mode (`bebox-sim`).
     Sim {
@@ -982,7 +986,8 @@ async fn main() -> ExitCode {
             check,
             from_source,
             verify,
-        } => run_upgrade(version, install_dir, check, from_source, verify).await,
+            force,
+        } => run_upgrade(version, install_dir, check, from_source, verify, force).await,
         Command::Sim { seed, requests } => {
             let sim = match SimBox::start(&source, &cli.config, seed) {
                 Ok(s) => s,
@@ -1339,15 +1344,146 @@ fn resolve_upgrade_install_dir(
         .filter(|dir| !dir.as_os_str().is_empty() && !is_cargo_target_dir(dir))
 }
 
+fn normalize_release_tag(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+    {
+        format!("v{rest}")
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn parse_semver_tag(tag: &str) -> Option<(u64, u64, u64, Option<&str>)> {
+    let stripped = tag
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| tag.trim().strip_prefix('V'))
+        .unwrap_or(tag.trim());
+    let without_build = stripped.split('+').next().unwrap_or(stripped);
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        _ => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre))
+}
+
+fn cmp_semver_tags(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let (ma, mia, pa, pre_a) = parse_semver_tag(a)?;
+    let (mb, mib, pb, pre_b) = parse_semver_tag(b)?;
+    let core_ord = (ma, mia, pa).cmp(&(mb, mib, pb));
+    if core_ord != std::cmp::Ordering::Equal {
+        return Some(core_ord);
+    }
+    Some(match (pre_a, pre_b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpgradeDecision {
+    AlreadyUpToDate {
+        current_tag: String,
+        target_tag: String,
+    },
+    CurrentIsNewer {
+        current_tag: String,
+        latest_tag: String,
+    },
+    Proceed {
+        current_tag: String,
+        target_tag: String,
+    },
+}
+
+fn decide_upgrade(
+    current_ver: &str,
+    target_tag: &str,
+    explicit_version: bool,
+    force: bool,
+) -> UpgradeDecision {
+    let current_tag = normalize_release_tag(current_ver);
+    let target_tag = normalize_release_tag(target_tag);
+    if !force {
+        if current_tag == target_tag {
+            return UpgradeDecision::AlreadyUpToDate {
+                current_tag,
+                target_tag,
+            };
+        }
+        if !explicit_version
+            && cmp_semver_tags(&current_tag, &target_tag) == Some(std::cmp::Ordering::Greater)
+        {
+            return UpgradeDecision::CurrentIsNewer {
+                current_tag,
+                latest_tag: target_tag,
+            };
+        }
+    }
+    UpgradeDecision::Proceed {
+        current_tag,
+        target_tag,
+    }
+}
+
+async fn fetch_latest_release_tag(
+    client: &HttpsClient,
+    user_agent: &str,
+) -> Result<String, String> {
+    let req = http::Request::builder()
+        .method(http::Method::HEAD)
+        .uri(GITHUB_LATEST_RELEASE_URL)
+        .header("user-agent", user_agent)
+        .body(Full::new(Bytes::new()))
+        .map_err(|e| format!("error building release check request: {e}"))?;
+    let resp = client
+        .request(req)
+        .await
+        .map_err(|e| format!("failed checking latest GitHub release: {e}"))?;
+    let loc = resp
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|v| v.to_str().ok());
+    loc.and_then(extract_release_tag_from_location)
+        .ok_or_else(|| {
+            format!(
+                "could not determine latest release from {GITHUB_LATEST_RELEASE_URL} (HTTP {})",
+                resp.status().as_u16()
+            )
+        })
+}
+
 async fn run_upgrade(
     version: Option<String>,
     install_dir: Option<PathBuf>,
     check: bool,
     from_source: bool,
     verify: Option<String>,
+    force: bool,
 ) -> ExitCode {
     let current_ver = env!("CARGO_PKG_VERSION");
     let user_agent = format!("bebox/{current_ver}");
+    // Treat `--version latest` identically to omitting `--version`.
+    let version = version.and_then(|v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("latest") {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    });
 
     if check {
         let client = match build_https_client(&[], false) {
@@ -1357,50 +1493,45 @@ async fn run_upgrade(
                 return ExitCode::FAILURE;
             }
         };
-        let req = match http::Request::builder()
-            .method(http::Method::HEAD)
-            .uri(GITHUB_LATEST_RELEASE_URL)
-            .header("user-agent", &user_agent)
-            .body(Full::new(Bytes::new()))
-        {
-            Ok(r) => r,
+        let latest_tag = match fetch_latest_release_tag(&client, &user_agent).await {
+            Ok(tag) => tag,
             Err(e) => {
-                eprintln!("error building release check request: {e}");
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
         };
-        return match client.request(req).await {
-            Ok(resp) => {
-                let loc = resp
-                    .headers()
-                    .get(http::header::LOCATION)
-                    .and_then(|v| v.to_str().ok());
-                if let Some(latest_tag) = loc.and_then(extract_release_tag_from_location) {
-                    let current_tag = format!("v{current_ver}");
-                    if latest_tag == current_tag {
-                        println!("bebox {current_tag} is already up to date ({GITHUB_GIT_URL}).");
-                    } else {
-                        println!(
-                            "bebox update available: {current_tag} -> {latest_tag}\nRun `bebox upgrade` to install from GitHub ({GITHUB_GIT_URL})."
-                        );
-                    }
-                    ExitCode::SUCCESS
-                } else {
-                    eprintln!(
-                        "could not determine latest release from {GITHUB_LATEST_RELEASE_URL} (HTTP {})",
-                        resp.status().as_u16()
-                    );
-                    ExitCode::FAILURE
-                }
+        match decide_upgrade(current_ver, &latest_tag, false, false) {
+            UpgradeDecision::AlreadyUpToDate { current_tag, .. } => {
+                println!("bebox {current_tag} is already up to date ({GITHUB_GIT_URL}).");
             }
-            Err(e) => {
-                eprintln!("failed checking latest GitHub release: {e}");
-                ExitCode::FAILURE
+            UpgradeDecision::CurrentIsNewer {
+                current_tag,
+                latest_tag,
+            } => {
+                println!(
+                    "bebox {current_tag} is newer than the latest published release ({latest_tag})."
+                );
             }
-        };
+            UpgradeDecision::Proceed {
+                current_tag,
+                target_tag,
+            } => {
+                println!(
+                    "bebox update available: {current_tag} -> {target_tag}\nRun `bebox upgrade` to install from GitHub ({GITHUB_GIT_URL})."
+                );
+            }
+        }
+        return ExitCode::SUCCESS;
     }
 
     if from_source {
+        if let Some(ref tag) = version
+            && let UpgradeDecision::AlreadyUpToDate { current_tag, .. } =
+                decide_upgrade(current_ver, tag, true, force)
+        {
+            println!("bebox {current_tag} is already installed (use --force to reinstall).");
+            return ExitCode::SUCCESS;
+        }
         let mut cmd = std::process::Command::new("cargo");
         cmd.args(["install", "--git", GITHUB_GIT_URL, "bebox", "--force"]);
         if let Some(ref tag) = version {
@@ -1433,6 +1564,44 @@ async fn run_upgrade(
             return ExitCode::FAILURE;
         }
     };
+
+    let (resolved_tag, explicit_version) = match version {
+        Some(ver) => (normalize_release_tag(&ver), true),
+        None => match fetch_latest_release_tag(&client, &user_agent).await {
+            Ok(tag) => (tag, false),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    match decide_upgrade(current_ver, &resolved_tag, explicit_version, force) {
+        UpgradeDecision::AlreadyUpToDate { current_tag, .. } => {
+            if explicit_version {
+                println!("bebox {current_tag} is already installed (use --force to reinstall).");
+            } else {
+                println!("bebox {current_tag} is already up to date ({GITHUB_GIT_URL}).");
+            }
+            return ExitCode::SUCCESS;
+        }
+        UpgradeDecision::CurrentIsNewer {
+            current_tag,
+            latest_tag,
+        } => {
+            println!(
+                "bebox {current_tag} is newer than the latest published release ({latest_tag}); skipping upgrade (use --version {latest_tag} or --force to install it)."
+            );
+            return ExitCode::SUCCESS;
+        }
+        UpgradeDecision::Proceed {
+            current_tag,
+            target_tag,
+        } => {
+            println!("bebox: upgrading {current_tag} -> {target_tag}");
+        }
+    }
+
     let req = match http::Request::builder()
         .method(http::Method::GET)
         .uri(GITHUB_INSTALL_SCRIPT_URL)
@@ -1477,9 +1646,7 @@ async fn run_upgrade(
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    if let Some(ref ver) = version {
-        sh.env("BEBOX_VERSION", ver);
-    }
+    sh.env("BEBOX_VERSION", &resolved_tag);
     if let Some(ref dir) = target_dir {
         sh.env("BEBOX_INSTALL_DIR", dir);
     }
@@ -1974,5 +2141,76 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn upgrade_version_decision_skips_same_or_older_unless_forced_or_explicit() {
+        assert_eq!(normalize_release_tag("0.7.0"), "v0.7.0");
+        assert_eq!(normalize_release_tag("v0.7.0"), "v0.7.0");
+        assert_eq!(normalize_release_tag(" V0.7.0 "), "v0.7.0");
+
+        // Same version -> skip upgrade (both normalized and raw forms).
+        assert_eq!(
+            decide_upgrade("0.7.0", "v0.7.0", false, false),
+            UpgradeDecision::AlreadyUpToDate {
+                current_tag: "v0.7.0".into(),
+                target_tag: "v0.7.0".into(),
+            }
+        );
+        assert_eq!(
+            decide_upgrade("0.7.0", "0.7.0", true, false),
+            UpgradeDecision::AlreadyUpToDate {
+                current_tag: "v0.7.0".into(),
+                target_tag: "v0.7.0".into(),
+            }
+        );
+
+        // Newer published release -> proceed.
+        assert_eq!(
+            decide_upgrade("0.7.0", "v0.7.1", false, false),
+            UpgradeDecision::Proceed {
+                current_tag: "v0.7.0".into(),
+                target_tag: "v0.7.1".into(),
+            }
+        );
+        assert_eq!(
+            decide_upgrade("0.7.0-rc.1", "v0.7.0", false, false),
+            UpgradeDecision::Proceed {
+                current_tag: "v0.7.0-rc.1".into(),
+                target_tag: "v0.7.0".into(),
+            }
+        );
+
+        // Current binary newer than latest published -> skip unless explicit or --force.
+        assert_eq!(
+            decide_upgrade("0.8.0", "v0.7.0", false, false),
+            UpgradeDecision::CurrentIsNewer {
+                current_tag: "v0.8.0".into(),
+                latest_tag: "v0.7.0".into(),
+            }
+        );
+        assert_eq!(
+            decide_upgrade("0.8.0", "v0.7.0", true, false),
+            UpgradeDecision::Proceed {
+                current_tag: "v0.8.0".into(),
+                target_tag: "v0.7.0".into(),
+            }
+        );
+
+        // `--force` always proceeds even on the same version.
+        assert_eq!(
+            decide_upgrade("0.7.0", "v0.7.0", false, true),
+            UpgradeDecision::Proceed {
+                current_tag: "v0.7.0".into(),
+                target_tag: "v0.7.0".into(),
+            }
+        );
+
+        // CLI flag parsing for `--force`.
+        let parsed = Cli::try_parse_from(["bebox", "upgrade", "--force"]).expect("upgrade --force");
+        assert!(matches!(
+            parsed.command,
+            Command::Upgrade { force: true, .. }
+        ));
     }
 }

@@ -2,7 +2,7 @@
 
 A remote [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server lets AI agents discover and call your backend's tools over HTTP. Running one in production requires most of what `bebox` already handles for your HTTP API: OAuth token and scope checks, `Origin` validation, rate limits, JSON Schema input validation, safe outbound credentials, and durable state.
 
-Because `bebox` compiles `bebox.toml` through `unsworn`, you get first-class remote MCP support (Streamable HTTP, MCP **2026-07-28** stateless transport) with zero extra MCP SDK boilerplate—and your tool handlers get full access to `[state]`, `[sql]`, `[outbound.*]`, and `[[workflow]]`.
+Because `bebox` compiles `bebox.toml` through `unsworn`, you get first-class remote MCP support over Streamable HTTP—native MCP **2026-07-28** plus stateless compatibility for **2025-11-25**, **2025-06-18**, and **2025-03-26** clients—with zero extra MCP SDK boilerplate, and your tool handlers get full access to `[state]`, `[sql]`, `[outbound.*]`, and `[[workflow]]`.
 
 ---
 
@@ -138,7 +138,7 @@ How handler responses map to MCP results:
 
 Already have an MCP server built with an external SDK? `bebox` can sit in front of it so your upstream server needs no auth or rate-limit code of its own.
 
-**Per-tool policies (upstream speaks MCP 2026-07-28):** Use `[mcp]` with `proxy` and policy-only `[[mcp.tool]]` entries (no `handler`):
+**Per-tool policies (upstream speaks Streamable HTTP `2026-07-28`, `2025-11-25`, `2025-06-18`, or `2025-03-26`):** Use `[mcp]` with `proxy` and policy-only `[[mcp.tool]]` entries (no `handler`):
 
 ```toml
 [mcp]
@@ -153,9 +153,9 @@ auth       = { scheme = "oauth", scopes = ["billing:write"] }
 rate_limit = { requests = 10, per = "1m", key = "auth.sub" }
 ```
 
-`bebox` verifies that `Mcp-Method` and `Mcp-Name` headers match the JSON-RPC body, enforces per-tool scopes, rate limits, and optional `input` validation, and forwards valid calls with verified caller claims.
+`bebox` validates protocol headers against the JSON-RPC body (requiring `Mcp-Method`/`Mcp-Name`/`_meta` on `2026-07-28`, and cross-checking any mirrored headers sent by `2025-*` Streamable HTTP clients), enforces per-tool scopes, rate limits, and optional `input` validation, and forwards valid calls with verified caller claims.
 
-**Any MCP version (server-wide policies):** Use a plain `[[route]]` proxy instead:
+**Older SSE-only MCP transports (such as `2024-11-05`) or server-wide policies:** Use a plain `[[route]]` proxy instead:
 
 ```toml
 [[route]]
@@ -165,6 +165,34 @@ auth       = { scheme = "oauth", scopes = ["tools:read"] }
 origin     = { allow = ["https://claude.ai"] }
 rate_limit = { requests = 60, per = "1m", key = "auth.sub" }
 ```
+
+---
+
+## Protocol Compatibility (Streamable HTTP)
+
+`[mcp]` endpoints speak MCP **2026-07-28** natively and accept legacy Streamable HTTP clients (**2025-11-25**, **2025-06-18**, and **2025-03-26**) statelessly:
+
+- **Strict `2026-07-28`:** Requests sending `MCP-Protocol-Version: 2026-07-28` (or `_meta["io.modelcontextprotocol/protocolVersion"]`) get full `2026-07-28` header-vs-body matching (`Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) and `_meta` validation.
+- **Stateless `2025-11-25` / `2025-06-18` / `2025-03-26`:** Existing Streamable HTTP MCP clients that open with `initialize` (and omit `Mcp-Method`, `Mcp-Name`, and `_meta`) work out of the box with no sessions—`bebox` answers `initialize`, `notifications/initialized` (`202 Accepted`), and `ping` (`{}`), while enforcing the exact same OAuth scopes, `Origin` checks, rate limits, and input schemas on every call. Any mirrored headers a legacy client *does* send are still verified against the JSON-RPC body.
+
+---
+
+## Opt-in Ephemeral CoW Branch Tools (`[branches.mcp]`)
+
+Enable `[branches.mcp]` to let AI agents fork isolated Copy-on-Write sandboxes over live `[state]` and `[sql]` data directly through `/mcp`:
+
+```toml
+[branches]
+enabled = true
+
+[branches.mcp]
+enabled         = true
+auth            = { scheme = "oauth", scopes = ["branches:write"] } # optional per-tool override
+allow_cartridge = false   # keep false unless agents should test candidate code/schema patches
+max_batch_calls = 64      # max sequential calls per batched `branch_call`
+```
+
+This synthesizes `branch_create`, `branch_call` (single tool invocation or an ordered `calls: [...]` batch in one round-trip), `branch_diff`, and `branch_rm` (plus `branch_cartridge` when `allow_cartridge = true`) directly in `tools/list`, preserving caller auth headers and inner tool scopes on every call. See **[Ephemeral CoW Branches](branches.md#opt-in-mcp-native-branch-tools-branchesmcp)** for full schemas, batch examples, and Cartridge promotion.
 
 ---
 
@@ -185,4 +213,4 @@ bebox plan    # prints every MCP endpoint, tool schema, and effective policy for
 bebox dev     # serves /mcp locally with millisecond hot-reload on config or code edits
 ```
 
-Because MCP 2026-07-28 is stateless (no `initialize` handshake or sticky sessions), `/mcp` works identically on a single node, behind cloud load balancers, or across a multi-node `[cluster]`.
+Because `bebox` handles both MCP `2026-07-28` and legacy Streamable HTTP (`2025-11-25`, `2025-06-18`, `2025-03-26`) statelessly with no sticky sessions, `/mcp` works identically on a single node, behind cloud load balancers, or across a multi-node `[cluster]`.
