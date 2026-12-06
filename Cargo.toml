@@ -27,8 +27,8 @@ dimedb = { git = "https://github.com/j4crev/dimedb", branch = "main" }
 dimedb-consensus = { git = "https://github.com/j4crev/dimedb", branch = "main" }
 dimedb-wasm = { git = "https://github.com/j4crev/dimedb", branch = "main" }
 rodedb = { git = "https://github.com/j4crev/rodedb", branch = "main" }
-unsworn-core = { git = "https://github.com/j4crev/unsworn", branch = "main" }
-unsworn-proto = { git = "https://github.com/j4crev/unsworn", branch = "main" }
+unsworn-core = "0.14.0"
+unsworn-proto = "0.14.0"
 
 arc-swap = "1.9.5"
 bytes = "1.12.1"
