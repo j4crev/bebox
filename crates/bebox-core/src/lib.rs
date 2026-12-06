@@ -32,7 +32,8 @@ pub use config::{
 pub use config::{CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan};
 pub use journal::DurableJournal;
 pub use system_db::{
-    CronStateRow, JobRow, JobStatus, MAX_STORED_CARTRIDGES, RevocationRow, StoredHttpRow, SystemDb,
-    SystemProgram, SystemSnapshot, SystemWalFrame, WorkflowRow, WorkflowStatus,
-    encode_composite_key, select_evictable_cartridges,
+    CronStateRow, JobRow, JobStatus, MAX_STORED_CARTRIDGES, RevocationRow,
+    SYSTEM_DB_LOOKUP_WINDOW_MS, SYSTEM_DB_RETRY_WINDOW_MS, StoredHttpRow, SystemDb, SystemProgram,
+    SystemSnapshot, SystemWalFrame, WorkflowRow, WorkflowStatus, encode_composite_key,
+    select_evictable_cartridges,
 };

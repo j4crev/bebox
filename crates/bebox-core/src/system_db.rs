@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dimedb::disk::{Dir, FileDir};
 use dimedb::program::{Program, Verdict};
@@ -42,6 +42,113 @@ pub struct StoredHttpRow {
 }
 
 const MAX_SYSTEM_ROWS: usize = 16_384;
+
+/// Default `dimedb` retry window for `SystemDb` (5 minutes).
+///
+/// `SystemDb` stamps every internal command with a fresh UUIDv7-layout timestamped
+/// `request_id` and implements application-level idempotency in its own `idempotency`
+/// table, so a bounded window lets `dimedb` prune closed `ids-*` files instead of
+/// retaining them forever.
+pub const SYSTEM_DB_RETRY_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
+/// Default `dimedb` lookup window for `SystemDb` (5 minutes).
+///
+/// `SystemDb` never performs historical `dimedb` `Engine::lookup` queries, so keeping
+/// `lookup_window_ms` equal to `SYSTEM_DB_RETRY_WINDOW_MS` lets old `ids-*` files be
+/// reclaimed as soon as their retry horizon passes.
+pub const SYSTEM_DB_LOOKUP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Encodes a `SystemDb` `dimedb` `request_id` with:
+/// - top 48 bits: Unix epoch milliseconds (UUIDv7 layout required by `dimedb` `retry_window_ms`)
+/// - middle 32 bits: `node_id` (partitions IDs across Raft failover leaders)
+/// - bottom 48 bits: monotonic per-instance `seq` (unique even within the same millisecond)
+fn encode_system_request_id(ts_ms: u64, node_id: u64, seq: u64) -> u128 {
+    ((u128::from(ts_ms & 0x0000_ffff_ffff_ffff)) << 80)
+        | ((u128::from(node_id & 0xffff_ffff)) << 48)
+        | u128::from(seq & 0x0000_ffff_ffff_ffff)
+}
+
+fn collect_claimable_jobs<'a>(
+    state: &'a SystemState,
+    queue: &str,
+    now_ms: u64,
+    limit: u32,
+    max_in_flight: u32,
+) -> (usize, Vec<&'a JobRow>) {
+    let mut active = 0u32;
+    let mut candidates: Vec<&JobRow> = Vec::new();
+    for (_, job) in state.jobs.iter() {
+        if job.queue != queue {
+            continue;
+        }
+        match job.status {
+            JobStatus::Running if job.lease_until_ms > now_ms => {
+                active = active.saturating_add(1);
+            }
+            JobStatus::Running => {
+                // Expired lease from a crashed/stalled worker: reclaim!
+                candidates.push(job);
+            }
+            JobStatus::Pending if job.run_at_ms <= now_ms => {
+                candidates.push(job);
+            }
+            _ => {}
+        }
+    }
+    let slots = max_in_flight.saturating_sub(active).min(limit) as usize;
+    (slots, candidates)
+}
+
+fn has_claimable_jobs(
+    state: &SystemState,
+    queue: &str,
+    now_ms: u64,
+    limit: u32,
+    max_in_flight: u32,
+) -> bool {
+    if limit == 0 || max_in_flight == 0 {
+        return false;
+    }
+    let mut active = 0u32;
+    let mut has_candidate = false;
+    for (_, job) in state.jobs.iter() {
+        if job.queue != queue {
+            continue;
+        }
+        match job.status {
+            JobStatus::Running if job.lease_until_ms > now_ms => {
+                active = active.saturating_add(1);
+                if active >= max_in_flight {
+                    return false;
+                }
+            }
+            JobStatus::Running => {
+                has_candidate = true;
+            }
+            JobStatus::Pending if job.run_at_ms <= now_ms => {
+                has_candidate = true;
+            }
+            _ => {}
+        }
+    }
+    has_candidate && active < max_in_flight
+}
+
+fn is_workflow_due(wf: &WorkflowRow, now_ms: u64) -> bool {
+    match wf.status {
+        WorkflowStatus::Running => wf.lease_until_ms <= now_ms && wf.wake_at_ms <= now_ms,
+        WorkflowStatus::Sleeping => wf.wake_at_ms <= now_ms,
+        WorkflowStatus::WaitingEvent => wf.wake_at_ms > 0 && wf.wake_at_ms <= now_ms,
+        _ => false,
+    }
+}
 
 /// Maximum number of unpinned Cartridge generations retained in `SystemDb` and
 /// in-memory engine slots (pinned-aware FIFO: oldest unpinned versions are evicted first).
@@ -681,29 +788,10 @@ impl Program for SystemProgram {
                 limit,
                 max_in_flight,
             } => {
-                let mut active = 0u32;
-                let mut candidates: Vec<&JobRow> = Vec::new();
-                for (_, job) in state.jobs.iter() {
-                    if job.queue != *queue {
-                        continue;
-                    }
-                    match job.status {
-                        JobStatus::Running if job.lease_until_ms > *now_ms => {
-                            active = active.saturating_add(1);
-                        }
-                        JobStatus::Running => {
-                            // Expired lease from a crashed/stalled worker: reclaim!
-                            candidates.push(job);
-                        }
-                        JobStatus::Pending if job.run_at_ms <= *now_ms => {
-                            candidates.push(job);
-                        }
-                        _ => {}
-                    }
-                }
-                let slots = max_in_flight.saturating_sub(active).min(*limit) as usize;
+                let (slots, mut candidates) =
+                    collect_claimable_jobs(state, queue, *now_ms, *limit, *max_in_flight);
                 if slots == 0 || candidates.is_empty() {
-                    return Verdict::Accept(vec![meta_write], SystemReply::ClaimedIds(Vec::new()));
+                    return Verdict::Reject(SystemReply::ClaimedIds(Vec::new()));
                 }
                 candidates.sort_by(|a, b| {
                     a.run_at_ms
@@ -872,24 +960,17 @@ impl Program for SystemProgram {
                 lease_ms,
                 limit,
             } => {
-                let mut candidates: Vec<&WorkflowRow> = Vec::new();
-                for (_, wf) in state.workflows.iter() {
-                    let is_due = match wf.status {
-                        WorkflowStatus::Running => {
-                            wf.lease_until_ms <= *now_ms && wf.wake_at_ms <= *now_ms
-                        }
-                        WorkflowStatus::Sleeping => wf.wake_at_ms <= *now_ms,
-                        WorkflowStatus::WaitingEvent => {
-                            wf.wake_at_ms > 0 && wf.wake_at_ms <= *now_ms
-                        }
-                        _ => false,
-                    };
-                    if is_due {
-                        candidates.push(wf);
-                    }
+                if *limit == 0 {
+                    return Verdict::Reject(SystemReply::ClaimedIds(Vec::new()));
                 }
-                if candidates.is_empty() || *limit == 0 {
-                    return Verdict::Accept(vec![meta_write], SystemReply::ClaimedIds(Vec::new()));
+                let mut candidates: Vec<&WorkflowRow> = state
+                    .workflows
+                    .iter()
+                    .map(|(_, wf)| wf)
+                    .filter(|wf| is_workflow_due(wf, *now_ms))
+                    .collect();
+                if candidates.is_empty() {
+                    return Verdict::Reject(SystemReply::ClaimedIds(Vec::new()));
                 }
                 candidates.sort_by(|a, b| {
                     a.wake_at_ms
@@ -1199,6 +1280,20 @@ pub struct SystemDb {
 }
 
 impl SystemDb {
+    /// Returns the default `dimedb` [`Options`] used by `SystemDb` (both local and cluster Raft):
+    /// compact 4 MiB WAL segments, abort on writer panic, and bounded retry/lookup windows so
+    /// closed `ids-*` files are pruned rather than retained forever.
+    pub fn default_options() -> Options {
+        let mut opts = Options {
+            log_size: 4 << 20, // compact 4 MiB WAL segments for system metadata
+            abort_on_writer_panic: true,
+            ..Options::default()
+        };
+        opts.limits.retry_window_ms = Some(SYSTEM_DB_RETRY_WINDOW_MS);
+        opts.limits.lookup_window_ms = Some(SYSTEM_DB_LOOKUP_WINDOW_MS);
+        opts
+    }
+
     /// Opens `SystemDb` on the real filesystem (single-node mode).
     pub fn open(dir: &Path) -> Result<Arc<Self>, String> {
         std::fs::create_dir_all(dir)
@@ -1213,11 +1308,15 @@ impl SystemDb {
         D: Dir + Clone + Send + Sync + 'static,
         D::File: Send,
     {
-        let opts = Options {
-            log_size: 4 << 20, // compact 4 MiB WAL segments for system metadata
-            abort_on_writer_panic: true,
-            ..Options::default()
-        };
+        Self::start_with_options(dir, Self::default_options())
+    }
+
+    /// Starts `SystemDb` on any [`Dir`] backend with explicit `dimedb` [`Options`].
+    pub fn start_with_options<D>(dir: D, opts: Options) -> Result<Arc<Self>, String>
+    where
+        D: Dir + Clone + Send + Sync + 'static,
+        D::File: Send,
+    {
         let engine = Engine::<SystemProgram>::start(dir, opts).map_err(|e| e.to_string())?;
         let (recovered_seq, has_revoked) =
             engine.read(|s| (s.meta.get(&()).copied().unwrap_or(0), !s.revoked.is_empty()));
@@ -1275,15 +1374,14 @@ impl SystemDb {
             None
         };
         let seq = self.next_op_id.fetch_add(1, Ordering::SeqCst);
-        // Partition request_id space by `node_id` so failover leaders never collide.
-        let id = ((self.node_id as u128) << 64) | (seq as u128);
+        let id = encode_system_request_id(current_unix_ms(), self.node_id, seq);
         let outcome = match &self.backend {
             SystemBackend::Local(engine) => engine.call(id, cmd).map_err(|e| e.to_string())?,
             #[cfg(feature = "cluster")]
             SystemBackend::Cluster(node) => node.call(id, cmd).map_err(|e| e.to_string())?,
         };
         match outcome {
-            Outcome::Done(reply) | Outcome::Rejected(reply) => {
+            Outcome::Done(reply) => {
                 if let Some(cmd_bytes) = encoded_cmd {
                     let meta_seq = self.published_meta_seq();
                     let time_ms = self.wal_clock.get().map(|f| f()).unwrap_or(0);
@@ -1295,6 +1393,7 @@ impl SystemDb {
                 }
                 Ok(reply)
             }
+            Outcome::Rejected(reply) => Ok(reply),
             other => Err(format!("system db command failed: {other:?}")),
         }
     }
@@ -1659,6 +1758,12 @@ impl SystemDb {
         limit: u32,
         max_in_flight: u32,
     ) -> Result<Vec<JobRow>, String> {
+        if limit == 0
+            || max_in_flight == 0
+            || !self.read_state(|s| has_claimable_jobs(s, queue, now_ms, limit, max_in_flight))
+        {
+            return Ok(Vec::new());
+        }
         let ids = match self.call_cmd(SystemCommand::ClaimDueJobs {
             queue: queue.to_string(),
             now_ms,
@@ -1799,6 +1904,15 @@ impl SystemDb {
         lease_ms: u64,
         limit: u32,
     ) -> Result<Vec<WorkflowRow>, String> {
+        if limit == 0
+            || !self.read_state(|s| {
+                s.workflows
+                    .iter()
+                    .any(|(_, wf)| is_workflow_due(wf, now_ms))
+            })
+        {
+            return Ok(Vec::new());
+        }
         let ids = match self.call_cmd(SystemCommand::ClaimDueWorkflows {
             now_ms,
             lease_ms,
@@ -1959,5 +2073,255 @@ impl SystemDb {
             #[cfg(feature = "cluster")]
             SystemBackend::Cluster(node) => node.role() == dimedb_consensus::Role::Leader,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_system_dir(label: &str) -> PathBuf {
+        let n = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bebox-system-db-{label}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn count_ids_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("ids-"))
+            })
+            .count()
+    }
+
+    #[test]
+    fn default_options_set_bounded_retry_and_lookup_windows() {
+        let opts = SystemDb::default_options();
+        assert_eq!(opts.log_size, 4 << 20);
+        assert!(opts.abort_on_writer_panic);
+        assert_eq!(opts.limits.retry_window_ms, Some(SYSTEM_DB_RETRY_WINDOW_MS));
+        assert_eq!(
+            opts.limits.lookup_window_ms,
+            Some(SYSTEM_DB_LOOKUP_WINDOW_MS)
+        );
+    }
+
+    #[test]
+    fn request_id_embeds_uuidv7_timestamp_node_and_seq() {
+        let ts = 1_796_593_123_456u64;
+        let id1 = encode_system_request_id(ts, 1, 42);
+        let id2 = encode_system_request_id(ts, 1, 43);
+        let id_other_node = encode_system_request_id(ts, 2, 42);
+
+        assert_eq!((id1 >> 80) as u64, ts);
+        assert_eq!((id2 >> 80) as u64, ts);
+        assert_eq!((id_other_node >> 80) as u64, ts);
+        assert_ne!(id1, id2);
+        assert_ne!(id1, id_other_node);
+    }
+
+    #[test]
+    fn idle_job_and_workflow_claims_do_not_write_wal_or_rotate_logs() {
+        let dir = temp_system_dir("idle-noop");
+        let mut opts = SystemDb::default_options();
+        opts.log_size = 16 << 10; // 16 KiB = 4 blocks (would rotate after just 3 writes)
+        let db = SystemDb::start_with_options(FileDir::open(&dir).unwrap(), opts).unwrap();
+        db.enable_wal_capture(Arc::new(|| 1_000));
+
+        // Direct Program::check returns Reject on no-op claims so dimedb writes nothing.
+        let empty_state = SystemState::default();
+        assert_eq!(
+            SystemProgram::check(
+                &empty_state,
+                &SystemCommand::ClaimDueJobs {
+                    queue: "emails".to_string(),
+                    now_ms: 1_000,
+                    lease_ms: 5_000,
+                    limit: 4,
+                    max_in_flight: 4,
+                },
+                1_000,
+            ),
+            Verdict::Reject(SystemReply::ClaimedIds(Vec::new()))
+        );
+        assert_eq!(
+            SystemProgram::check(
+                &empty_state,
+                &SystemCommand::ClaimDueWorkflows {
+                    now_ms: 1_000,
+                    lease_ms: 5_000,
+                    limit: 16,
+                },
+                1_000,
+            ),
+            Verdict::Reject(SystemReply::ClaimedIds(Vec::new()))
+        );
+
+        // Seed one future job and one sleeping workflow that are NOT yet due.
+        db.enqueue_job(JobRow {
+            id: "job-future".to_string(),
+            queue: "emails".to_string(),
+            payload: b"{}".to_vec(),
+            status: JobStatus::Pending,
+            run_at_ms: 10_000,
+            attempts: 0,
+            max_retries: 3,
+            backoff_ms: 100,
+            max_backoff_ms: 1_000,
+            lease_until_ms: 0,
+            dedupe_key: None,
+            cartridge_version: 1,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_error: None,
+            result: None,
+        })
+        .unwrap();
+        db.start_workflow(WorkflowRow {
+            id: "wf-sleep".to_string(),
+            name: "order".to_string(),
+            input: b"{}".to_vec(),
+            status: WorkflowStatus::Sleeping,
+            wake_at_ms: 10_000,
+            waiting_event: None,
+            attempts: 0,
+            max_retries: 3,
+            backoff_ms: 100,
+            max_backoff_ms: 1_000,
+            lease_until_ms: 0,
+            cartridge_version: 1,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_error: None,
+            output: None,
+        })
+        .unwrap();
+        let _ = db.drain_wal_frames();
+        let seq_before = db.published_meta_seq();
+
+        // Simulate hundreds of idle scheduler ticks: none should mutate state or rotate logs.
+        for _ in 0..200 {
+            assert!(
+                db.claim_due_jobs("emails", 5_000, 1_000, 4, 4)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(db.claim_due_workflows(5_000, 1_000, 16).unwrap().is_empty());
+        }
+
+        assert_eq!(
+            db.published_meta_seq(),
+            seq_before,
+            "idle claims must not advance meta_seq or write WAL entries"
+        );
+        assert!(
+            db.drain_wal_frames().is_empty(),
+            "idle claims must not emit PITR WAL frames"
+        );
+        assert_eq!(
+            count_ids_files(&dir),
+            0,
+            "idle claims must not rotate WAL segments or create ids-* files"
+        );
+
+        // Once clock advances past run_at_ms / wake_at_ms, both claim normally.
+        let claimed_jobs = db.claim_due_jobs("emails", 10_000, 5_000, 4, 4).unwrap();
+        assert_eq!(claimed_jobs.len(), 1);
+        assert_eq!(claimed_jobs[0].id, "job-future");
+        let claimed_wfs = db.claim_due_workflows(10_000, 5_000, 16).unwrap();
+        assert_eq!(claimed_wfs.len(), 1);
+        assert_eq!(claimed_wfs[0].id, "wf-sleep");
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_window_prunes_expired_ids_files_and_supports_legacy_upgrade() {
+        let dir = temp_system_dir("window-prune");
+
+        // 1. Create a legacy windowless SystemDb (like pre-fix deployments) and rotate a log.
+        {
+            let legacy_opts = Options {
+                log_size: 16 << 10, // 4 blocks: rotates every 3 writes
+                abort_on_writer_panic: true,
+                ..Options::default()
+            };
+            let legacy =
+                Engine::<SystemProgram>::start(FileDir::open(&dir).unwrap(), legacy_opts).unwrap();
+            for seq in 1..=8u64 {
+                let outcome = legacy
+                    .call(
+                        seq as u128,
+                        SystemCommand::RevokeKey {
+                            key: format!("legacy-{seq}"),
+                            at_ms: seq,
+                            reason: String::new(),
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(outcome, Outcome::Done(SystemReply::Ok)));
+            }
+            legacy.close().unwrap();
+        }
+        assert!(
+            count_ids_files(&dir) >= 1,
+            "legacy windowless DB should have created at least one ids-* file"
+        );
+
+        // 2. Reopen with bounded retry/lookup windows via SystemDb::start_with_options.
+        let mut opts = SystemDb::default_options();
+        opts.log_size = 16 << 10;
+        opts.limits.retry_window_ms = Some(50);
+        opts.limits.lookup_window_ms = Some(50);
+        let db = SystemDb::start_with_options(FileDir::open(&dir).unwrap(), opts).unwrap();
+
+        // Existing legacy state is intact.
+        assert!(db.is_revoked("legacy-1").is_some());
+        assert!(db.is_revoked("legacy-8").is_some());
+
+        // Write enough batches to rotate logs, let the window expire, then rotate again.
+        for i in 0..8u64 {
+            db.revoke_key(&format!("wave1-{i}"), i, "").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        for i in 0..8u64 {
+            db.revoke_key(&format!("wave2-{i}"), 100 + i, "").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        for i in 0..8u64 {
+            db.revoke_key(&format!("wave3-{i}"), 200 + i, "").unwrap();
+        }
+
+        // Wait briefly for dimedb's background housekeeper to flush manifest & prune old ids-*.
+        let mut ids_files = count_ids_files(&dir);
+        for _ in 0..40 {
+            if ids_files <= 4 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            ids_files = count_ids_files(&dir);
+        }
+        // 32 total writes across 16 KiB logs (~3 writes/log) would be ~10+ ids-* files if unpruned.
+        assert!(
+            ids_files <= 4,
+            "expected expired ids-* files to be pruned under bounded window, found {ids_files}"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

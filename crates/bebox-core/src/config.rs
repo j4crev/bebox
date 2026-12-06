@@ -45,9 +45,12 @@ pub struct StateConfig {
     pub presets: Vec<String>,
     /// Optional path to a `.wasm` rules module for custom `dimedb` commands.
     pub rules: Option<String>,
-    /// Optional retry window in milliseconds (default: 10 minutes).
+    /// Optional retry window in milliseconds (`None` by default: allows arbitrary `request_id`s
+    /// and retains `ids-*` files forever; when set, bounds `ids-*` retention and requires
+    /// UUIDv7-timestamped `request_id`s with Unix ms in the top 48 bits).
     pub retry_window_ms: Option<u64>,
-    /// Optional lookup window in milliseconds (default: 1 hour).
+    /// Optional lookup window in milliseconds (`None` by default: falls back to `retry_window_ms`
+    /// when a retry window is set, or retains `ids-*` files forever when `retry_window_ms` is `None`).
     pub lookup_window_ms: Option<u64>,
 }
 
