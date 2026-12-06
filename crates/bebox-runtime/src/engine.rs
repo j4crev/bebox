@@ -3930,12 +3930,7 @@ impl PipelineHost for RequestHost {
                 let ver = self
                     .engine
                     .system_db
-                    .get_workflow_version_scoped(
-                        p_scope,
-                        &request.method,
-                        &request.path,
-                        idem_key,
-                    )
+                    .get_workflow_version_scoped(p_scope, &request.method, &request.path, idem_key)
                     .unwrap_or(self.slot.version);
                 self.executed_version.store(ver, Ordering::Release);
                 *self.replayed_idem.lock().unwrap() = Some((stored, ver));
@@ -3972,13 +3967,7 @@ impl PipelineHost for RequestHost {
             let k_str = idem_key.clone();
             let sys = Arc::clone(&self.engine.system_db);
             let pinned = run_blocking_io(move || {
-                sys.pin_workflow_version_scoped(
-                    &p_scope_owned,
-                    &m_str,
-                    &p_str,
-                    &k_str,
-                    active_ver,
-                )
+                sys.pin_workflow_version_scoped(&p_scope_owned, &m_str, &p_str, &k_str, active_ver)
             })
             .unwrap_or(self.slot.version);
             if let Some(pinned_slot) = snap.slots.get(&pinned) {

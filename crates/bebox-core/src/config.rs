@@ -1837,10 +1837,7 @@ fn compile_project_inner(
             let mut seen_stream_paths = std::collections::BTreeSet::new();
             for stream in &streams {
                 if !seen_stream_paths.insert(stream.path.clone()) {
-                    return Err(format!(
-                        "duplicate `[[stream]]` path `{}`",
-                        stream.path
-                    ));
+                    return Err(format!("duplicate `[[stream]]` path `{}`", stream.path));
                 }
                 if stream.path.starts_with("/_bebox/") || stream.path == "/_bebox" {
                     return Err(format!(
@@ -1854,13 +1851,14 @@ fn compile_project_inner(
                         .get("method")
                         .and_then(TomlValue::as_str)
                         .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
-                    let multi_get = r
-                        .get("methods")
-                        .and_then(TomlValue::as_array)
-                        .is_some_and(|arr| {
-                            arr.iter()
-                                .any(|v| v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET")))
-                        });
+                    let multi_get =
+                        r.get("methods")
+                            .and_then(TomlValue::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|v| {
+                                    v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
+                                })
+                            });
                     same_path && (single_get || multi_get)
                 });
                 if already_has_route {
@@ -2257,9 +2255,7 @@ fn rel_paths_overlap(dir: &str, other: &str) -> bool {
     if dir.is_empty() || other.is_empty() {
         return true;
     }
-    dir == other
-        || other.starts_with(&format!("{dir}/"))
-        || dir.starts_with(&format!("{other}/"))
+    dir == other || other.starts_with(&format!("{dir}/")) || dir.starts_with(&format!("{other}/"))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -672,7 +672,11 @@ fn is_strict_loopback(addr: &str) -> bool {
 }
 
 fn derive_forward_hmac_key(cfg: &ClusterConfig) -> Option<[u8; 32]> {
-    let tok = cfg.auth_token.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let tok = cfg
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
     let mut hasher = Sha256::new();
     hasher.update(b"bebox-cluster-forward-v2:");
     hasher.update(tok.as_bytes());

@@ -809,7 +809,10 @@ async fn serve_one(
         if state.admin_on_main_port {
             return serve_admin(state, req, peer_ip, false).await;
         }
-        return json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not found" }));
+        return json_resp(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not found" }),
+        );
     }
 
     // 4. Reactive `[[stream]]` SSE endpoints fed directly by `dimedb` / `rodedb` change feeds,

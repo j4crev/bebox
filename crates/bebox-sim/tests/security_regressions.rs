@@ -1110,7 +1110,15 @@ respond = { status = 200, json = { ok = true } }
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     assert!(
         node0
-            .sign_forward_header("app", "POST", "/write", "", loopback, Some(b"{}"), 1_700_000_000)
+            .sign_forward_header(
+                "app",
+                "POST",
+                "/write",
+                "",
+                loopback,
+                Some(b"{}"),
+                1_700_000_000
+            )
             .is_none(),
         "cluster without auth_token must not synthesize a guessable forward HMAC key"
     );
@@ -1175,7 +1183,15 @@ respond = { status = 200, json = { ok = true } }
     let now_secs = 1_700_000_100u64;
     let body = br#"{"amount":50}"#;
     let (ts, sig) = node1
-        .sign_forward_header("app", "POST", "/write", "a=1", client_ip, Some(body), now_secs)
+        .sign_forward_header(
+            "app",
+            "POST",
+            "/write",
+            "a=1",
+            client_ip,
+            Some(body),
+            now_secs,
+        )
         .expect("signed forward header");
 
     let mut hdrs = http::HeaderMap::new();
@@ -1185,13 +1201,29 @@ respond = { status = 200, json = { ok = true } }
 
     // Exact match within skew window succeeds.
     assert_eq!(
-        node1.verify_forward_header("app", "POST", "/write", "a=1", &hdrs, Some(body), now_secs + 10),
+        node1.verify_forward_header(
+            "app",
+            "POST",
+            "/write",
+            "a=1",
+            &hdrs,
+            Some(body),
+            now_secs + 10
+        ),
         Some(client_ip)
     );
     // Expired timestamp beyond 30s skew MUST fail.
     assert!(
         node1
-            .verify_forward_header("app", "POST", "/write", "a=1", &hdrs, Some(body), now_secs + 60)
+            .verify_forward_header(
+                "app",
+                "POST",
+                "/write",
+                "a=1",
+                &hdrs,
+                Some(body),
+                now_secs + 60
+            )
             .is_none()
     );
     // Tampered body MUST fail.
@@ -1211,7 +1243,15 @@ respond = { status = 200, json = { ok = true } }
     // Cross-scope replay (`app` -> `admin`) MUST fail.
     assert!(
         node1
-            .verify_forward_header("admin", "POST", "/write", "a=1", &hdrs, Some(body), now_secs)
+            .verify_forward_header(
+                "admin",
+                "POST",
+                "/write",
+                "a=1",
+                &hdrs,
+                Some(body),
+                now_secs
+            )
             .is_none()
     );
     drop(_eng1);
@@ -1293,13 +1333,17 @@ respond = { status = 200, json = { ok = true } }
     let err = bebox_core::compile_project(&empty_cluster_tok, "bebox.toml")
         .err()
         .expect("whitespace [cluster].auth_token must fail");
-    assert!(err.contains("[cluster].auth_token"), "unexpected error: {err}");
+    assert!(
+        err.contains("[cluster].auth_token"),
+        "unexpected error: {err}"
+    );
 
     // 4. Tokenless loopback admin rejects ALL reverse-proxy headers (`X-Real-IP`, `CF-Connecting-IP`, `Via`, etc.)
     //    and returns generic error messages without leaking config details!
-    let dev_src = MemorySource::default().with_text(
-        "bebox.toml",
-        r#"
+    let dev_src = MemorySource::default()
+        .with_text(
+            "bebox.toml",
+            r#"
 [app]
 name = "proxy-hdr-sec"
 
@@ -1309,9 +1353,10 @@ method = "POST"
 auth = "none"
 handler = "handlers/pub.js#signup"
 "#,
-    ).with_text(
-        "handlers/pub.js",
-        r#"
+        )
+        .with_text(
+            "handlers/pub.js",
+            r#"
 export function signup(req, ctx) {
     const token = ctx.journal("mint-session", () => "sess-" + String(ctx.rand()));
     return {
@@ -1324,7 +1369,7 @@ export function signup(req, ctx) {
     };
 }
 "#,
-    );
+        );
     let sim = SimBox::start(&dev_src, "bebox.toml", 555).unwrap();
     for hdr_name in [
         "x-real-ip",
@@ -1373,7 +1418,12 @@ export function signup(req, ctx) {
         )
         .await;
     assert_eq!(pub_b_same.status, StatusCode::CREATED);
-    assert!(pub_b_same.headers.get("x-bebox-idempotent-replay").is_none());
+    assert!(
+        pub_b_same
+            .headers
+            .get("x-bebox-idempotent-replay")
+            .is_none()
+    );
     let pub_b_same_json = parse_json(&pub_b_same.body);
     assert_ne!(
         pub_b_same_json["token"], pub_a_json["token"],
@@ -1393,7 +1443,8 @@ export function signup(req, ctx) {
 }
 
 #[tokio::test]
-async fn static_dir_blocks_project_root_sensitive_overlap_and_dotfiles_and_stream_enforces_policies() {
+async fn static_dir_blocks_project_root_sensitive_overlap_and_dotfiles_and_stream_enforces_policies()
+ {
     // 1. `static.dir = "."` MUST be rejected at compile time.
     let root_static = MemorySource::default()
         .with_text("index.html", "<h1>hi</h1>")
@@ -1417,7 +1468,10 @@ static = { dir = "." }
 
     // 2. `static.dir` overlapping handler directory or `[state].dir` MUST be rejected.
     let overlap_static = MemorySource::default()
-        .with_text("handlers/app.js", "export function ok() { return { status: 200 }; }")
+        .with_text(
+            "handlers/app.js",
+            "export function ok() { return { status: 200 }; }",
+        )
         .with_text(
             "bebox.toml",
             r#"
@@ -1440,14 +1494,20 @@ static = { dir = "handlers" }
     let err = bebox_core::compile_project(&overlap_static, "bebox.toml")
         .err()
         .expect("static.dir overlapping handlers must be rejected");
-    assert!(err.contains("overlaps sensitive"), "unexpected error: {err}");
+    assert!(
+        err.contains("overlaps sensitive"),
+        "unexpected error: {err}"
+    );
 
     // 3. `pack_cartridge` and `StaticAssetSource` MUST exclude dotfiles (e.g., `.env`)
     //    while keeping `.well-known/security.txt` and normal public assets!
     let good_static = MemorySource::default()
         .with_text("public/index.html", "<h1>ok</h1>")
         .with_text("public/.env", "SECRET_KEY=must-never-pack")
-        .with_text("public/.well-known/security.txt", "Contact: security@example.com")
+        .with_text(
+            "public/.well-known/security.txt",
+            "Contact: security@example.com",
+        )
         .with_text(
             "bebox.toml",
             r#"
@@ -1470,7 +1530,10 @@ static = { dir = "public" }
     );
 
     let sim_static = SimBox::start(&good_static, "bebox.toml", 11).unwrap();
-    assert_eq!(sim_static.send("GET", "/.env", &[], None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        sim_static.send("GET", "/.env", &[], None).await.status,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         sim_static
             .send("GET", "/.well-known/security.txt", &[], None)
@@ -1481,10 +1544,9 @@ static = { dir = "public" }
 
     // 4. `[[stream]]` colliding with an existing `GET [[route]]` MUST be rejected so stream auth
     //    cannot be silently bypassed!
-    let stream_collision = MemorySource::default()
-        .with_text(
-            "bebox.toml",
-            r#"
+    let stream_collision = MemorySource::default().with_text(
+        "bebox.toml",
+        r#"
 [app]
 name = "stream-collide"
 
@@ -1507,7 +1569,7 @@ path = "/events/accounts"
 state_table = "accounts"
 auth = "api_key"
 "#,
-        );
+    );
     let err = bebox_core::compile_project(&stream_collision, "bebox.toml")
         .err()
         .expect("colliding GET route + stream must be rejected");
