@@ -3740,8 +3740,8 @@ checksum = "b39abd59bf32521c7f2301b52d05a6a2c975b6003521cbd0c6dc1582f0a22104"
 
 [[package]]
 name = "unsworn-core"
-version = "0.13.0"
-source = "git+https://github.com/j4crev/unsworn?branch=main#3011924e8c48e2b0349cd059209cc9b4a2bb2c08"
+version = "0.14.0"
+source = "git+https://github.com/j4crev/unsworn?branch=main#53c8632fb6d0222b723f95e16237ae3d972a18f6"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3770,8 +3770,8 @@ dependencies = [
 
 [[package]]
 name = "unsworn-proto"
-version = "0.13.0"
-source = "git+https://github.com/j4crev/unsworn?branch=main#3011924e8c48e2b0349cd059209cc9b4a2bb2c08"
+version = "0.14.0"
+source = "git+https://github.com/j4crev/unsworn?branch=main#53c8632fb6d0222b723f95e16237ae3d972a18f6"
 dependencies = [
  "bytes",
  "serde",

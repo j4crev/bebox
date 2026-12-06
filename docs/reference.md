@@ -522,7 +522,7 @@ max_response = "10MB"
 
 ## `[mcp]` & `[[mcp.tool]]`
 
-Exposes a remote Model Context Protocol (MCP **2026-07-28**, stateless Streamable HTTP) endpoint for AI agents. See **[MCP Servers for AI Agents](mcp.md)** for full examples.
+Exposes a remote Model Context Protocol endpoint over stateless Streamable HTTP—native MCP **2026-07-28** plus compatibility for **2025-11-25**, **2025-06-18**, and **2025-03-26** clients. See **[MCP Servers for AI Agents](mcp.md)** for full examples.
 
 ```toml
 [mcp]
@@ -553,7 +553,7 @@ input       = { type = "object", required = ["q"], properties = { q = { type = "
 | `version` | string | runtime version | Server version reported to MCP clients. |
 | `title` | string | none | Human-readable server display title. |
 | `instructions` | string | none | Usage instructions shown to the AI model. |
-| `proxy` | string | none | Forward to an existing MCP 2026-07-28 server (paired with handler-less `[[mcp.tool]]` entries for per-tool policies). |
+| `proxy` | string | none | Forward to an existing MCP Streamable HTTP server (`2026-07-28`, `2025-11-25`, `2025-06-18`, or `2025-03-26`), paired with handler-less `[[mcp.tool]]` entries for per-tool policies. |
 | `list_tools` | string | `"permitted"` | `"permitted"` (hide tools the caller's scopes don't allow) or `"all"`. |
 | `list_ttl` | duration | `"5m"` | Cache hint returned to clients for `tools/list` and `server/discover`. |
 | Policies | — | — | Supports `auth`, `origin`, `ip`, `cors`, `response_headers`, `rate_limit`, `timeout`, `max_body`, `before`, `use`. |
