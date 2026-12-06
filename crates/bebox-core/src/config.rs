@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bebox_abi::{Cartridge, CartridgeManifest};
+#[cfg(feature = "state")]
 use dimedb_wasm::dynamic::DynamicSchema;
 use serde::{Deserialize, Serialize};
 use toml::Value as TomlValue;
@@ -146,6 +147,9 @@ pub struct StreamRoute {
     /// Optional `unsworn` IP allowlist/policy for this stream (e.g. `ip = ["10.0.0.0/8"]`).
     #[serde(default)]
     pub ip: Option<TomlValue>,
+    /// Maximum simultaneous SSE connections allowed from a single client IP (default: `32`).
+    #[serde(default)]
+    pub max_connections_per_ip: Option<usize>,
 }
 
 /// Declarative background job queue consumer (`[[job]]` in `bebox.toml`).
@@ -695,6 +699,45 @@ pub struct BranchesConfig {
     /// Default outbound HTTP policy for new branches (`"block"`, `"mock"`, `"readonly"`, `"live"`).
     #[serde(default = "default_branch_outbound")]
     pub default_outbound: String,
+    /// Opt-in MCP-native branch lifecycle tools (`[branches.mcp]`).
+    #[serde(default)]
+    pub mcp: BranchesMcpConfig,
+}
+
+/// `[branches.mcp]` section of `bebox.toml` exposing opt-in MCP-native branch tools
+/// (`branch_create`, `branch_call`, `branch_diff`, `branch_rm`, and optionally
+/// `branch_cartridge`) directly on the `[mcp]` endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct BranchesMcpConfig {
+    /// Expose branch lifecycle tools on `[mcp]` (default: `false`, explicit opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional per-tool `unsworn` `auth` policy override (e.g. `"jwt"` or
+    /// `{ scheme = "jwt", scopes = ["branches"] }`). Inherits `[mcp].auth` when omitted.
+    #[serde(default)]
+    pub auth: Option<toml::Value>,
+    /// Also expose `branch_cartridge` and allow `cartridge_base64`/`files` in `branch_create`
+    /// over MCP (default: `false` — code mutation over MCP requires explicit opt-in).
+    #[serde(default)]
+    pub allow_cartridge: bool,
+    /// Maximum number of inner tool calls allowed in one batched `branch_call` request (default: `64`).
+    #[serde(default = "default_branch_mcp_max_batch")]
+    pub max_batch_calls: usize,
+}
+
+fn default_branch_mcp_max_batch() -> usize {
+    64
+}
+
+impl Default for BranchesMcpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auth: None,
+            allow_cartridge: false,
+            max_batch_calls: default_branch_mcp_max_batch(),
+        }
+    }
 }
 
 fn default_max_active_branches() -> usize {
@@ -732,6 +775,7 @@ impl Default for BranchesConfig {
             max_total_overlay_mb: default_branch_max_total_overlay_mb(),
             allow_candidate_cartridge: true,
             default_outbound: default_branch_outbound(),
+            mcp: BranchesMcpConfig::default(),
         }
     }
 }
@@ -748,6 +792,7 @@ pub struct CompiledBebox {
     pub backup: Option<BackupConfig>,
     pub workers: BTreeMap<String, WorkerConfig>,
     pub state_config: Option<StateConfig>,
+    #[cfg(feature = "state")]
     pub state_schema: Option<DynamicSchema>,
     pub state_schema_toml: Option<String>,
     pub state_rules_wasm: Option<Vec<u8>>,
@@ -1168,7 +1213,7 @@ pub fn pack_cartridge(
     for route in &compiled.unsworn_project.routes {
         match &route.action {
             project::Action::Handler(h) => {
-                if !h.file.ends_with(".__sse") {
+                if !h.file.ends_with(".__sse") && !h.file.ends_with(".__br") {
                     files.insert(normalize_rel(&h.file));
                 }
             }
@@ -1394,7 +1439,7 @@ impl project::Host for SynthesizedHost<'_> {
     fn read(&self, path: &str) -> Option<String> {
         if path == self.virtual_config_name {
             Some(self.virtual_config_toml.to_string())
-        } else if path == "__bebox_stream.__sse" {
+        } else if path == "__bebox_stream.__sse" || path == "__bebox_branch.__br" {
             Some(String::new())
         } else {
             self.source.read_text(path)
@@ -1404,6 +1449,7 @@ impl project::Host for SynthesizedHost<'_> {
     fn exists(&self, path: &str) -> bool {
         path == self.virtual_config_name
             || path == "__bebox_stream.__sse"
+            || path == "__bebox_branch.__br"
             || self.source.exists(path)
     }
 
@@ -1811,6 +1857,7 @@ fn compile_project_inner(
     }
 
     // 3. Extract `[state]` and synthesize `DynamicSchema`
+    #[cfg(feature = "state")]
     let (state_config, state_schema, state_schema_toml, state_rules_wasm) =
         match table.remove("state") {
             Some(state_val) => {
@@ -1851,27 +1898,49 @@ fn compile_project_inner(
             }
             None => (None, None, None, None),
         };
+    #[cfg(not(feature = "state"))]
+    let (state_config, state_schema_toml, state_rules_wasm): (
+        Option<StateConfig>,
+        Option<String>,
+        Option<Vec<u8>>,
+    ) = match table.remove("state") {
+        Some(_) => {
+            return Err(
+                "`[state]` is configured in bebox.toml, but this binary was built without the `state` feature"
+                    .to_string(),
+            );
+        }
+        None => (None, None, None),
+    };
 
     // 3b. Cross-validate `[[sql.mirror]]` and `[[stream]]` against `[state]` and `[sql]` schemas!
     if let Some(ref scfg) = sql_config {
         for mirror in &scfg.mirrors {
-            let Some(ref state_s) = state_schema else {
-                return Err(format!(
-                    "`[[sql.mirror]]` from `{}` requires `[state]` to be configured in bebox.toml",
-                    mirror.from
-                ));
-            };
-            if !state_s
-                .tables
-                .iter()
-                .any(|t| t.name.eq_ignore_ascii_case(&mirror.from))
+            #[cfg(feature = "state")]
             {
-                return Err(format!(
-                    "`[[sql.mirror]]` references unknown `[state]` table `{}`",
-                    mirror.from
-                ));
+                let Some(ref state_s) = state_schema else {
+                    return Err(format!(
+                        "`[[sql.mirror]]` from `{}` requires `[state]` to be configured in bebox.toml",
+                        mirror.from
+                    ));
+                };
+                if !state_s
+                    .tables
+                    .iter()
+                    .any(|t| t.name.eq_ignore_ascii_case(&mirror.from))
+                {
+                    return Err(format!(
+                        "`[[sql.mirror]]` references unknown `[state]` table `{}`",
+                        mirror.from
+                    ));
+                }
             }
-            #[cfg(feature = "sql")]
+            #[cfg(not(feature = "state"))]
+            return Err(format!(
+                "`[[sql.mirror]]` from `{}` requires `[state]`, but this binary was built without the `state` feature",
+                mirror.from
+            ));
+            #[cfg(all(feature = "sql", feature = "state"))]
             if let Some(ref cat) = sql_catalog {
                 let target_tbl = cat.table(&mirror.to).map_err(|_| {
                     format!(
@@ -1927,22 +1996,30 @@ fn compile_project_inner(
             && !tbl.is_empty()
             && tbl != "*"
         {
-            let Some(ref state_s) = state_schema else {
-                return Err(format!(
-                    "`[[stream]]` `{}` references `[state]` table `{tbl}`, but `[state]` is not configured",
-                    stream.path
-                ));
-            };
-            if !state_s
-                .tables
-                .iter()
-                .any(|t| t.name.eq_ignore_ascii_case(tbl))
+            #[cfg(feature = "state")]
             {
-                return Err(format!(
-                    "`[[stream]]` `{}` references unknown `[state]` table `{tbl}`",
-                    stream.path
-                ));
+                let Some(ref state_s) = state_schema else {
+                    return Err(format!(
+                        "`[[stream]]` `{}` references `[state]` table `{tbl}`, but `[state]` is not configured",
+                        stream.path
+                    ));
+                };
+                if !state_s
+                    .tables
+                    .iter()
+                    .any(|t| t.name.eq_ignore_ascii_case(tbl))
+                {
+                    return Err(format!(
+                        "`[[stream]]` `{}` references unknown `[state]` table `{tbl}`",
+                        stream.path
+                    ));
+                }
             }
+            #[cfg(not(feature = "state"))]
+            return Err(format!(
+                "`[[stream]]` `{}` sets `state_table = \"{tbl}\"`, but `[state]` is not enabled in this build",
+                stream.path
+            ));
         } else if stream.state_table.is_none() && stream.sql_table.is_none() {
             return Err(format!(
                 "`[[stream]]` `{}` must set either `state_table` or `sql_table`",
@@ -2039,6 +2116,7 @@ fn compile_project_inner(
 
     // 4. Inject virtual in-process runtimes for `.wasm` and `.js` so `unsworn-core`
     //    accepts in-process polyglot handler references cleanly.
+    let has_mcp_table = table.get("mcp").is_some();
     let runtimes = table
         .entry("runtimes")
         .or_insert_with(|| TomlValue::Table(toml::Table::new()));
@@ -2109,6 +2187,21 @@ fn compile_project_inner(
                 TomlValue::String("bebox-in-process-sse".into()),
             );
             rt_table.insert("bebox_sse".into(), TomlValue::Table(t));
+        }
+        // Register virtual MCP branch tool runtime (`__bebox_branch.__br`) when `[mcp]` and
+        // `[branches.mcp].enabled = true` are configured.
+        let inject_branch_mcp = has_mcp_table && branches.enabled && branches.mcp.enabled;
+        if inject_branch_mcp && !claims_ext(rt_table, ".__br") {
+            let mut t = toml::Table::new();
+            t.insert(
+                "extensions".into(),
+                TomlValue::Array(vec![TomlValue::String(".__br".into())]),
+            );
+            t.insert(
+                "command".into(),
+                TomlValue::String("bebox-in-process-branch".into()),
+            );
+            rt_table.insert("bebox_branch".into(), TomlValue::Table(t));
         }
         // Register every Tier 3 `[workers.<name>]` file extension so `unsworn-core`
         // accepts routes like `handler = "workers/ml.py#predict"` or `.go`/`.rb` files.
@@ -2217,6 +2310,36 @@ fn compile_project_inner(
         }
     }
 
+    // 4c. Synthesize opt-in MCP-native CoW branch tools (`[branches.mcp].enabled = true`)
+    //     directly into `[mcp].tool` so `unsworn-core` handles discovery (`tools/list`),
+    //     OAuth scopes, Origin/IP checks, rate limits, and JSON Schema validation uniformly!
+    if branches.enabled
+        && branches.mcp.enabled
+        && let Some(mcp_tbl) = table.get_mut("mcp").and_then(TomlValue::as_table_mut)
+    {
+        let tool_entry = mcp_tbl
+            .entry("tool")
+            .or_insert_with(|| TomlValue::Array(Vec::new()));
+        let Some(tool_arr) = tool_entry.as_array_mut() else {
+            return Err("`[mcp].tool` must be an array of tables (`[[mcp.tool]]`)".into());
+        };
+        let existing_names: std::collections::BTreeSet<String> = tool_arr
+            .iter()
+            .filter_map(|v| v.get("name").and_then(TomlValue::as_str).map(String::from))
+            .collect();
+        let synthesized = build_branch_mcp_tools(&branches.mcp);
+        for tool_tbl in synthesized {
+            if let Some(name) = tool_tbl.get("name").and_then(TomlValue::as_str)
+                && existing_names.contains(name)
+            {
+                return Err(format!(
+                    "`[branches.mcp]` synthesized tool `{name}` collides with an existing `[[mcp.tool]]` of the same name"
+                ));
+            }
+            tool_arr.push(TomlValue::Table(tool_tbl));
+        }
+    }
+
     // 5. Serialize synthesized `unsworn.toml` and compile through `unsworn-core`.
     let unsworn_toml =
         toml::to_string(&table).map_err(|e| format!("failed to synthesize unsworn config: {e}"))?;
@@ -2279,6 +2402,7 @@ fn compile_project_inner(
         backup,
         workers,
         state_config,
+        #[cfg(feature = "state")]
         state_schema,
         state_schema_toml,
         state_rules_wasm,
@@ -2610,6 +2734,7 @@ fn is_loopback_addr(addr: &str) -> bool {
     false
 }
 
+#[cfg(feature = "state")]
 fn synthesize_dimedb_toml(app: &AppConfig, db_table: &toml::Table) -> Result<String, String> {
     let mut out = toml::Table::new();
     let mut app_tbl = toml::Table::new();
@@ -2830,6 +2955,205 @@ fn validate_static_route_dirs(
         }
     }
     Ok(())
+}
+
+fn json_value_to_toml(v: &serde_json::Value) -> Option<TomlValue> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(TomlValue::Boolean(*b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(TomlValue::Integer(i))
+            } else if let Some(u) = n.as_u64() {
+                Some(TomlValue::Integer(i64::try_from(u).unwrap_or(i64::MAX)))
+            } else {
+                n.as_f64().map(TomlValue::Float)
+            }
+        }
+        serde_json::Value::String(s) => Some(TomlValue::String(s.clone())),
+        serde_json::Value::Array(arr) => Some(TomlValue::Array(
+            arr.iter().filter_map(json_value_to_toml).collect(),
+        )),
+        serde_json::Value::Object(map) => {
+            let mut tbl = toml::Table::new();
+            for (k, val) in map {
+                if let Some(tv) = json_value_to_toml(val) {
+                    tbl.insert(k.clone(), tv);
+                }
+            }
+            Some(TomlValue::Table(tbl))
+        }
+    }
+}
+
+fn build_branch_mcp_tools(cfg: &BranchesMcpConfig) -> Vec<toml::Table> {
+    let make_tool = |name: &str,
+                     title: &str,
+                     description: &str,
+                     export: &str,
+                     input_schema: serde_json::Value,
+                     read_only: bool,
+                     destructive: bool,
+                     idempotent: bool| {
+        let mut tbl = toml::Table::new();
+        tbl.insert("name".into(), TomlValue::String(name.into()));
+        tbl.insert("title".into(), TomlValue::String(title.into()));
+        tbl.insert("description".into(), TomlValue::String(description.into()));
+        tbl.insert(
+            "handler".into(),
+            TomlValue::String(format!("__bebox_branch.__br#{export}")),
+        );
+        if let Some(schema_toml) = json_value_to_toml(&input_schema) {
+            tbl.insert("input".into(), schema_toml);
+        }
+        let mut ann = toml::Table::new();
+        ann.insert("read_only".into(), TomlValue::Boolean(read_only));
+        ann.insert("destructive".into(), TomlValue::Boolean(destructive));
+        ann.insert("idempotent".into(), TomlValue::Boolean(idempotent));
+        ann.insert("open_world".into(), TomlValue::Boolean(false));
+        tbl.insert("annotations".into(), TomlValue::Table(ann));
+        if let Some(ref auth_val) = cfg.auth {
+            tbl.insert("auth".into(), auth_val.clone());
+        }
+        tbl
+    };
+
+    let mut create_props = serde_json::json!({
+        "count": { "type": "integer", "minimum": 1, "description": "Number of sibling branches to fork from one shared snapshot (default: 1)." },
+        "from_branch": { "type": "string", "description": "Optional parent branch ID for nested branch-of-a-branch." },
+        "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional branch TTL in seconds (clamped to server max)." },
+        "max_overlay_mb": { "type": "integer", "minimum": 1, "description": "Optional per-branch overlay memory limit in MiB." },
+        "outbound": { "type": "string", "enum": ["block", "mock", "readonly", "live"], "description": "Outbound HTTP policy inside the branch (default: server default)." },
+        "mocks": {
+            "type": "array",
+            "description": "Mock outbound HTTP rules when `outbound = \"mock\"`.",
+            "items": { "type": "object" }
+        }
+    });
+    if cfg.allow_cartridge
+        && let Some(obj) = create_props.as_object_mut()
+    {
+        obj.insert(
+            "cartridge_base64".into(),
+            serde_json::json!({ "type": "string", "description": "Optional base64-encoded candidate .cartridge bundle to run exclusively on this branch." }),
+        );
+        obj.insert(
+            "files".into(),
+            serde_json::json!({ "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional inline project file overrides layered over the active project." }),
+        );
+        obj.insert(
+            "allow_breaking_ddl".into(),
+            serde_json::json!({ "type": "boolean", "description": "Allow breaking SQL DDL on this branch." }),
+        );
+    }
+
+    let mut tools = vec![
+        make_tool(
+            "branch_create",
+            "Create Ephemeral CoW Branch",
+            "Fork one or more isolated ephemeral Copy-on-Write (CoW) branches over current [state] and [sql] data. Returns branch id(s) and branch token(s) for isolated testing via `branch_call`.",
+            "create",
+            serde_json::json!({
+                "type": "object",
+                "properties": create_props
+            }),
+            false,
+            false,
+            false,
+        ),
+        make_tool(
+            "branch_call",
+            "Call Tool(s) Inside CoW Branch",
+            "Execute a single MCP tool (`tool` + `arguments`) OR an ordered batch of MCP tools (`calls: [{ tool, arguments }, ...]`) sequentially inside an isolated ephemeral CoW branch in one round-trip, without modifying production data.",
+            "call",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch_id": { "type": "string", "description": "Target ephemeral branch ID returned by `branch_create`." },
+                    "branch_token": { "type": "string", "description": "Branch access token returned by `branch_create`." },
+                    "tool": { "type": "string", "description": "Single MCP tool name to invoke inside the branch (mutually exclusive with `calls`)." },
+                    "arguments": { "type": "object", "description": "Arguments object for single `tool` invocation." },
+                    "calls": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Ordered batch of MCP tool calls to execute sequentially inside the branch in one round-trip.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string", "description": "MCP tool name." },
+                                "arguments": { "type": "object", "description": "Arguments object for this tool call." }
+                            },
+                            "required": ["tool"]
+                        }
+                    },
+                    "stop_on_error": { "type": "boolean", "description": "In batch mode, halt remaining calls after the first tool error (default: false)." }
+                },
+                "required": ["branch_id", "branch_token"]
+            }),
+            false,
+            false,
+            false,
+        ),
+        make_tool(
+            "branch_diff",
+            "Diff Ephemeral CoW Branch",
+            "Return the structured `[state]`, `[sql]`, and outbox diff produced by mutations inside an ephemeral CoW branch.",
+            "diff",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch_id": { "type": "string", "description": "Target ephemeral branch ID." },
+                    "branch_token": { "type": "string", "description": "Branch access token." }
+                },
+                "required": ["branch_id", "branch_token"]
+            }),
+            true,
+            false,
+            true,
+        ),
+        make_tool(
+            "branch_rm",
+            "Destroy Ephemeral CoW Branch",
+            "Destroy an ephemeral CoW branch immediately and release its isolated overlay and snapshot pins.",
+            "rm",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch_id": { "type": "string", "description": "Target ephemeral branch ID." },
+                    "branch_token": { "type": "string", "description": "Branch access token." }
+                },
+                "required": ["branch_id", "branch_token"]
+            }),
+            false,
+            true,
+            true,
+        ),
+    ];
+
+    if cfg.allow_cartridge {
+        tools.push(make_tool(
+            "branch_cartridge",
+            "Hot-Swap Branch Candidate Cartridge",
+            "Hot-swap a candidate `.cartridge` bundle or inline file overrides onto an existing ephemeral CoW branch without affecting production.",
+            "cartridge",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "branch_id": { "type": "string", "description": "Target ephemeral branch ID." },
+                    "branch_token": { "type": "string", "description": "Branch access token." },
+                    "cartridge_base64": { "type": "string", "description": "Optional base64-encoded candidate .cartridge bundle." },
+                    "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional inline project file overrides." },
+                    "allow_breaking_ddl": { "type": "boolean", "description": "Allow breaking SQL DDL on this branch." }
+                },
+                "required": ["branch_id", "branch_token"]
+            }),
+            false,
+            false,
+            false,
+        ));
+    }
+
+    tools
 }
 
 #[cfg(test)]

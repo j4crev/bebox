@@ -855,11 +855,12 @@ async fn serve_one(
             .authorize_stream_request(&stream_cfg, preflight_req, peer_ip, is_tls)
             .await
         {
-            Ok((filter_key, preflight_headers)) => serve_sse(
+            Ok((filter_key, preflight_headers, permit)) => serve_sse(
                 Arc::clone(&state.engine),
                 stream_cfg,
                 filter_key,
                 &preflight_headers,
+                permit,
             ),
             Err(handled) => {
                 let mut builder = http::Response::builder().status(handled.status);
@@ -1846,10 +1847,247 @@ async fn serve_branch_admin(
                 ),
             }
         }
+        (Some("promote"), &http::Method::POST) => {
+            let Some(br) = state.engine.branches.get(branch_id, now_ms) else {
+                return json_resp(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({ "error": format!("branch `{branch_id}` not found or expired") }),
+                );
+            };
+            #[derive(serde::Deserialize, Default)]
+            struct PromoteReq {
+                #[serde(default)]
+                target: Option<String>,
+                #[serde(default)]
+                allow_looser: bool,
+                #[serde(default)]
+                delete_branch: bool,
+            }
+            let parsed: PromoteReq = if body_bytes.is_empty() {
+                PromoteReq::default()
+            } else {
+                match serde_json::from_slice(&body_bytes) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return json_resp(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+                        );
+                    }
+                }
+            };
+            let target = parsed
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("live");
+            if target != "live" && target != "shadow" {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": format!("invalid promote target `{target}` (expected `live` or `shadow`)") }),
+                );
+            }
+            let allow_looser = parsed.allow_looser
+                || query.contains("allow_looser=true")
+                || headers
+                    .get("x-bebox-allow-looser")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("true");
+
+            let Some(mut candidate) = br.candidate_cartridge() else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "error": format!(
+                            "branch `{branch_id}` does not have a candidate Cartridge to promote (attach one via `cartridge_base64`/`files` on branch create or `POST /_bebox/branches/{branch_id}/cartridge`)"
+                        )
+                    }),
+                );
+            };
+
+            let version = state.engine.next_cartridge_version();
+            candidate.manifest.version = version;
+            candidate.manifest.created_at_ms = now_ms;
+
+            let primary_op = if target == "shadow" {
+                CartridgeOp::Stage(candidate)
+            } else {
+                CartridgeOp::Deploy(candidate)
+            };
+
+            // Verify policy & SQL schema safety before committing or forwarding.
+            if let Err(e) = state.engine.check_op_safety(&primary_op, allow_looser) {
+                return json_resp(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    serde_json::json!({ "error": e }),
+                );
+            }
+
+            // If this branch lives on a cluster follower, forward the packed CartridgeOp
+            // to the System/Cartridge Raft leader's `/_bebox/deploy` (and `/_bebox/shadow/{v}`).
+            #[cfg(feature = "cluster")]
+            if let Some(cluster) = &state.cluster
+                && cluster.forward_to_leader()
+                && let Some(leader_url) = cluster.leader_url()
+            {
+                let op_bytes = match primary_op.to_bytes() {
+                    Ok(b) => Bytes::from(b),
+                    Err(e) => {
+                        return json_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            serde_json::json!({ "error": e }),
+                        );
+                    }
+                };
+                let deploy_q = if allow_looser {
+                    "allow_looser=true"
+                } else {
+                    ""
+                };
+                let sig = cluster.sign_forward_header(
+                    "admin",
+                    "POST",
+                    "/_bebox/deploy",
+                    deploy_q,
+                    check_ip,
+                    None,
+                    now_secs,
+                );
+                let resp = forward_http_to_leader(
+                    &state.client,
+                    &leader_url,
+                    "/_bebox/deploy",
+                    deploy_q,
+                    &http::Method::POST,
+                    headers,
+                    check_ip,
+                    sig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
+                    op_bytes,
+                )
+                .await;
+                if !resp.status().is_success() {
+                    return resp;
+                }
+                if target == "shadow" {
+                    let shadow_path = format!("/_bebox/shadow/{version}");
+                    let ssig = cluster.sign_forward_header(
+                        "admin",
+                        "POST",
+                        &shadow_path,
+                        "",
+                        check_ip,
+                        None,
+                        now_secs,
+                    );
+                    let sresp = forward_http_to_leader(
+                        &state.client,
+                        &leader_url,
+                        &shadow_path,
+                        "",
+                        &http::Method::POST,
+                        headers,
+                        check_ip,
+                        ssig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
+                        Bytes::new(),
+                    )
+                    .await;
+                    if !sresp.status().is_success() {
+                        return sresp;
+                    }
+                }
+                if parsed.delete_branch {
+                    let _ = state.engine.branches.remove(branch_id);
+                }
+                return json_resp(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "promoted": true,
+                        "replicated": true,
+                        "branch_id": branch_id,
+                        "target": target,
+                        "version": version,
+                        "deleted_branch": parsed.delete_branch,
+                        "active_version": state.engine.active_version(),
+                        "shadow_version": state.engine.shadow_version(),
+                        "loaded_versions": state.engine.loaded_versions(),
+                    }),
+                );
+            }
+
+            let primary_receipt = match run_cartridge_op(state, primary_op, allow_looser) {
+                Ok(v) => v,
+                Err((status, err)) => {
+                    return json_resp(status, serde_json::json!({ "error": err }));
+                }
+            };
+            let final_receipt = if target == "shadow" {
+                match run_cartridge_op(
+                    state,
+                    CartridgeOp::SetShadow {
+                        version: Some(version),
+                    },
+                    true,
+                ) {
+                    Ok(v) => v,
+                    Err((status, err)) => {
+                        return json_resp(status, serde_json::json!({ "error": err }));
+                    }
+                }
+            } else {
+                primary_receipt
+            };
+            if parsed.delete_branch {
+                let _ = state.engine.branches.remove(branch_id);
+            }
+            json_resp(
+                StatusCode::OK,
+                serde_json::json!({
+                    "promoted": true,
+                    "branch_id": branch_id,
+                    "target": target,
+                    "version": version,
+                    "deleted_branch": parsed.delete_branch,
+                    "active_version": state.engine.active_version(),
+                    "shadow_version": state.engine.shadow_version(),
+                    "loaded_versions": state.engine.loaded_versions(),
+                    "receipt": final_receipt,
+                }),
+            )
+        }
         _ => json_resp(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": format!("unknown branch endpoint `{method} {path}`") }),
         ),
+    }
+}
+
+fn run_cartridge_op(
+    state: &ServerState,
+    op: CartridgeOp,
+    allow_looser: bool,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    if let Err(e) = state.engine.check_op_safety(&op, allow_looser) {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, e));
+    }
+
+    #[cfg(feature = "cluster")]
+    if let Some(cluster) = &state.cluster {
+        return match cluster.propose_cartridge_op(&op) {
+            Ok(raft_index) => Ok(serde_json::json!({
+                "replicated": true,
+                "raft_index": raft_index,
+                "active_version": state.engine.active_version(),
+                "shadow_version": state.engine.shadow_version(),
+                "loaded_versions": state.engine.loaded_versions(),
+            })),
+            Err(e) => Err((StatusCode::SERVICE_UNAVAILABLE, e.to_string())),
+        };
+    }
+
+    match state.engine.apply_cartridge_op_checked(0, op, allow_looser) {
+        Ok(receipt) => Ok(serde_json::to_value(receipt).unwrap()),
+        Err(e) => Err((StatusCode::BAD_REQUEST, e)),
     }
 }
 
@@ -1858,36 +2096,9 @@ fn execute_cartridge_op(
     op: CartridgeOp,
     allow_looser: bool,
 ) -> http::Response<BoxBody> {
-    if let Err(e) = state.engine.check_op_safety(&op, allow_looser) {
-        return json_resp(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            serde_json::json!({ "error": e }),
-        );
-    }
-
-    #[cfg(feature = "cluster")]
-    if let Some(cluster) = &state.cluster {
-        return match cluster.propose_cartridge_op(&op) {
-            Ok(raft_index) => json_resp(
-                StatusCode::OK,
-                serde_json::json!({
-                    "replicated": true,
-                    "raft_index": raft_index,
-                    "active_version": state.engine.active_version(),
-                    "shadow_version": state.engine.shadow_version(),
-                    "loaded_versions": state.engine.loaded_versions(),
-                }),
-            ),
-            Err(e) => json_resp(
-                StatusCode::SERVICE_UNAVAILABLE,
-                serde_json::json!({ "error": e.to_string() }),
-            ),
-        };
-    }
-
-    match state.engine.apply_cartridge_op_checked(0, op, allow_looser) {
-        Ok(receipt) => json_resp(StatusCode::OK, serde_json::to_value(receipt).unwrap()),
-        Err(e) => json_resp(StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+    match run_cartridge_op(state, op, allow_looser) {
+        Ok(v) => json_resp(StatusCode::OK, v),
+        Err((status, err)) => json_resp(status, serde_json::json!({ "error": err })),
     }
 }
 
@@ -1985,28 +2196,13 @@ fn json_resp(status: StatusCode, val: serde_json::Value) -> http::Response<BoxBo
         .unwrap()
 }
 
-pub(crate) struct StreamCountGuard(Arc<BeboxEngine>);
-
-impl Drop for StreamCountGuard {
-    fn drop(&mut self) {
-        self.0
-            .active_streams
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// Spawns a live SSE producer channel backed by `dimedb` (`[state]`) or `rodedb` (`[sql]`)
-/// change feeds and tracks the active stream count until the returned [`StreamCountGuard`] drops.
+/// change feeds; the caller holds the [`crate::engine::StreamPermit`] until the client disconnects.
 pub(crate) fn spawn_sse_channel(
     engine: Arc<BeboxEngine>,
     stream_cfg: bebox_core::StreamRoute,
     filter_key: Option<String>,
-) -> (mpsc::Receiver<Bytes>, StreamCountGuard) {
-    engine
-        .active_streams
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let guard = StreamCountGuard(Arc::clone(&engine));
-
+) -> mpsc::Receiver<Bytes> {
     let (tx, rx_chunks) = mpsc::channel::<Bytes>(64);
 
     if let Some(sql_table) = stream_cfg.sql_table.clone() {
@@ -2053,54 +2249,61 @@ pub(crate) fn spawn_sse_channel(
             }
         });
     } else {
-        let state_table = stream_cfg.state_table.clone().unwrap_or_default();
-        let mut rx = engine.subscribe_changes();
-        tokio::spawn(async move {
-            if tx
-                .send(Bytes::from_static(b": bebox-stream connected\n\n"))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            loop {
-                let ev = match rx.recv().await {
-                    Ok(ev) => ev,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                let matching: Vec<_> = ev
-                    .changes
-                    .iter()
-                    .filter(|c| {
-                        let table_ok = state_table == "*" || c.table == state_table;
-                        let key_ok = match &filter_key {
-                            None => true,
-                            Some(fk) => {
-                                c.key.as_str() == Some(fk.as_str())
-                                    || c.key.to_string().as_str() == fk.as_str()
-                            }
-                        };
-                        table_ok && key_ok
-                    })
-                    .collect();
-                if matching.is_empty() {
-                    continue;
+        #[cfg(feature = "state")]
+        {
+            let state_table = stream_cfg.state_table.clone().unwrap_or_default();
+            let mut rx = engine.subscribe_changes();
+            tokio::spawn(async move {
+                if tx
+                    .send(Bytes::from_static(b": bebox-stream connected\n\n"))
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
-                let payload = serde_json::json!({
-                    "seq": ev.seq,
-                    "now_ms": ev.now_ms,
-                    "changes": matching,
-                });
-                let line = format!("event: change\ndata: {payload}\n\n");
-                if tx.send(Bytes::from(line)).await.is_err() {
-                    break;
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let matching: Vec<_> = ev
+                        .changes
+                        .iter()
+                        .filter(|c| {
+                            let table_ok = state_table == "*" || c.table == state_table;
+                            let key_ok = match &filter_key {
+                                None => true,
+                                Some(fk) => {
+                                    c.key.as_str() == Some(fk.as_str())
+                                        || c.key.to_string().as_str() == fk.as_str()
+                                }
+                            };
+                            table_ok && key_ok
+                        })
+                        .collect();
+                    if matching.is_empty() {
+                        continue;
+                    }
+                    let payload = serde_json::json!({
+                        "seq": ev.seq,
+                        "now_ms": ev.now_ms,
+                        "changes": matching,
+                    });
+                    let line = format!("event: change\ndata: {payload}\n\n");
+                    if tx.send(Bytes::from(line)).await.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (tx, filter_key, stream_cfg);
+        }
     }
 
-    (rx_chunks, guard)
+    rx_chunks
 }
 
 /// Builds the common SSE `200 OK` HTTP response headers (shared by HTTP/1.1, HTTP/2, and HTTP/3).
@@ -2133,15 +2336,19 @@ fn serve_sse(
     stream_cfg: bebox_core::StreamRoute,
     filter_key: Option<String>,
     preflight_headers: &http::HeaderMap,
+    permit: crate::engine::StreamPermit,
 ) -> http::Response<BoxBody> {
-    let (rx_chunks, guard) = spawn_sse_channel(engine, stream_cfg, filter_key);
-    let stream = ReceiverStream(rx_chunks, guard);
+    let rx_chunks = spawn_sse_channel(engine, stream_cfg, filter_key);
+    let stream = ReceiverStream(rx_chunks, permit);
     build_sse_response_builder(preflight_headers)
         .body(StreamBody::new(stream).boxed())
         .unwrap()
 }
 
-struct ReceiverStream(mpsc::Receiver<Bytes>, #[allow(dead_code)] StreamCountGuard);
+struct ReceiverStream(
+    mpsc::Receiver<Bytes>,
+    #[allow(dead_code)] crate::engine::StreamPermit,
+);
 
 impl futures_core::Stream for ReceiverStream {
     type Item = Result<Frame<Bytes>, Infallible>;

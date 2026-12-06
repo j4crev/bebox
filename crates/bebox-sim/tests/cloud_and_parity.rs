@@ -1131,3 +1131,90 @@ handler = "handlers/ping.ts#ping"
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Verifies atomic per-IP concurrent SSE stream caps alongside the global cap:
+/// - Rejects excess concurrent connections from one IP (including IPv4-mapped IPv6) with `429`.
+/// - Does NOT block distinct client IPs.
+/// - Releases both global and per-IP slots immediately when `StreamPermit` drops.
+#[tokio::test]
+async fn sse_per_ip_concurrent_stream_limit_and_raii_release() {
+    let toml = r#"
+[app]
+name = "sse-limit-test"
+version = 1
+
+[sql]
+dir = "data/sql"
+schema = "schema.sql"
+
+[[stream]]
+path = "/events/items"
+sql_table = "items"
+auth = "none"
+max_connections_per_ip = 2
+"#;
+    let src = MemorySource::default()
+        .with_text("bebox.toml", toml)
+        .with_text(
+            "schema.sql",
+            "CREATE TABLE items (id INT PRIMARY KEY, v TEXT);",
+        );
+    let sim = SimBox::start(&src, "bebox.toml", 99).expect("start SimBox");
+    let stream_cfg = sim.engine.compiled().streams[0].clone();
+
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let ip_a_v6_mapped: IpAddr = "::ffff:198.51.100.10".parse().unwrap();
+    let ip_b: IpAddr = "198.51.100.20".parse().unwrap();
+
+    let open = |ip: IpAddr| {
+        let eng = Arc::clone(&sim.engine);
+        let cfg = stream_cfg.clone();
+        async move {
+            let req = http::Request::builder()
+                .method(http::Method::GET)
+                .uri("/events/items")
+                .body(Bytes::new())
+                .unwrap();
+            eng.authorize_stream_request(&cfg, req, ip, false).await
+        }
+    };
+
+    // IP A opens 2 concurrent streams (at cap = 2).
+    let (_, _, permit_a1) = open(ip_a).await.expect("ip_a #1");
+    let (_, _, permit_a2) = open(ip_a).await.expect("ip_a #2");
+    assert_eq!(sim.engine.active_stream_count(), 2);
+    assert_eq!(sim.engine.active_stream_count_for_ip(ip_a), 2);
+
+    // 3rd concurrent stream from IP A -> 429 Too Many Requests.
+    let err_a3 = open(ip_a).await.expect_err("ip_a #3 must be rejected");
+    assert_eq!(err_a3.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(parse_json(&err_a3.body)["limit"], 2);
+
+    // IPv4-mapped IPv6 for IP A shares the same canonical bucket -> 429 as well.
+    let err_a_mapped = open(ip_a_v6_mapped)
+        .await
+        .expect_err("mapped ip_a must be rejected");
+    assert_eq!(err_a_mapped.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Distinct IP B is unaffected and succeeds!
+    let (_, _, permit_b1) = open(ip_b).await.expect("ip_b #1");
+    assert_eq!(sim.engine.active_stream_count(), 3);
+    assert_eq!(sim.engine.active_stream_count_for_ip(ip_b), 1);
+
+    // Dropping one permit from IP A frees its slot immediately.
+    drop(permit_a1);
+    assert_eq!(sim.engine.active_stream_count(), 2);
+    assert_eq!(sim.engine.active_stream_count_for_ip(ip_a), 1);
+
+    let (_, _, permit_a3) = open(ip_a).await.expect("ip_a #3 after release");
+    assert_eq!(sim.engine.active_stream_count(), 3);
+    assert_eq!(sim.engine.active_stream_count_for_ip(ip_a), 2);
+
+    // Dropping all permits returns counts cleanly to 0.
+    drop(permit_a2);
+    drop(permit_a3);
+    drop(permit_b1);
+    assert_eq!(sim.engine.active_stream_count(), 0);
+    assert_eq!(sim.engine.active_stream_count_for_ip(ip_a), 0);
+    assert_eq!(sim.engine.active_stream_count_for_ip(ip_b), 0);
+}

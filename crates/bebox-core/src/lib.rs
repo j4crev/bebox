@@ -14,6 +14,7 @@ pub use cron::{CronSchedule, parse_duration_ms};
 pub use image::{
     DEFAULT_BEBOX_IMAGE, GeneratedContainerImage, WorkerTool, generate_container_image,
 };
+#[cfg(feature = "state")]
 pub use tier0::{can_fuse_tier0, generate_tier0_state_module};
 #[cfg(feature = "sql")]
 pub use tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};

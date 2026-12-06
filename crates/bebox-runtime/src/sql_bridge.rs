@@ -75,7 +75,9 @@ mod imp {
 
     use bebox_abi::{KeyBound, ReadSet as AbiReadSet, SqlRangeDep};
     use bebox_core::ReadSetCache;
+    #[cfg(feature = "state")]
     use bebox_core::config::SqlMirrorConfig;
+    #[cfg(feature = "state")]
     use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicRowChange};
     use rodedb::{
         Branch as RodeBranch, BranchSnapshot as RodeBranchSnapshot, EngineOptions, FileDir,
@@ -484,6 +486,7 @@ mod imp {
         /// Atomically upserts all live rows, deletes stale rows no longer present in `[state]`,
         /// and advances both `"dimedb_applied_seq"` and the per-mirror watermark inside
         /// one auto-retrying SSI transaction.
+        #[cfg(feature = "state")]
         pub fn reconcile_mirror_table(
             &self,
             mirror: &SqlMirrorConfig,
@@ -548,6 +551,7 @@ mod imp {
         /// Applies one committed `[state]` (`dimedb`) `DynamicChangeEvent` to all matching
         /// declarative `[[sql.mirror]]` tables in ONE atomic `rodedb` transaction
         /// alongside updating the `"dimedb_applied_seq"` watermark.
+        #[cfg(feature = "state")]
         pub fn apply_state_mirror(
             &self,
             mirrors: &[SqlMirrorConfig],
@@ -1131,6 +1135,7 @@ mod imp {
 
         /// Synchronously applies `[state]` (`dimedb`) `DynamicRowChange`s to any
         /// matching `[[sql.mirror]]` target tables inside this branch's SQL overlay.
+        #[cfg(feature = "state")]
         pub fn apply_mirror_changes(
             &mut self,
             mirrors: &[SqlMirrorConfig],
@@ -1256,7 +1261,9 @@ mod stub {
 
     use bebox_abi::ReadSet as AbiReadSet;
     use bebox_core::ReadSetCache;
+    #[cfg(feature = "state")]
     use bebox_core::config::SqlMirrorConfig;
+    #[cfg(feature = "state")]
     use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicRowChange};
     use serde_json::{Value as JsonVal, json};
     use tokio::sync::broadcast;
@@ -1310,6 +1317,7 @@ mod stub {
         pub fn exec_ddl(&mut self, _sql: &str) -> Result<(), String> {
             Err(SQL_DISABLED_ERR.to_string())
         }
+        #[cfg(feature = "state")]
         pub fn apply_mirror_changes(
             &mut self,
             _mirrors: &[SqlMirrorConfig],
@@ -1411,6 +1419,7 @@ mod stub {
             Err(SQL_DISABLED_ERR.to_string())
         }
 
+        #[cfg(feature = "state")]
         pub fn apply_state_mirror(
             &self,
             _mirrors: &[SqlMirrorConfig],
@@ -1419,6 +1428,7 @@ mod stub {
             Err(SQL_DISABLED_ERR.to_string())
         }
 
+        #[cfg(feature = "state")]
         pub fn reconcile_mirror_table(
             &self,
             _mirror: &SqlMirrorConfig,

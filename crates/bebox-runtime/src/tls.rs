@@ -293,8 +293,8 @@ impl TlsRuntime {
                                     )
                                     .await
                                 {
-                                    Ok((filter_key, preflight_headers)) => {
-                                        let (mut rx, _guard) = crate::server::spawn_sse_channel(
+                                    Ok((filter_key, preflight_headers, _permit)) => {
+                                        let mut rx = crate::server::spawn_sse_channel(
                                             Arc::clone(&eng_req),
                                             stream_cfg,
                                             filter_key,

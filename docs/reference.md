@@ -223,6 +223,11 @@ max_overlay_mb            = 32
 max_total_overlay_mb      = 512
 allow_candidate_cartridge = true
 default_outbound          = "block"
+
+[branches.mcp]
+enabled         = false   # opt-in: expose branch_create/call/diff/rm on [mcp]
+allow_cartridge = false   # opt-in: also expose branch_cartridge & candidate files over MCP
+max_batch_calls = 64      # max inner calls per batched branch_call
 ```
 
 | Key | Type | Default | Description |
@@ -235,6 +240,10 @@ default_outbound          = "block"
 | `max_total_overlay_mb` | integer | `512` | Aggregate CoW overlay cap across all active branches on this node in MiB. |
 | `allow_candidate_cartridge` | bool | `true` | Allow callers to attach a per-branch `.cartridge` bundle or inline `files` override. |
 | `default_outbound` | string | `"block"` | Default outbound HTTP policy (`"block"`, `"mock"`, `"readonly"`, or `"live"`). |
+| `mcp.enabled` | bool | `false` | Opt-in: synthesize `branch_create`, `branch_call` (single & batched), `branch_diff`, and `branch_rm` on `[mcp]`. |
+| `mcp.auth` | string / table | inherits `[mcp].auth` | Optional per-tool `unsworn` auth policy override (e.g. `{ scheme = "oauth", scopes = ["branches:write"] }`). |
+| `mcp.allow_cartridge` | bool | `false` | Opt-in: also synthesize `branch_cartridge` and allow `cartridge_base64`/`files` in `branch_create` over MCP. |
+| `mcp.max_batch_calls` | integer | `64` | Maximum number of sequential tool calls permitted inside one batched `branch_call`. |
 
 ---
 
@@ -694,6 +703,7 @@ ip          = { allow = ["10.0.0.0/8"] }
 | `key_claim` | string | none | Authenticated claim path (e.g. `"sub"` or `"claims.org_id"`) used to scope streamed rows to the caller. |
 | `require` | table / string | none | Optional `unsworn` `require` policy enforced before opening the stream. |
 | `ip` | table / list | none | Optional IP allow/deny policy enforced before opening the stream. |
+| `max_connections_per_ip` | integer | `32` | Maximum concurrent open SSE connections permitted from a single resolved client IP (clamped to the global cap of `1024`; excess requests receive `429 Too Many Requests`). |
 
 ---
 
