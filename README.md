@@ -2,16 +2,20 @@
 
 `bebox` ("Backend-in-a-Box") is a single-binary backend runtime. Instead of setting up and wiring together a separate reverse proxy, API gateway, Redis instance, app server, and database, you configure your routes, security rules, and storage in one `bebox.toml` file and write your endpoint handlers in the languages you already use.
 
+In early development; do not use for production data.
+
 ## The basics
 
-- **Config-first routing and security:** Define routes, authentication (API keys, JWTs), access rules, request validation, rate limits, and caching in `bebox.toml` (powered by `unsworn`). Requests that fail a rule are rejected before your handler code ever runs.
-- **Write handlers in multiple languages:** Write endpoints in TypeScript/JavaScript (runs built-in with no Node or Bun install needed), Rust, Go, Python, or C/Zig—and mix them freely in the same app.
-- **Built-in databases and caching (no external DB or Redis):**
-  - **`[state]` (`dimedb`):** Fast in-memory transactional storage for balances, ledgers, holds, counters, and strict state rules.
-  - **`[sql]` (`rodedb`):** On-disk SQL tables, JSON documents, keyword (`BM25`) search, and vector search for datasets larger than RAM.
-  - Rate limits, idempotency keys, transactional background queues (`[[job]]` + `tx.enqueue` atomic outbox), recurring UTC crons (`[[cron]]`), multi-step durable workflows (`[[workflow]]` with `journal`, `sleep`, and `waitEvent`), and response caching (automatically invalidated the moment underlying database rows change) all work out of the box.
-- **Zero-downtime reloads and deploys:** `bebox dev` hot-swaps config and code changes in milliseconds without restarting your database or dropping connections. For production, deploy live `.cartridge` bundles or compile your entire backend into a single standalone executable with `bebox build`.
-- **Easy to test and scale:** Replay and test whole-backend behavior deterministically from a single seed (`bebox sim`), turn on built-in HTTPS/TLS, or run a multi-node cluster when you need high availability.
+- **API rules live in config, not scattered middleware:** Declare routes, authentication (API keys, JWTs/JWKS), authorization rules, input validation, rate limits, CORS, and outbound API credentials in `bebox.toml` (powered by `unsworn`). Requests that fail a rule are rejected before your handler code ever runs, external API keys stay out of handler memory so dependencies can't leak them, and `bebox plan` prints every route's effective rules for review.
+- **Use the right language for each route:** Write endpoints in TypeScript/JavaScript (runs built-in with no Node or Bun install needed), Rust, Go, Python, or C/Zig—and mix them freely in the same app. Keep CRUD in TypeScript, ML/AI in Python, and hot paths in Rust or Go behind one router and one deploy, calling across languages with `ctx.call(...)` with no microservice plumbing.
+- **Built-in databases for both strict state and larger-than-RAM SQL:**
+  - **`[state]` (`dimedb`):** In-memory transactional storage saved durably to disk. Ideal for balances, ledgers, holds, quotas, and counters where every write must be checked against the latest state (like preventing an account from going negative). Every write takes a `request_id` and runs **at most once**, so retried client or AI-agent requests never apply twice.
+  - **`[sql]` (`rodedb`):** On-disk SQL tables and `JSONB` documents that grow well past RAM within a configurable memory limit, with non-blocking ACID transactions. Includes built-in full-text (`BM25`) and vector (`NEAR`) search right in SQL—no separate Postgres, Elasticsearch, or vector database required.
+- **Zero-stale caching & live updates (`[[stream]]`):** Cache `GET` responses without guessing TTLs or writing manual cache-busting code—`bebox` tracks which `[state]` and `[sql]` rows each response read and invalidates it the moment those rows change. Stream live table changes straight to clients over Server-Sent Events (`[[stream]]`) with no external pub/sub broker.
+- **Built-in background jobs, crons, and durable workflows:** Run retries (`[[job]]`), recurring UTC schedules (`[[cron]]`), and multi-step workflows (`[[workflow]]` with `journal`, `sleep`, and `waitEvent`) with no Redis, SQS, or Temporal. Enqueue jobs inside a SQL transaction (`tx.enqueue`) so a job is never lost on crash or fired if the write rolls back.
+- **Built-in MCP support for AI agents:** Expose existing REST routes (`mcp = { tool = "..." }`) or standalone multi-language handlers (`[[mcp.tool]]`) as authenticated, rate-limited remote Model Context Protocol (MCP) tools—or sit `bebox` in front of an existing MCP server with per-tool policies. OAuth protected-resource metadata, scope-filtered `tools/list`, `Origin` checks, input validation, and host-held `[outbound.*]` credentials work out of the box.
+- **Zero-downtime reloads and deploys:** `bebox dev` hot-swaps config and code changes in milliseconds without restarting your database or dropping connections. In production, push `.cartridge` bundles live (with automatic safety checks and instant `bebox rollback`), or compile your whole backend into a single slim standalone binary with `bebox build`.
+- **Deterministic testing, built-in HTTPS, and clustering:** Test your entire backend in memory from a single `--seed` (`bebox sim`) to reproduce retries, schedules, and crashes without touching the network or disk. When you need production hardening, turn on automatic Let's Encrypt HTTPS/HTTP3, continuous S3/R2 backups with point-in-time recovery, or a 3–5 node Raft cluster.
 
 ## Quick start
 
@@ -81,6 +85,8 @@ export function getAccount(req, ctx) {
 }
 ```
 
+Notice what your handler *doesn't* have to write: `bebox` enforces the API key and integer `id` check before `getAccount` runs, passes `ctx.requestId` to `[state]` so retries apply at most once, and automatically invalidates the cached `GET /accounts/{id}` response the instant that account changes.
+
 ### 3. Validate and run
 
 From inside `my-app/` (or pass `-C my-app` from another directory):
@@ -112,6 +118,8 @@ bebox build --target native --dist
 ## Documentation
 
 - **[Getting Started](docs/getting-started.md)** — Writing handlers in TypeScript, Rust, Go, and Python, using `[state]` and `[sql]`, clustering, and TLS.
+- **[Configuration Reference](docs/reference.md)** — Every `bebox.toml` section and option (routing, auth, policies, MCP, `[state]`, `[sql]`, streams, jobs, crons, workflows, workers, TLS, clustering, and backups).
+- **[MCP for AI Agents](docs/mcp.md)** — Exposing REST routes or standalone handlers as authenticated, rate-limited remote MCP tools (or fronting an existing MCP server).
 - **[Cloud Deployment](docs/cloud.md)** — Deploying to Railway, Fly.io, Render, Cloudflare, Vercel, and Docker.
 - **[Architecture](docs/architecture.md)** — How the runtime, embedded databases, security model, clustering, and simulation work.
 - **[Benchmarks](docs/benchmarks.md)** — Throughput and latency numbers across handler languages and clusters.
