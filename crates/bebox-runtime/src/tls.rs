@@ -193,10 +193,14 @@ impl TlsRuntime {
                                 && (req.method() == http::Method::GET
                                     || req.method() == http::Method::HEAD)
                             {
-                                let body = Bytes::from(
-                                    serde_json::to_vec(&crate::server::health_payload(&eng_req))
-                                        .unwrap_or_default(),
-                                );
+                                let body = if req.method() == http::Method::HEAD {
+                                    Bytes::new()
+                                } else {
+                                    Bytes::from(
+                                        serde_json::to_vec(&crate::server::public_health_payload())
+                                            .unwrap_or_default(),
+                                    )
+                                };
                                 let resp = http::Response::builder()
                                     .status(StatusCode::OK)
                                     .header("content-type", "application/json")
@@ -204,7 +208,9 @@ impl TlsRuntime {
                                     .body(())
                                     .unwrap();
                                 if stream.send_response(resp).await.is_ok() {
-                                    let _ = stream.send_data(body).await;
+                                    if !body.is_empty() {
+                                        let _ = stream.send_data(body).await;
+                                    }
                                     let _ = stream.finish().await;
                                 }
                                 return;
@@ -218,9 +224,7 @@ impl TlsRuntime {
                                     .unwrap();
                                 if stream.send_response(resp).await.is_ok() {
                                     let _ = stream
-                                        .send_data(Bytes::from_static(
-                                            br#"{"error":"/_bebox/* admin endpoints require TCP HTTP/1.1 or HTTP/2"}"#,
-                                        ))
+                                        .send_data(Bytes::from_static(br#"{"error":"forbidden"}"#))
                                         .await;
                                     let _ = stream.finish().await;
                                 }
@@ -249,7 +253,11 @@ impl TlsRuntime {
                                 body_buf.extend_from_slice(chunk.chunk());
                                 chunk.advance(chunk.remaining());
                             }
-                            let (parts, _) = req.into_parts();
+                            let (mut parts, _) = req.into_parts();
+                            parts.headers.remove("x-bebox-forwarded");
+                            parts.headers.remove("x-bebox-forwarded-sig");
+                            parts.headers.remove("x-bebox-forwarded-ts");
+                            parts.headers.remove("x-bebox-client-ip");
                             if parts.method == http::Method::GET
                                 && let Some(stream_cfg) = eng_req
                                     .compiled()

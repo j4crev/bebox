@@ -1500,18 +1500,39 @@ impl BeboxEngine {
     /// configuration (`BBX-04`).
     ///
     /// - If `[admin].token` was configured at host startup: requires `Authorization: Bearer <token>`
-    ///   verified in constant time (runtime Cartridge deploys cannot weaken or clear it).
-    /// - If `[admin].token` is omitted: rejects any request carrying `X-Forwarded-For` or
-    ///   `Forwarded`, requires raw `peer_ip.to_canonical().is_loopback()`, and forbids
-    ///   unauthenticated `/_bebox/*` on the main listener outside `--dev` mode.
+    ///   verified in constant time (runtime Cartridge deploys cannot weaken or clear it, and an
+    ///   empty/whitespace token fails closed instead of falling back to loopback).
+    /// - If `[admin].token` is omitted: rejects any request carrying proxy/forwarding headers,
+    ///   requires raw `peer_ip.to_canonical().is_loopback()`, and forbids unauthenticated
+    ///   `/_bebox/*` on the main listener outside `--dev` mode.
     pub fn verify_admin_request_on_port(
         &self,
         headers: &http::HeaderMap,
         peer_ip: IpAddr,
         dedicated_admin_port: bool,
     ) -> Result<(), (StatusCode, String)> {
+        const PROXY_HEADERS: &[&str] = &[
+            "x-forwarded-for",
+            "forwarded",
+            "x-real-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "fly-client-ip",
+            "fastly-client-ip",
+            "x-client-ip",
+            "x-cluster-client-ip",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-forwarded-port",
+            "via",
+        ];
+
         let admin = &self.startup_admin;
-        if let Some(expected) = admin.token.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(raw_expected) = admin.token.as_deref() {
+            let expected = raw_expected.trim();
+            if expected.is_empty() {
+                return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
+            }
             let provided = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
@@ -1520,30 +1541,16 @@ impl BeboxEngine {
             if ct_eq(provided.as_bytes(), expected.as_bytes()) {
                 return Ok(());
             }
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                "invalid or missing admin Bearer token".to_string(),
-            ));
+            return Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string()));
         }
-        if headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded") {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "forwarding headers are forbidden on unauthenticated `/_bebox/*` endpoints"
-                    .to_string(),
-            ));
+        if PROXY_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+            return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
         }
         if !peer_ip.to_canonical().is_loopback() {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "non-loopback access to `/_bebox/*` requires `[admin].token` in bebox.toml"
-                    .to_string(),
-            ));
+            return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
         }
         if !dedicated_admin_port && !self.dev {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "unauthenticated `/_bebox/*` on the main listener is disabled outside `--dev`; configure `[admin].token` or `[admin].listen`".to_string(),
-            ));
+            return Err((StatusCode::FORBIDDEN, "forbidden".to_string()));
         }
         Ok(())
     }
@@ -1990,17 +1997,17 @@ impl BeboxEngine {
             },
         };
 
-        // Read-only pre-router slot lookup for already-pinned durable workflows (zero pre-auth writes!).
+        // Read-only pre-router slot lookup for already-pinned durable workflows (zero pre-auth writes,
+        // authenticated principals only — never lookup by anonymous shared scope).
         let selected_slot = if is_mutating
             && snap.slots.len() > 1
             && let Some(ref idem_key) = idempotency_hdr
-        {
-            let provisional_scope = presented_principal_scope(
+            && let Some(provisional_scope) = presented_principal_scope(
                 active_slot,
                 req.headers(),
                 raw_query.as_deref(),
                 &Value::Null,
-            );
+            ) {
             self.system_db
                 .get_workflow_version_scoped(
                     &provisional_scope,
@@ -2163,9 +2170,6 @@ impl BeboxEngine {
                 "x-bebox-idempotent-replay",
                 http::HeaderValue::from_static("true"),
             );
-            if let Ok(vh) = http::HeaderValue::from_str(&ver.to_string()) {
-                headers.insert("x-bebox-cartridge-version", vh);
-            }
             return (
                 HandledResponse {
                     status: StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK),
@@ -2182,22 +2186,13 @@ impl BeboxEngine {
             );
         }
 
-        let (mut resp_parts, resp_body) = handled.response.into_parts();
+        let (resp_parts, resp_body) = handled.response.into_parts();
         let body_out = match resp_body {
             Body::Empty => Bytes::new(),
             Body::Bytes(b) => b,
             Body::Host(b) => b,
         };
         let exec_ver = host.executed_version.load(Ordering::Acquire);
-        let ver_hdr = if exec_ver == slot.version {
-            slot.version_header.clone()
-        } else {
-            http::HeaderValue::from_str(&exec_ver.to_string())
-                .unwrap_or_else(|_| slot.version_header.clone())
-        };
-        resp_parts
-            .headers
-            .insert("x-bebox-cartridge-version", ver_hdr);
 
         if !shadow_mode && let Some(pending) = host.pending_idem_store.lock().unwrap().take() {
             let status_code = resp_parts.status.as_u16();
@@ -2381,7 +2376,7 @@ fn presented_principal_scope(
     headers: &http::HeaderMap,
     raw_query: Option<&str>,
     auth: &Value,
-) -> String {
+) -> Option<String> {
     let decoded_pairs = decode_query_pairs(raw_query);
     let creds = slot
         .compiled
@@ -2394,7 +2389,7 @@ fn presented_principal_scope(
             hasher.update((val.len() as u32).to_le_bytes());
             hasher.update(val.as_bytes());
         }
-        return bytes_to_hex(&hasher.finalize());
+        return Some(bytes_to_hex(&hasher.finalize()));
     }
     if !auth.is_null()
         && let Ok(encoded) = serde_json::to_vec(auth)
@@ -2402,9 +2397,9 @@ fn presented_principal_scope(
         let mut hasher = Sha256::new();
         hasher.update(b"bebox-principal-auth-v1:");
         hasher.update(&encoded);
-        return bytes_to_hex(&hasher.finalize());
+        return Some(bytes_to_hex(&hasher.finalize()));
     }
-    "anon".to_string()
+    None
 }
 
 fn json_handled_error(
@@ -3898,15 +3893,18 @@ impl PipelineHost for RequestHost {
 
         // Post-auth, principal-scoped `Idempotency-Key` replay, body-hash verification,
         // concurrent in-flight lock, and durable workflow version pinning (`BBX-02`).
+        // Unauthenticated (`auth = "none"`) routes have `principal_scope == None` and
+        // never share a global `"anon"` idempotency or journal namespace across public callers.
         if !self.shadow_mode
             && is_main_handler
             && is_mutating
+            && let Some(ref p_scope) = principal_scope
             && let Some(ref idem_key) = self.explicit_id
         {
             let composite =
-                encode_composite_key(&[&principal_scope, &request.method, &request.path, idem_key]);
+                encode_composite_key(&[p_scope, &request.method, &request.path, idem_key]);
             if let Some(stored) = self.engine.system_db.get_idempotent_scoped(
-                &principal_scope,
+                p_scope,
                 &request.method,
                 &request.path,
                 idem_key,
@@ -3932,12 +3930,7 @@ impl PipelineHost for RequestHost {
                 let ver = self
                     .engine
                     .system_db
-                    .get_workflow_version_scoped(
-                        &principal_scope,
-                        &request.method,
-                        &request.path,
-                        idem_key,
-                    )
+                    .get_workflow_version_scoped(p_scope, &request.method, &request.path, idem_key)
                     .unwrap_or(self.slot.version);
                 self.executed_version.store(ver, Ordering::Release);
                 *self.replayed_idem.lock().unwrap() = Some((stored, ver));
@@ -3968,13 +3961,13 @@ impl PipelineHost for RequestHost {
 
             let snap = self.engine.generations.load();
             let active_ver = snap.active_slot.version;
-            let p_scope = principal_scope.clone();
+            let p_scope_owned = p_scope.clone();
             let m_str = request.method.clone();
             let p_str = request.path.clone();
             let k_str = idem_key.clone();
             let sys = Arc::clone(&self.engine.system_db);
             let pinned = run_blocking_io(move || {
-                sys.pin_workflow_version_scoped(&p_scope, &m_str, &p_str, &k_str, active_ver)
+                sys.pin_workflow_version_scoped(&p_scope_owned, &m_str, &p_str, &k_str, active_ver)
             })
             .unwrap_or(self.slot.version);
             if let Some(pinned_slot) = snap.slots.get(&pinned) {
@@ -3984,16 +3977,24 @@ impl PipelineHost for RequestHost {
                 .store(exec_slot.version, Ordering::Release);
         }
 
-        let req_id = self.explicit_id.clone().unwrap_or_else(|| {
+        let req_id = if principal_scope.is_some() {
+            self.explicit_id.clone()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
             format!(
                 "req-{:016x}{:016x}",
                 self.engine.rng.next_u64(),
                 self.engine.rng.next_u64()
             )
         });
-        let journal_scope = if !self.shadow_mode && is_mutating {
+        let journal_scope = if !self.shadow_mode
+            && is_mutating
+            && let Some(ref p_scope) = principal_scope
+        {
             self.explicit_id.as_ref().map(|idem_key| {
-                encode_composite_key(&[&principal_scope, &request.method, &request.path, idem_key])
+                encode_composite_key(&[p_scope, &request.method, &request.path, idem_key])
             })
         } else {
             None
@@ -4075,10 +4076,11 @@ impl PipelineHost for RequestHost {
             && is_mutating
             && hresp.status < 500
             && !matches!(hresp.status, 401 | 403 | 408 | 429)
+            && let Some(p_scope) = principal_scope
             && let Some(ref idem_key) = self.explicit_id
         {
             *self.pending_idem_store.lock().unwrap() = Some(PendingIdemStore {
-                principal_scope,
+                principal_scope: p_scope,
                 method: method_for_idem,
                 path: path_for_idem,
                 idem_key: idem_key.clone(),
@@ -4181,7 +4183,8 @@ impl PipelineHost for RequestHost {
                 let detail = if self.engine.dev {
                     format!("the upstream at {upstream_label} couldn't be reached: {e}")
                 } else {
-                    format!("the upstream at {upstream_label} couldn't be reached")
+                    tracing::warn!(upstream = %upstream_label, error = %e, "upstream proxy request failed");
+                    "upstream couldn't be reached".to_string()
                 };
                 problem_response(Problem::new(StatusCode::BAD_GATEWAY, detail))
             }

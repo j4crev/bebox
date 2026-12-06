@@ -1,6 +1,6 @@
 # Getting Started with `bebox`
 
-This guide walks you from zero to a running, polyglot, cluster-ready `bebox` backend in minutes.
+This guide walks you from zero to a running, polyglot, cluster-ready `bebox` backend in minutes. For the full list of `bebox.toml` sections and keys, see the **[Configuration Reference](reference.md)**.
 
 ---
 
@@ -92,6 +92,12 @@ bebox dev
 
 Save edits to `bebox.toml` or `handlers/wallet.ts`—`bebox dev` automatically packs a new Cartridge and hot-swaps it in milliseconds **without restarting `dimedb` or losing in-memory state**.
 
+**Why it's structured this way:**
+- **Config-level security (`auth`, `params`, `require`, `rate_limit`):** Powered by `unsworn`, rules live in `bebox.toml` instead of scattered middleware, so invalid or unauthorized requests are rejected before your handler runs. Run `bebox plan` at any time to inspect the effective rules for every route.
+- **Safe retries out of the box (`ctx.requestId`):** Every `[state]` write takes a request ID (populated from `Idempotency-Key` when sent) and runs **at most once**. If a client or AI agent retries after a network timeout, `dimedb` returns the original outcome without applying the debit or create twice.
+- **Zero-stale HTTP caching (`cache`):** You don't have to guess short TTLs or wire manual cache-busting code—`bebox` records which rows a cached `GET` read and evicts it automatically the moment those rows change.
+- **Zero-infra live updates (`[[stream]]`):** Instead of standing up Redis pub/sub or WebSocket glue, `[[stream]]` turns live table changes straight into Server-Sent Events (SSE) using the same auth rules as your routes.
+
 Test it with `curl`:
 
 ```bash
@@ -110,12 +116,21 @@ curl -s http://127.0.0.1:8080/accounts/1001 -H "x-api-key: dev-key"
 
 `bebox` embeds two complementary transactional storage engines—use either one alone or combine both in the same `bebox.toml`:
 
+- **Use `[state]` (`dimedb`) for fast, strict state changes:** Your active dataset stays in memory for microsecond reads and writes while every commit is logged and snapshotted to disk. Instead of ad-hoc SQL, you run named commands (built-in presets like `ledger` or `holds`, declarative rules, or Wasm) that check invariants against the latest state—for example, preventing an account from going negative—with built-in `request_id` deduplication so retries are always safe. *(Note: `dimedb` has no auto-incrementing IDs; your app supplies each row's ID.)*
+- **Use `[sql]` (`rodedb`) when data grows past RAM or needs SQL and search:** Data lives on disk while hot pages stay cached within `memory_limit_mb`. Mix typed relational columns with flexible `JSONB` documents, run non-blocking ACID transactions (reads never block writes, writes never block reads, and interactive transactions auto-retry on write conflicts), and add `FULLTEXT` (`BM25`) keyword or `VECTOR` (`NEAR`) semantic search indexes in the same database—with zero sync lag and no separate Postgres, Elasticsearch, or vector service to run.
+
 | Engine | Section | Storage Model | Best For |
 | :--- | :--- | :--- | :--- |
-| **`dimedb`** | `[state]` | In-memory B-Tree state machine + WAL/snapshots + deterministic command rules | Ledgers, balances, holds, counters, state machines requiring microsecond deterministic invariants |
-| **`rodedb`** | `[sql]` | CoW-paged B+Tree SQL database (larger-than-RAM SIEVE buffer pool) + SSI OCC + BM25 full-text + Int8 vector indexes | Catalogs, orders, user profiles, multi-table SQL joins, full-text/vector hybrid search, analytics |
+| **`dimedb`** | `[state]` | In-memory B-Tree state machine + WAL/snapshots + deterministic command rules | Ledgers, balances, holds, quotas, counters, state machines requiring strict invariants and at-most-once retries |
+| **`rodedb`** | `[sql]` | On-disk CoW-paged B+Tree SQL database (larger-than-RAM SIEVE buffer pool) + SSI OCC + BM25 full-text + Int8 vector indexes | Catalogs, orders, user profiles, multi-table SQL joins, full-text/vector hybrid search, analytics |
 
 ### Adding `[sql]`, `[[sql.mirror]]`, BM25/Vector Search & `ctx.multiCommit`
+
+When an app uses both engines, three built-in features eliminate the usual sync and dual-write headaches:
+
+- **`[[sql.mirror]]` (Live `[state]` → `[sql]` views):** Keep authoritative writes in `[state]` for speed and strict invariants, while automatically mirroring committed rows into a `[sql]` table so you can join, filter, paginate, or search them alongside orders and users without building custom ETL or sync jobs.
+- **`[sql.queries]` (Offline-checked static queries):** Declare important queries in `bebox.toml` so `bebox check` and `bebox plan` validate them against your schema before deploy and warn you about accidental full-table scans or unindexed joins (and `bebox build` compiles them into typed Rust).
+- **`ctx.multiCommit` (Atomic cross-engine writes):** When one request must update both engines—like debiting a balance in `[state]` and inserting an order in `[sql]`—`multiCommit` commits both together in a single Raft entry so a crash never leaves you with a debited account and no order.
 
 ```toml
 [state]
@@ -202,7 +217,16 @@ See [examples/commerce-store](../examples/commerce-store) for a complete runnabl
 
 ## 4. Adding Polyglot Handlers
 
-All languages share the exact same `BoxHost` capabilities (`state.*`, `sql.query`, `sql.exec`, `sql.tx`, `multi_commit`, `fetch`, `call`, `journal`, `now_ms`, `rand_u64`, `log`).
+**Why mix languages in one backend?** Instead of forcing your whole team into one language—or splitting into separate microservices just to run one Python ML endpoint or one Rust hot path—`bebox` lets you pick the best language per route behind one router, one security config, and one deploy. Handlers can also call each other across languages by name (`ctx.call(...)`) with no HTTP or RPC boilerplate in between.
+
+All languages share the exact same `BoxHost` capabilities (`state.*`, `sql.query`, `sql.exec`, `sql.tx`, `multi_commit`, `fetch`, `call`, `journal`, `now_ms`, `rand_u64`, `log`):
+
+- **TypeScript / JavaScript (Tier 1B):** Great default for CRUD and business logic—runs in-process with zero external runtime install and hot-swaps in milliseconds.
+- **Rust, Go, C, Zig via Wasm (Tier 1A):** Use for CPU-heavy or latency-sensitive endpoints while keeping strong sandboxing and instant Cartridge hot-swaps.
+- **Native Rust (Tier 2):** Compile hot-path Rust handlers straight into the `bebox` binary via `bebox build --target native` when you want maximum throughput.
+- **Python / External Workers (Tier 3):** Escape hatch when you need full CPython (PyTorch, NumPy, SciPy), Node/Bun packages, or `cgo` libraries that belong in an OS process.
+
+> **Tip — Calling external APIs safely (`[outbound.*]` + `ctx.fetch`):** Instead of putting `STRIPE_KEY` or `OPENAI_API_KEY` in a handler's environment where any third-party dependency (or prompt-injected AI tool) could read or leak it, declare an `[outbound.<name>]` block in `bebox.toml` with allowed `methods`/`paths` and auth headers. Handlers call `ctx.fetch("stripe", "/v1/charges", ...)` and `bebox` injects the secret on egress—the handler never holds the key.
 
 ### Go (Tier 1A In-Process Wasm Reactor)
 
@@ -288,11 +312,20 @@ handler = "workers/ml.py#score"
 
 Include `sdk/c/bebox.h` (for C/C++) or import `sdk/zig/bebox.zig` (for Zig), export `bebox_handle`, and compile to `wasm32`. Any TypeScript, Go, Python, or Rust route can call it in-process with `ctx.call("my_fn", args)`.
 
+### Exposing Routes & Handlers to AI Agents (MCP)
+
+Any route or standalone handler in any language can also be exposed over Streamable HTTP as an authenticated, rate-limited Model Context Protocol (MCP) tool by adding `[mcp]` and either `mcp = { tool = "..." }` on a `[[route]]` or `[[mcp.tool]]` entries—with OAuth protected-resource metadata, scope-filtered `tools/list`, and `Origin` checks built in. See **[MCP Servers for AI Agents](mcp.md)** for full configuration examples.
+
 ---
 
 ## 5. Transactional Queues, Crons, and Durable Workflows
 
 `bebox` includes durable background job queues (`[[job]]`), UTC cron schedules (`[[cron]]`), atomic SQL transactional outbox (`tx.enqueue`), and multi-step replay-based durable workflows (`[[workflow]]`) backed by `SystemDb` WAL/Raft—with zero Redis, SQS, Cron daemon, or Temporal infrastructure.
+
+**When to use each:**
+- **`[[job]]` + `tx.enqueue` (Transactional Outbox):** Sending an email or calling a webhook inside an HTTP request slows down the caller and breaks on transient errors—and enqueuing a job *after* a database commit risks losing the job if the process crashes in between. Staging the job with `tx.enqueue(...)` inside `ctx.sql.tx(...)` guarantees the SQL write and queued job commit—or roll back—atomically together, with automatic retries, backoff, deduplication, and dead-letter recovery.
+- **`[[cron]]` (Cluster-Safe Schedules):** Run recurring tasks (nightly digests, cleanup sweeps, billing checks) without a separate cron daemon—and without worrying about duplicate runs when you scale to a multi-node cluster.
+- **`[[workflow]]` (`ctx.journal`, `sleep`, `waitEvent`):** Use for multi-step processes that span minutes, days, or human approvals (like order approval, KYC, or trial reminders). Plain HTTP handlers can't wait around and lose progress on restart; workflows save each completed step in `SystemDb` and durably suspend across sleeps and external signals, replaying cleanly after crashes, deploys, or leader failovers without re-running completed side effects.
 
 ### Declaring Jobs, Crons, and Workflows in `bebox.toml`
 
@@ -369,7 +402,7 @@ export function orderApprovalFlow(req, ctx) {
 
 ## 6. Deterministic Testing (`bebox sim`)
 
-Run your entire backend—router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP—inside a deterministic single-process simulation:
+**Why simulate?** Bugs involving retries, race conditions, scheduled jobs, leader failover, or power-loss crashes are notoriously hard to reproduce against live servers and real wall clocks. `bebox sim` swaps the network, disk, and clock for deterministic in-memory equivalents driven by a single `--seed`—so you can test your entire backend (router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP) fast on any laptop or CI runner, and replay any failure bit-for-bit:
 
 ```bash
 cd examples/polyglot-wallet
@@ -383,7 +416,9 @@ In Rust tests, use `bebox_sim::SimBox` (including `SimBox::tick()` / `advance_an
 
 ## 7. Multi-Host Encrypted Raft Clustering & Single-Cluster Mode (Zero VPN)
 
-To run a 3-node HA cluster (`RPO = 0` for App `[state]`, App `[sql]`, `SystemDb`, and Cartridge deploys), add `[cluster]` and `[admin]` to each node's `bebox.toml`:
+**Why cluster?** A single `bebox` node is plenty to start, but if that machine goes down your app is offline until it recovers. Adding `[cluster]` across 3–5 nodes gives you **zero data loss (`RPO = 0`)** for `[state]`, `[sql]`, `SystemDb`, and Cartridge deploys, with automatic leader failover and transparent follower-to-leader forwarding—so you get high availability without operating a separate replicated database cluster or setting up a VPN.
+
+Add `[cluster]` and `[admin]` to each node's `bebox.toml`:
 
 ```toml
 [admin]
@@ -415,13 +450,15 @@ url = "https://node3.example.com"
 
 Whenever `auth_token` is set, inter-node Raft TCP traffic is **automatically encrypted** using an ephemeral X25519 + PSK + ChaCha20-Poly1305 handshake (mutual authentication + forward secrecy, zero certificates or VPN required).
 
+> **Tip — `{env.VAR}` values:** `bebox` reads `{env.VAR}` placeholders from the process environment (`.env` files are not auto-loaded). For local testing with a `.env` file, export it first: `set -a && source .env && set +a && bebox dev`. See [Environment Variables (`{env.VAR}`)](reference.md#environment-variables-envvar) for the full list of supported fields.
+
 When both `[state]` and `[sql]` are configured, **Single-Cluster Mode** automatically attaches `rodedb` to the `app_cluster` Raft group (`state_listen`) so both databases share one leader, linearizable `ReadIndex` barrier, bundled `InstallSnapshot`, and atomic `ctx.multiCommit(...)`. When only `[sql]` is configured, `rodedb` replicates over `sys_consensus` (`listen`) with zero extra Raft ports.
 
 ---
 
 ## 8. Native TLS 1.3, Automatic ACME (Let's Encrypt), HTTP → HTTPS Redirect & HTTP/3 (QUIC)
 
-Enable native HTTPS (TLS 1.3 + HTTP/1.1 + HTTP/2), HTTP/3 (QUIC), automatic Let's Encrypt certificate issuance & renewal (RFC 8555 HTTP-01), and automatic `308 Permanent Redirect` from HTTP to HTTPS directly in `bebox.toml`:
+**Why built-in TLS?** On a VPS or bare-metal host, you don't need to configure and maintain NGINX, Caddy, or Certbot in front of your backend just to terminate HTTPS. Enable native HTTPS (TLS 1.3 + HTTP/1.1 + HTTP/2), HTTP/3 (QUIC), automatic Let's Encrypt certificate issuance & renewal (RFC 8555 HTTP-01), and automatic `308 Permanent Redirect` from HTTP to HTTPS directly in `bebox.toml`:
 
 ```toml
 [server]
@@ -461,6 +498,8 @@ http3 = true
 
 ### Hot-Swap a Cartridge Across a Live Cluster
 
+**Why Cartridges?** Restarting a server on every code change drops active connections (including SSE streams) and forces an in-memory database to reload from disk. Packing your config, handlers, and static assets into a `.cartridge` lets you ship updates in milliseconds while the process stays up—with built-in safety checks that reject accidental auth loosening or breaking SQL migrations, and instant `bebox rollback <version>` if a release misbehaves:
+
 ```bash
 # Pack config + handlers into an immutable Cartridge (run from your project directory, or pass -C <dir>)
 bebox pack --version 2 -o v2.cartridge
@@ -472,6 +511,8 @@ bebox deploy v2.cartridge --url https://node1.example.com --token "$BEBOX_ADMIN_
 Additive `[sql]` schema changes (new tables, new nullable/defaulted columns, new indexes) and updated `[[sql.mirror]]` rules apply live during deploy without restarting the node; breaking DDL changes are rejected unless explicitly overridden.
 
 ### Build a Slim Standalone Executable (`boxc`)
+
+**Why `bebox build`?** When you want the smallest, fastest production artifact—for a lean container image, edge box, or Tier 2 native Rust handlers—`boxc` compiles your app and only the `bebox` subsystems it actually uses into a single stripped binary:
 
 ```bash
 cd examples/polyglot-wallet

@@ -20,7 +20,7 @@
 
 ## 2. Generate a Container Image (`bebox build --target image`)
 
-From your project directory:
+Instead of hand-writing multi-stage Dockerfiles for each language runtime, let `bebox` inspect your `bebox.toml` and generate an image containing only what your handlers actually need. From your project directory:
 
 ```bash
 bebox build --target image
@@ -31,7 +31,7 @@ This writes `dist/image/Dockerfile` and `dist/image/Dockerfile.dockerignore` tai
 - **In-process Tier 0 / Tier 1A (`.wasm`) / Tier 1B (`.ts`, `.js`)**: ships only the `bebox` binary on `debian:bookworm-slim` with `ca-certificates` — zero Node/Bun bloat.
 - **Tier 2 Native Rust (`.rs`)**: automatically adds a multi-stage `boxc` build (`bebox build --target native --dist`) fusing `#![forbid(unsafe_code)]` Rust handlers, Tier 0 `dimedb` structs, and typed `[sql.queries]` wrappers into a single stripped executable (linking `rodedb` only when `[sql]` is configured).
 - **Tier 3 Workers (`[workers.*]`)**: automatically adds Python (`requirements.txt` / `uv.lock`), Bun, Node, or Go stages **only** when configured.
-- **Cloud `PORT` & Healthchecks**: sets `BEBOX_CONTAINER=1` so `bebox` binds `0.0.0.0:${PORT:-8080}` automatically on Railway, Render, Cloud Run, and Fly.io, and exposes `GET /_bebox/health` (`200 OK`, returning `ok`, `status`, `app`, `active_version`, and `bebox_version`) for platform health checks.
+- **Cloud `PORT` & Healthchecks**: sets `BEBOX_CONTAINER=1` so `bebox` binds `0.0.0.0:${PORT:-8080}` automatically on Railway, Render, Cloud Run, and Fly.io, and exposes `GET /_bebox/health` (`200 OK`, returning minimal `{"ok": true, "status": "ok"}` to public probes, and full `app` / `active_version` / `bebox_version` metadata to authenticated admins).
 - **Hardened Permissions**: `/app` is owned by `root` while the server runs as unprivileged user `bebox` (`uid 10001`), with `/data`, `[state].dir`, and `[sql].dir` automatically created, `chown bebox:bebox`'d, and excluded from `Dockerfile.dockerignore`.
 
 Build and run locally with Docker:
@@ -45,21 +45,22 @@ docker run -p 8080:8080 -v my-app-data:/data -e BEBOX_ADMIN_TOKEN=secret my-app
 
 ## 3. Cloud Auth (JWKS), Outbound HTTPS, Static SPAs & Proxies
 
-- **Remote Cloud Auth (`[auth.jwt]`)**: Point `url` directly at Clerk, Auth0, Supabase Auth, WorkOS, or Cognito JWKS endpoints over `https://`:
+- **Remote Cloud Auth (`[auth.jwt]`):** Point `url` directly at Clerk, Auth0, Supabase Auth, WorkOS, or Cognito JWKS endpoints over `https://` so `bebox` verifies tokens at the edge before handler code ever runs:
   ```toml
   [auth.clerk]
   type = "jwt"
   url  = "https://your-instance.clerk.accounts.dev/.well-known/jwks.json"
   ```
-- **Outbound Cloud APIs (`[outbound.*]`)**: Call Stripe, Resend, OpenAI, or webhooks over `https://` via `ctx.fetch(...)`; credentials stay locked in the host's PKU vault and are injected on egress.
-- **Trusted Cloud Load Balancers**: Set `[server] trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10"]` so `ip` policies and per-IP `rate_limit`s resolve `X-Forwarded-For` behind Railway/Fly.io/Cloudflare proxies.
-- **Bundled Static SPAs & Reverse Proxying**: Serve SPAs directly from `bebox` (`static = { dir = "public", spa_fallback = "index.html" }` — bundled into `.cartridge` deploys and `boxc` binaries!) or forward paths to external upstreams (`proxy = "https://my-ui.vercel.app"`).
+- **Outbound Cloud APIs (`[outbound.*]`):** Call Stripe, Resend, OpenAI, or webhooks over `https://` via `ctx.fetch(...)` without exposing API keys in handler environment variables. Credentials stay locked in the host's PKU vault and are injected on egress—so a compromised dependency or tricked handler cannot read or leak the key, and can only call the methods and paths `bebox.toml` allows.
+- **Trusted Cloud Load Balancers:** Set `[server] trusted_proxies = ["10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10"]` so `ip` policies and per-IP `rate_limit`s see the real client IP from `X-Forwarded-For` behind Railway/Fly.io/Cloudflare proxies.
+- **Bundled Static SPAs & Reverse Proxying:** Bundle a frontend SPA directly inside `bebox` (`static = { dir = "public", spa_fallback = "index.html" }` — included in `.cartridge` deploys and `boxc` binaries) for a single-service deploy, or use `proxy = "https://my-ui.vercel.app"` to sit `bebox` in front of an existing app and adopt it incrementally.
+- **Remote MCP Endpoints (`[mcp]`):** Expose routes or standalone handlers to AI agents over stateless Streamable HTTP MCP with OAuth protected-resource metadata (`/.well-known/oauth-protected-resource`), `Origin` checks, and per-tool scopes and rate limits—no sticky sessions needed behind cloud load balancers. See **[MCP Servers for AI Agents](mcp.md)**.
 
 ---
 
 ## 4. Zero-Downtime Cloud Cartridge Deploys
 
-With `[admin] token = "{env.BEBOX_ADMIN_TOKEN}"` configured on your Railway or Fly.io service, push route and handler updates from CI in milliseconds without restarting the container or reloading `dimedb`:
+Rebuilding and restarting a container on every code change drops active connections (including SSE streams) and forces in-memory state to reload from disk. With `[admin] token = "{env.BEBOX_ADMIN_TOKEN}"` configured on your Railway or Fly.io service, CI can push route, handler, and additive schema updates in milliseconds without restarting the container—with safety gates that block accidental auth loosening or breaking DDL, plus instant `bebox rollback <version>` if needed:
 
 ```bash
 bebox pack --version 2 -o v2.cartridge
@@ -70,7 +71,7 @@ bebox deploy v2.cartridge --url https://my-app.up.railway.app --token "$BEBOX_AD
 
 ## 5. Continuous S3 / Cloudflare R2 Backups & Point-in-Time Recovery (PITR)
 
-Add a `[backup]` section to `bebox.toml` to continuously stream consistent base snapshots and incremental WAL frames for `[state]` (`dimedb`), `[sql]` (`rodedb`), and `SystemDb` (Cartridges, pending `[[job]]` records, `[[cron]]` watermarks, and sleeping `[[workflow]]` runs) to Cloudflare R2, AWS S3, Tigris, or MinIO—with optional client-side `ChaCha20-Poly1305` encryption:
+Even in a multi-node `[cluster]`, Raft only protects against hardware failure—an accidental `DELETE` or bad migration is faithfully replicated to every node. Adding `[backup]` streams consistent base snapshots and incremental WAL frames for `[state]` (`dimedb`), `[sql]` (`rodedb`), and `SystemDb` (Cartridges, pending `[[job]]` records, `[[cron]]` watermarks, and sleeping `[[workflow]]` runs) to Cloudflare R2, AWS S3, Tigris, or MinIO—with optional client-side `ChaCha20-Poly1305` encryption—so you can rewind to any UTC timestamp before a mistake, cold-boot onto a brand-new volume automatically, or branch production data locally to test migrations safely:
 
 ```toml
 [backup]

@@ -114,7 +114,7 @@ impl SqlReplicator for SysClusterSqlReplicator {
 pub struct BeboxClusterNode {
     node_id: NodeId,
     forward_to_leader: bool,
-    forward_hmac_key: [u8; 32],
+    forward_hmac_key: Option<[u8; 32]>,
     peer_urls: HashMap<NodeId, String>,
     sys_consensus: Arc<ConsensusNode<SystemProgram>>,
     app_cluster: Option<Arc<DynamicClusterNode>>,
@@ -140,15 +140,28 @@ impl BeboxClusterNode {
         // and can open the per-node `rodedb` database BEFORE Raft starts replaying committed entries.
         let compiled = bebox_core::compile_project(source, config_file)?;
         let state_listen = cfg.effective_state_listen();
+        if let Some(ref raw_tok) = cfg.auth_token
+            && raw_tok.trim().is_empty()
+        {
+            return Err(
+                "`[cluster].auth_token` resolved to an empty value; refusing to start with an empty cluster secret"
+                    .to_string(),
+            );
+        }
         if (!is_strict_loopback(&cfg.listen) || !is_strict_loopback(&state_listen))
-            && cfg.auth_token.as_deref().unwrap_or("").is_empty()
+            && cfg
+                .auth_token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
         {
             return Err(format!(
                 "[cluster] binds non-loopback address (`listen = {}`, `state_listen = {state_listen}`) without `[cluster].auth_token`",
                 cfg.listen
             ));
         }
-        let forward_hmac_key = derive_forward_hmac_key(cfg, &compiled.app.name);
+        let forward_hmac_key = derive_forward_hmac_key(cfg);
         let read_consistency = match cfg.read_consistency.as_str() {
             "local" => ReadConsistency::Local,
             _ => ReadConsistency::Linearizable,
@@ -409,20 +422,41 @@ impl BeboxClusterNode {
         Ok((engine, cluster_node))
     }
 
-    /// Computes an HMAC-SHA256 tag binding `(method, path, query, client_ip)` so
-    /// external clients cannot spoof `x-bebox-forwarded` or forge client IP headers
-    /// across follower -> leader forwarding.
+    /// Maximum allowed clock skew (in seconds) for signed follower -> leader
+    /// forwarded-IP headers (`x-bebox-forwarded-ts`).
+    pub const FORWARD_SIG_MAX_SKEW_SECS: u64 = 30;
+
+    /// Computes a short-lived HMAC-SHA256 tag binding
+    /// `(scope, method, path, query, client_ip, ts_secs, optional body SHA-256)`
+    /// using `[cluster].auth_token`, so external clients cannot spoof
+    /// `x-bebox-forwarded` or forge client IP headers across follower -> leader forwarding.
+    ///
+    /// Returns `None` when `[cluster].auth_token` is unset (never derives a key from
+    /// public or guessable metadata).
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_forward_header(
         &self,
+        scope: &str,
         method: &str,
         path: &str,
         query: &str,
         client_ip: IpAddr,
-    ) -> String {
+        body: Option<&[u8]>,
+        ts_secs: u64,
+    ) -> Option<(String, String)> {
+        let key = self.forward_hmac_key.as_ref()?;
         let ip_s = client_ip.to_string();
+        let ts_s = ts_secs.to_string();
+        let body_digest: [u8; 32] = match body {
+            Some(b) => Sha256::digest(b).into(),
+            None => [0u8; 32],
+        };
+        let has_body: &[u8] = if body.is_some() { b"1" } else { b"0" };
         let mac = hmac_sha256(
-            &self.forward_hmac_key,
+            key,
             &[
+                scope.as_bytes(),
+                b"\n",
                 method.as_bytes(),
                 b"\n",
                 path.as_bytes(),
@@ -430,6 +464,12 @@ impl BeboxClusterNode {
                 query.as_bytes(),
                 b"\n",
                 ip_s.as_bytes(),
+                b"\n",
+                ts_s.as_bytes(),
+                b"\n",
+                has_body,
+                b"\n",
+                &body_digest,
             ],
         );
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -438,22 +478,35 @@ impl BeboxClusterNode {
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0x0f) as usize] as char);
         }
-        out
+        Some((ts_s, out))
     }
 
-    /// Verifies `x-bebox-forwarded-sig` + `x-bebox-client-ip` in constant time,
-    /// returning the original client `IpAddr` when valid.
+    /// Verifies `x-bebox-forwarded-sig` + `x-bebox-forwarded-ts` + `x-bebox-client-ip`
+    /// in constant time, returning the original client `IpAddr` when valid and fresh.
+    ///
+    /// Always returns `None` when `[cluster].auth_token` is unset.
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_forward_header(
         &self,
+        scope: &str,
         method: &str,
         path: &str,
         query: &str,
         headers: &http::HeaderMap,
+        body: Option<&[u8]>,
+        now_secs: u64,
     ) -> Option<IpAddr> {
+        self.forward_hmac_key.as_ref()?;
         let sig = headers.get("x-bebox-forwarded-sig")?.to_str().ok()?;
+        let ts_str = headers.get("x-bebox-forwarded-ts")?.to_str().ok()?;
+        let ts: u64 = ts_str.parse().ok()?;
+        if now_secs.abs_diff(ts) > Self::FORWARD_SIG_MAX_SKEW_SECS {
+            return None;
+        }
         let ip_str = headers.get("x-bebox-client-ip")?.to_str().ok()?;
         let parsed_ip: IpAddr = ip_str.parse().ok()?;
-        let expected = self.sign_forward_header(method, path, query, parsed_ip);
+        let (_, expected) =
+            self.sign_forward_header(scope, method, path, query, parsed_ip, body, ts)?;
         if sig.len() != expected.len() {
             return None;
         }
@@ -618,27 +671,16 @@ fn is_strict_loopback(addr: &str) -> bool {
     false
 }
 
-fn derive_forward_hmac_key(cfg: &ClusterConfig, app_name: &str) -> [u8; 32] {
+fn derive_forward_hmac_key(cfg: &ClusterConfig) -> Option<[u8; 32]> {
+    let tok = cfg
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
     let mut hasher = Sha256::new();
-    hasher.update(b"bebox-cluster-forward-v1:");
-    if let Some(tok) = cfg.auth_token.as_deref().filter(|s| !s.is_empty()) {
-        hasher.update(tok.as_bytes());
-    } else {
-        hasher.update(app_name.as_bytes());
-        let mut peers: Vec<(u64, &str, &str)> = cfg
-            .peers
-            .iter()
-            .map(|p| (p.id, p.addr.as_str(), p.url.as_str()))
-            .collect();
-        peers.sort_unstable();
-        for (id, addr, url) in peers {
-            hasher.update(b"|");
-            hasher.update(id.to_le_bytes());
-            hasher.update(addr.as_bytes());
-            hasher.update(url.as_bytes());
-        }
-    }
-    hasher.finalize().into()
+    hasher.update(b"bebox-cluster-forward-v2:");
+    hasher.update(tok.as_bytes());
+    Some(hasher.finalize().into())
 }
 
 fn hmac_sha256(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 32] {
