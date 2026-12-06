@@ -21,10 +21,11 @@ pub use tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};
 pub use cache::{ReadSetCache, RequestStore};
 pub use config::{
     AdminConfig, AppConfig, BackupConfig, CartridgeSource, ClusterConfig, ClusterPeer,
-    CompiledBebox, CronConfig, CronMisfire, JobConfig, LETS_ENCRYPT_PRODUCTION_DIRECTORY,
+    CompiledBebox, CronConfig, CronMisfire, EnvFile, JobConfig, LETS_ENCRYPT_PRODUCTION_DIRECTORY,
     LETS_ENCRYPT_STAGING_DIRECTORY, SqlConfig, SqlMirrorConfig, StateConfig, StreamRoute,
     TlsConfig, WorkerConfig, WorkflowConfig, check_plan_safety, compile_project,
-    compile_project_symbolic, pack_cartridge, resolve_project_path, split_handler_ref,
+    compile_project_symbolic, load_dev_env, pack_cartridge, parse_dotenv, parse_env_expr,
+    resolve_project_path, split_handler_ref,
 };
 #[cfg(feature = "sql")]
 pub use config::{CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan};

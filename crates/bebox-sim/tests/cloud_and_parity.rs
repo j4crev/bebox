@@ -1062,3 +1062,72 @@ handler = "handlers/info.ts#info"
     srv_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn dev_reloader_loads_and_hot_reloads_dotenv() {
+    use bebox_core::config::{EnvFile, load_dev_env};
+    use bebox_runtime::{DevReloader, ReloadOutcome};
+    use bebox_sim::MockOutbound;
+
+    let tmp = unique_tmp_dir("bebox-dev-dotenv");
+    std::fs::create_dir_all(tmp.join("handlers")).unwrap();
+    std::fs::write(
+        tmp.join("bebox.toml"),
+        r#"
+[app]
+name = "dotenv-dev"
+
+[admin]
+token = "{env.DEV_ADMIN_TOKEN}"
+
+[[route]]
+path = "/ping"
+method = "GET"
+auth = "none"
+handler = "handlers/ping.ts#ping"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("handlers/ping.ts"),
+        "export function ping() { return { status: 200, json: { ok: true } }; }",
+    )
+    .unwrap();
+    std::fs::write(tmp.join(".env"), "DEV_ADMIN_TOKEN=initial-dotenv-token\n").unwrap();
+
+    let (loaded, vars) = load_dev_env(&tmp, &EnvFile::Default).expect("load .env");
+    assert_eq!(loaded, Some(tmp.join(".env")));
+    let src = FsSource::new(&tmp).with_env_fallback(vars);
+    let engine = BeboxEngine::open_from_source(
+        &src,
+        "bebox.toml",
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        Arc::new(MockOutbound::default()),
+        true,
+    )
+    .expect("open engine with .env");
+    assert_eq!(
+        engine.compiled().admin.token.as_deref(),
+        Some("initial-dotenv-token")
+    );
+
+    let mut reloader =
+        DevReloader::with_env_file(&tmp, "bebox.toml", EnvFile::Default, Arc::clone(&engine));
+    assert!(matches!(reloader.check_once(), ReloadOutcome::Unchanged));
+
+    // Editing `.env` triggers a live Cartridge hot-swap with the updated secret!
+    std::fs::write(tmp.join(".env"), "DEV_ADMIN_TOKEN=rotated-dotenv-token\n").unwrap();
+    match reloader.check_once() {
+        ReloadOutcome::Reloaded(receipt) => {
+            assert!(receipt.active_version >= 2);
+        }
+        other => panic!("expected Reloaded after editing .env, got {other:?}"),
+    }
+    assert_eq!(
+        engine.compiled().admin.token.as_deref(),
+        Some("rotated-dotenv-token")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

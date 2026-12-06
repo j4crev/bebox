@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use bebox_abi::CartridgeOp;
-use bebox_core::config::{FsSource, pack_cartridge};
+use bebox_core::config::{EnvFile, FsSource, load_dev_env, pack_cartridge};
 use sha2::{Digest, Sha256};
 
 use crate::engine::{BeboxEngine, DeployReceipt};
@@ -32,6 +32,7 @@ pub enum ReloadOutcome {
 pub struct DevReloader {
     root: PathBuf,
     config_file: String,
+    env_file: EnvFile,
     engine: Arc<BeboxEngine>,
     last_snapshot: FileSnapshot,
 }
@@ -42,9 +43,26 @@ impl DevReloader {
         config_file: impl Into<String>,
         engine: Arc<BeboxEngine>,
     ) -> Self {
+        Self::with_env_file(root, config_file, EnvFile::None, engine)
+    }
+
+    pub fn with_env_file(
+        root: impl Into<PathBuf>,
+        config_file: impl Into<String>,
+        env_file: EnvFile,
+        engine: Arc<BeboxEngine>,
+    ) -> Self {
         let root = root.into();
         let config_file = config_file.into();
-        let source = FsSource::new(&root);
+        let dev_env = match load_dev_env(&root, &env_file) {
+            Ok((_, vars)) => vars,
+            Err(err) => {
+                tracing::warn!(error = %err, "bebox dev failed to read env file on startup sync");
+                std::collections::HashMap::new()
+            }
+        };
+        engine.set_dev_env(dev_env.clone());
+        let source = FsSource::new(&root).with_env_fallback(dev_env);
         if let Err(err) = engine.sync_dev_disk_on_startup(&source, &config_file) {
             tracing::warn!(
                 error = %err,
@@ -52,10 +70,11 @@ impl DevReloader {
                 "bebox dev startup disk sync failed; keeping restored cartridge"
             );
         }
-        let last_snapshot = scan_project_files(&root);
+        let last_snapshot = scan_project_files(&root, &env_file);
         Self {
             root,
             config_file,
+            env_file,
             engine,
             last_snapshot,
         }
@@ -64,13 +83,18 @@ impl DevReloader {
     /// Scans the project directory once; if any watched file changed, packs a new
     /// Cartridge and hot-swaps it into `self.engine` without restarting `dimedb`.
     pub fn check_once(&mut self) -> ReloadOutcome {
-        let current = scan_project_files(&self.root);
+        let current = scan_project_files(&self.root, &self.env_file);
         if current == self.last_snapshot {
             return ReloadOutcome::Unchanged;
         }
         self.last_snapshot = current;
 
-        let source = FsSource::new(&self.root);
+        let dev_env = match load_dev_env(&self.root, &self.env_file) {
+            Ok((_, vars)) => vars,
+            Err(e) => return ReloadOutcome::Error(e),
+        };
+        self.engine.set_dev_env(dev_env.clone());
+        let source = FsSource::new(&self.root).with_env_fallback(dev_env);
         let next_ver = self.engine.max_loaded_version().saturating_add(1);
         let now_ms = self.engine.clock.now_ms();
         match pack_cartridge(&source, &self.config_file, next_ver, now_ms).and_then(|c| {
@@ -117,9 +141,23 @@ impl DevReloader {
     }
 }
 
-fn scan_project_files(root: &Path) -> FileSnapshot {
+fn scan_project_files(root: &Path, env_file: &EnvFile) -> FileSnapshot {
     let mut out = BTreeMap::new();
     walk_dir(root, root, &mut out);
+    if let Some(env_path) = env_file.resolve_path(root)
+        && env_path.is_file()
+        && let Ok(bytes) = std::fs::read(&env_path)
+    {
+        let mut h = Sha256::new();
+        if let Ok(meta) = std::fs::metadata(&env_path)
+            && let Ok(mt) = meta.modified()
+            && let Ok(dur) = mt.duration_since(UNIX_EPOCH)
+        {
+            h.update(dur.as_nanos().to_le_bytes());
+        }
+        h.update(&bytes);
+        out.insert("__bebox_env_file__".to_string(), h.finalize().into());
+    }
     out
 }
 

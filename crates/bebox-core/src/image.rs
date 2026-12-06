@@ -260,17 +260,22 @@ fn first_version_token(s: &str) -> Option<String> {
 
 fn extract_env_vars(raw_toml: &str) -> Vec<String> {
     let mut vars = BTreeSet::new();
-    let mut rest = raw_toml;
-    while let Some(start) = rest.find("{env.") {
-        let after = &rest[start + 5..];
-        let Some(end) = after.find('}') else {
-            break;
-        };
-        let name = after[..end].trim();
-        if !name.is_empty() {
-            vars.insert(name.to_string());
+    for line in raw_toml.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
         }
-        rest = &after[end + 1..];
+        let mut rest = line;
+        while let Some(start) = rest.find("{env.") {
+            let after = &rest[start + 5..];
+            let Some(end) = after.find('}') else {
+                break;
+            };
+            let (name, _) = crate::config::parse_env_expr(&after[..end]);
+            if !name.is_empty() {
+                vars.insert(name.to_string());
+            }
+            rest = &after[end + 1..];
+        }
     }
     vars.into_iter().collect()
 }
