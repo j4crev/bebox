@@ -450,6 +450,8 @@ url = "https://node3.example.com"
 
 Whenever `auth_token` is set, inter-node Raft TCP traffic is **automatically encrypted** using an ephemeral X25519 + PSK + ChaCha20-Poly1305 handshake (mutual authentication + forward secrecy, zero certificates or VPN required).
 
+> **Tip — `{env.VAR}` values:** `bebox` reads `{env.VAR}` placeholders from the process environment (`.env` files are not auto-loaded). For local testing with a `.env` file, export it first: `set -a && source .env && set +a && bebox dev`. See [Environment Variables (`{env.VAR}`)](reference.md#environment-variables-envvar) for the full list of supported fields.
+
 When both `[state]` and `[sql]` are configured, **Single-Cluster Mode** automatically attaches `rodedb` to the `app_cluster` Raft group (`state_listen`) so both databases share one leader, linearizable `ReadIndex` barrier, bundled `InstallSnapshot`, and atomic `ctx.multiCommit(...)`. When only `[sql]` is configured, `rodedb` replicates over `sys_consensus` (`listen`) with zero extra Raft ports.
 
 ---

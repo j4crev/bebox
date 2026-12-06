@@ -10,7 +10,8 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
 
 ## Table of Contents
 
-- [Conventions (`{env.VAR}`, paths, durations, sizes)](#conventions)
+- [Conventions (paths, durations, sizes)](#conventions)
+- [Environment Variables (`{env.VAR}`)](#environment-variables-envvar)
 - **App, Server, TLS & Admin**
   - [`[app]`](#app)
   - [`[server]`](#server)
@@ -42,11 +43,56 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
 
 ## Conventions
 
-- **Environment variables (`{env.VAR}`):** Supported in secrets, tokens, URLs, headers, TLS/ACME fields, backup credentials, and `[workers.*].env`. A missing variable fails config validation. Secrets read by `bebox` (JWT/webhook secrets, API keys, outbound headers, admin/cluster tokens) are held back from handler environments.
+- **Environment variables (`{env.VAR}`):** Supported in designated string fields (see [Environment Variables (`{env.VAR}`)](#environment-variables-envvar) below). Variables are read from the process environment—`.env` files are not auto-loaded.
 - **Relative paths:** Paths like `[state].dir`, `[sql].dir`, `[tls].cache_dir`, handler files, and `[workers.*].cwd` resolve relative to the directory containing `bebox.toml` (so `cd my-app && bebox dev` and `bebox -C my-app dev` behave identically). Absolute paths are used as-is.
 - **Durations:** Strings such as `"500ms"`, `"5s"`, `"1m"`, `"1h"`, `"1d"`.
 - **Byte sizes:** 1024-based strings such as `"256KB"`, `"1MB"`, `"10MB"`.
 - **Handler references:** Written as `"path/to/file.ext#exportName"` (or `"path/to/file.ext"` for a file's default export). `.ts`/`.js`/`.mjs`/`.mts` (QuickJS-NG), `.wasm` (Wasmtime), and `.rs` (Tier 2 native) are registered automatically—no `[runtimes.*]` needed. Use `[workers.<name>]` for Python or other subprocess workers.
+
+---
+
+## Environment Variables (`{env.VAR}`)
+
+`bebox.toml` supports substituting environment variables with `{env.VAR}` syntax (not `$VAR` or `${VAR}`). Substitution runs after TOML parsing on the supported string fields below; referencing an unset variable fails config validation.
+
+### Supported fields
+
+| Section | Fields that expand `{env.VAR}` |
+| :--- | :--- |
+| `[admin]` | `token`, `listen` |
+| `[cluster]` | `auth_token` |
+| `[tls]` | `cert`, `key`, `domains`, `acme_email`, `acme_directory`, `cache_dir`, `http_listen` |
+| `[backup]` | `endpoint`, `access_key_id`, `secret_access_key`, `session_token`, `encryption_key` |
+| `[workers.<name>]` | `env.*` values |
+| `[auth.<name>]` | JWT: `url`/`jwks_url`, `secret`, `issuer`, `audience`<br>API key: `keys`, `url`, `headers.*`<br>Webhook: `secret` |
+| `[outbound.<name>]` | `url`, `headers.*` |
+| `[store]` | `url`, `token` |
+| `[[route]]` & `[mcp]` | `proxy` / `proxy.upstreams` |
+
+> **Limitations:** There is no default-value fallback syntax (like `${VAR:-default}`), and non-string fields (integers, booleans, durations) cannot use `{env.VAR}`. In any string field **not** listed above—such as `[server].listen`, `[state].dir`, `[sql].dir`, `[backup].bucket`/`region`/`prefix`, `[cluster].listen`/`peers`, `[workers.*].url`/`cwd`, `cors.origins`, `origin.allow`, `ip`, or `response_headers`—`{env.VAR}` is left as a literal string rather than expanded.
+
+### Supplying variables (`.env` files are not auto-loaded)
+
+`bebox` reads variables from the process environment (`std::env::var`). It does **not** automatically load `.env` files, and excludes `.env` / `.env.*` from Docker images, `.cartridge` bundles, and static routes.
+
+- **Local development:** Export variables in your shell, pass them inline, or source a local `.env` file before running `bebox`:
+
+  ```bash
+  # Inline
+  BEBOX_ADMIN_TOKEN=dev-secret bebox dev
+
+  # From a local .env file (bash/zsh)
+  set -a && source .env && set +a
+  bebox dev
+  ```
+
+- **Containers / VPS / Cloud:** Pass variables at runtime via `docker run --env-file .env ...` (or `-e VAR=...`), systemd `EnvironmentFile=`, or your host's secrets manager (Railway, Fly.io, Render, etc.).
+- **CLI behavior:** `bebox pack` and `bebox build` (`--target image` / `--target native`) compile symbolically and do **not** require runtime `{env.VAR}` secrets on the build machine. `bebox check`, `bebox plan`, `bebox dev`, and `bebox serve` resolve `{env.VAR}` eagerly, so referenced variables must be present in the environment when running them.
+
+### Secret isolation & built-in runtime env vars
+
+- **Handler isolation:** In-process handlers (JS/TS, Wasm, Tier 2 Rust) cannot read host environment variables. Tier 3 `[workers.<name>]` subprocesses start with a cleared environment containing only safe OS defaults (`PATH`, `HOME`, `TMPDIR`, `TZ`, `LANG`, etc.) plus variables explicitly declared in `[workers.<name>].env`.
+- **Built-in runtime env vars (outside `bebox.toml`):** `BEBOX_LISTEN`, `PORT` (when `BEBOX_CONTAINER=1` or `[server].listen` is omitted / `0.0.0.0:*`), `BEBOX_HTTP_LISTEN` (`"off"`/`"none"` disables the companion HTTP listener), `BEBOX_ADMIN_TOKEN` (default for `deploy`/`rollback` `--token`), `BEBOX_CA_CERT` / `SSL_CERT_FILE` (custom CA PEM for outbound HTTPS).
 
 ---
 
@@ -133,7 +179,7 @@ hsts              = true
 | `key` | string | none | Path to static PEM private key (must be paired with `cert`; supports `{env.VAR}`). |
 | `self_signed` | bool | `false` | Generate an ephemeral self-signed certificate for local HTTPS/HTTP3 testing. |
 | `http3` | bool | `true` | Serve HTTP/3 over QUIC on the same UDP port as HTTPS. |
-| `http_listen` | string | `<https-ip>:80` on `:443` | Companion plaintext HTTP address for `/.well-known/acme-challenge/*` and redirects. Overridden by `BEBOX_HTTP_LISTEN` (`"off"` disables it). |
+| `http_listen` | string | `<https-ip>:80` on `:443` | Companion plaintext HTTP address for `/.well-known/acme-challenge/*` and redirects (supports `{env.VAR}`). Overridden by `BEBOX_HTTP_LISTEN` (`"off"` disables it). |
 | `http_redirect` | bool | `true` | Redirect plaintext HTTP requests (other than ACME challenges) to `https://` with `308 Permanent Redirect`. |
 | `https_port` | integer | listener port | External HTTPS port to include in redirect `Location` headers (omitted when `443`). |
 | `hsts` | bool | `true` (except `self_signed`) | Emit `Strict-Transport-Security: max-age=31536000` on HTTPS responses. |
@@ -189,11 +235,11 @@ scopes_supported      = ["tools:read", "billing:write"]
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `type` | string | required | `"jwt"`. |
-| `url` | string | — | Remote JWKS URL (`https://...`). Fetched on first use and refreshed automatically. |
+| `url` | string | — | Remote JWKS URL (`https://...`; supports `{env.VAR}`). Fetched on first use and refreshed automatically. |
 | `secret` | string | — | Shared HMAC secret (supports `{env.VAR}`; warns if under 32 bytes). |
 | `public_key` | string | — | Path to a PEM public key file. |
-| `issuer` | string | none | Expected `iss` claim (recommended with `url`). |
-| `audience` | string / list | none | Expected `aud` claim (required with `protected_resource`). |
+| `issuer` | string | none | Expected `iss` claim (recommended with `url`; supports `{env.VAR}`). |
+| `audience` | string / list | none | Expected `aud` claim (required with `protected_resource`; supports `{env.VAR}`). |
 | `algorithms` | list | `["HS256"]` for `secret`, else asymmetric | Allowed JWT signing algorithms (`HS256`, `RS256`, `PS256`, `ES256`, `EdDSA`, etc.). |
 | `header` | string | `"Authorization"` | Request header carrying the token (`Bearer <tok>` for `Authorization`, bare token for custom headers). |
 | `leeway` | duration | `"30s"` | Clock skew tolerance for `exp` and `nbf`. |
@@ -226,7 +272,7 @@ headers = { Authorization = "Bearer {env.AUTH_SERVICE_TOKEN}" }
 | `header` | string | `"X-API-Key"` | Request header carrying the client's API key (default if `query` is omitted). |
 | `query` | string | none | Optional query parameter name to also accept the key from. |
 | `keys` | list / string | — | Allowed static keys (supports `{env.VAR}` comma-separated list). |
-| `url` | string | — | Remote RFC 7662 introspection endpoint receiving `token=<key>` and returning `{"active": true, ...}`. |
+| `url` | string | — | Remote RFC 7662 introspection endpoint receiving `token=<key>` and returning `{"active": true, ...}` (supports `{env.VAR}`). |
 | `timeout` | duration | `"2s"` | Timeout for remote introspection calls. |
 | `cache` | duration | none | Cache introspection verdicts for this duration (capped by token `exp`). |
 | `headers` | table | `{}` | Headers sent to the introspection `url` (supports `{env.VAR}`). |
@@ -324,7 +370,7 @@ mcp              = { tool = "get_account", description = "Fetch an account", ann
 | `respond` | `{ status = 200, json = { ok = true } }` | Returns a static JSON/text response with zero handler overhead. |
 | `redirect` | `{ to = "/v2/{id}", status = 308 }` | Redirects the client directly from the router. |
 | `static` | `{ dir = "public", spa_fallback = "index.html" }` | Serves static files (bundled into `.cartridge` and `boxc` binaries; dotfiles blocked except `.well-known`). |
-| `proxy` | `"http://127.0.0.1:3000"` or `{ upstreams = [...], strip_prefix = "/legacy", sticky = "header:x-tenant", context = false }` | Reverse-proxies to an HTTP/HTTPS or `unix:/path` upstream, sending verified claims in `Unsworn-Context` unless `context = false`. |
+| `proxy` | `"http://127.0.0.1:3000"` or `{ upstreams = [...], strip_prefix = "/legacy", sticky = "header:x-tenant", context = false }` | Reverse-proxies to an HTTP/HTTPS or `unix:/path` upstream (upstream URLs support `{env.VAR}`), sending verified claims in `Unsworn-Context` unless `context = false`. |
 
 ### Input / Output Validation Keys
 
