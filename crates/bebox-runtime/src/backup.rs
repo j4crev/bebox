@@ -8,11 +8,15 @@ use std::time::Duration;
 
 use bebox_core::config::{CompiledBebox, ProjectSource, resolve_project_path};
 use bebox_core::{BackupConfig, SystemDb, SystemWalFrame};
+#[cfg(feature = "state")]
 use dimedb::Options;
 #[cfg(feature = "sql")]
 use dimedb::disk::Dir;
+#[cfg(feature = "state")]
 use dimedb::disk::FileDir;
+#[cfg(feature = "state")]
 use dimedb_wasm::WasmConfig;
+#[cfg(feature = "state")]
 use dimedb_wasm::dynamic::DynamicEngine;
 use serde::{Deserialize, Serialize};
 
@@ -97,11 +101,13 @@ pub struct RestoreReport {
 }
 
 /// Compact serializable directory archive for online `dimedb` directory snapshots.
+#[cfg(feature = "state")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DirArchive {
     files: Vec<(String, Vec<u8>)>,
 }
 
+#[cfg(feature = "state")]
 impl DirArchive {
     fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
         let mut files = Vec::new();
@@ -373,6 +379,7 @@ impl BackupManager {
             .put(&format!("{snap_prefix}/system.snap.bin"), sys_env)?;
 
         // 2. Export & upload `[state]` (`dimedb`) snapshot if configured.
+        #[cfg(feature = "state")]
         let (state_seq, state_format) = if let Some(ref app_state) = self.engine.state {
             let seq = app_state.published_seq();
             let tmp_dir = std::env::temp_dir()
@@ -401,6 +408,8 @@ impl BackupManager {
         } else {
             (None, None)
         };
+        #[cfg(not(feature = "state"))]
+        let (state_seq, state_format): (Option<u64>, Option<String>) = (None, None);
 
         // 3. Export & upload `[sql]` (`rodedb`) consistent CoW snapshot if configured.
         let sql_seq = if let Some(ref app_sql) = self.engine.sql {
@@ -849,7 +858,9 @@ pub fn restore_to_fs(
     };
 
     // 2. Restore `[state]` (`dimedb`) + PITR WAL replay.
+    #[cfg_attr(not(feature = "state"), allow(unused_mut))]
     let mut state_wal_replayed = 0usize;
+    #[cfg(feature = "state")]
     if let (Some(schema), Some(state_seq)) = (&compiled.state_schema, snap.state_seq) {
         let fmt = snap.state_format.as_deref().unwrap_or("cmdlog");
         let base_cmds: Vec<StateWalFrame> = if fmt == "dir" {
@@ -923,6 +934,13 @@ pub fn restore_to_fs(
             }
         }
         drop(dyn_eng);
+    }
+    #[cfg(not(feature = "state"))]
+    if snap.state_seq.is_some() {
+        return Err(
+            "backup contains [state] data, but bebox-runtime was built without the `state` feature"
+                .to_string(),
+        );
     }
 
     // 3. Restore `[sql]` (`rodedb`) + PITR WAL replay.
@@ -1068,7 +1086,9 @@ where
     };
 
     // 2. Restore `[state]` (`dimedb`).
+    #[cfg_attr(not(feature = "state"), allow(unused_mut))]
     let mut state_wal_replayed = 0usize;
+    #[cfg(feature = "state")]
     if let (Some(schema), Some(state_seq)) = (&compiled.state_schema, snap.state_seq) {
         let blob = store
             .get(&format!("{snap_prefix}/state.cmdlog.bin"))?
@@ -1126,6 +1146,16 @@ where
                 let _ = dyn_eng.call_json(&f.command, f.request_id, &f.args)?;
                 state_wal_replayed += 1;
             }
+        }
+    }
+    #[cfg(not(feature = "state"))]
+    {
+        let _ = state_dir;
+        if snap.state_seq.is_some() {
+            return Err(
+                "backup contains [state] data, but bebox-runtime was built without the `state` feature"
+                    .to_string(),
+            );
         }
     }
 

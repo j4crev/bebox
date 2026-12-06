@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(feature = "state")]
 use std::time::Duration;
 
 use bebox_abi::CartridgeOp;
@@ -25,20 +26,24 @@ use dimedb::Options;
 use dimedb_consensus::{
     CallError, ClusterConfig as RaftClusterConfig, ConsensusNode, NodeId, ReadConsistency, Role,
 };
+#[cfg(feature = "state")]
 use dimedb_wasm::WasmConfig;
+#[cfg(feature = "state")]
 use dimedb_wasm::dynamic::{DynamicClusterConfig, DynamicClusterNode};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::engine::{
-    AppState, BeboxEngine, BoxClock, BoxRng, DeployReceipt, OutboundExecutor, run_cluster_fut,
-};
+#[cfg(feature = "state")]
+use crate::engine::{AppState, run_cluster_fut};
+use crate::engine::{BeboxEngine, BoxClock, BoxRng, DeployReceipt, OutboundExecutor};
 use crate::sql_bridge::{AppSql, SqlReplicator};
 
+#[cfg(feature = "state")]
 struct AppClusterSqlReplicator {
     cluster: Weak<DynamicClusterNode>,
 }
 
+#[cfg(feature = "state")]
 impl SqlReplicator for AppClusterSqlReplicator {
     fn read_barrier(&self) -> Result<(), String> {
         let cluster = self
@@ -117,6 +122,7 @@ pub struct BeboxClusterNode {
     forward_hmac_key: Option<[u8; 32]>,
     peer_urls: HashMap<NodeId, String>,
     sys_consensus: Arc<ConsensusNode<SystemProgram>>,
+    #[cfg(feature = "state")]
     app_cluster: Option<Arc<DynamicClusterNode>>,
     has_sql: bool,
     last_applied: Arc<Mutex<Vec<DeployReceipt>>>,
@@ -166,7 +172,10 @@ impl BeboxClusterNode {
             "local" => ReadConsistency::Local,
             _ => ReadConsistency::Linearizable,
         };
+        #[cfg(feature = "state")]
         let has_app_state = compiled.state_config.is_some() && compiled.state_schema.is_some();
+        #[cfg(not(feature = "state"))]
+        let has_app_state = false;
 
         let app_sql: Option<Arc<AppSql>> = match &compiled.sql_config {
             Some(scfg) => {
@@ -192,6 +201,7 @@ impl BeboxClusterNode {
         })?;
 
         let mut sys_peer_addrs = HashMap::new();
+        #[cfg(feature = "state")]
         let mut state_peer_addrs = HashMap::new();
         let mut peer_urls = HashMap::new();
         for p in &cfg.peers {
@@ -199,6 +209,7 @@ impl BeboxClusterNode {
                 continue;
             }
             sys_peer_addrs.insert(p.id, p.addr.clone());
+            #[cfg(feature = "state")]
             state_peer_addrs.insert(p.id, p.effective_state_addr());
             peer_urls.insert(p.id, p.url.clone());
         }
@@ -299,6 +310,7 @@ impl BeboxClusterNode {
 
         // When `[state]` is configured, `app_cluster` owns BOTH `[state]` and `[sql]`
         // (Single-Cluster Mode: shared Raft log, atomic `MultiCommit`, bundled `InstallSnapshot`).
+        #[cfg(feature = "state")]
         let app_cluster = match (&compiled.state_config, &compiled.state_schema) {
             (Some(state_cfg), Some(schema)) => {
                 let state_raft_dir = base_dir.join(format!("state_raft_{}", cfg.node_id));
@@ -381,13 +393,27 @@ impl BeboxClusterNode {
         };
 
         let has_sql = app_sql.is_some();
-        let app_state = app_cluster
-            .as_ref()
-            .map(|c| AppState::Cluster(Arc::clone(c)));
-        let engine = BeboxEngine::from_parts_with_sql(
+        #[cfg(feature = "state")]
+        let engine = {
+            let app_state = app_cluster
+                .as_ref()
+                .map(|c| AppState::Cluster(Arc::clone(c)));
+            BeboxEngine::from_parts_with_sql(
+                source,
+                config_file,
+                app_state,
+                app_sql,
+                system_db,
+                clock,
+                rng,
+                outbound,
+                dev,
+            )?
+        };
+        #[cfg(not(feature = "state"))]
+        let engine = BeboxEngine::from_parts_without_state(
             source,
             config_file,
-            app_state,
             app_sql,
             system_db,
             clock,
@@ -396,6 +422,7 @@ impl BeboxClusterNode {
             dev,
         )?;
         if has_sql {
+            #[cfg(feature = "state")]
             let rep: Arc<dyn SqlReplicator> = match &app_cluster {
                 Some(c) => Arc::new(AppClusterSqlReplicator {
                     cluster: Arc::downgrade(c),
@@ -405,6 +432,11 @@ impl BeboxClusterNode {
                     read_consistency,
                 }),
             };
+            #[cfg(not(feature = "state"))]
+            let rep: Arc<dyn SqlReplicator> = Arc::new(SysClusterSqlReplicator {
+                consensus: Arc::downgrade(&sys_consensus),
+                read_consistency,
+            });
             engine.set_sql_replicator(rep);
         }
         let _ = engine_slot.set(Arc::downgrade(&engine));
@@ -416,6 +448,7 @@ impl BeboxClusterNode {
             forward_hmac_key,
             peer_urls,
             sys_consensus,
+            #[cfg(feature = "state")]
             app_cluster,
             has_sql,
             last_applied,
@@ -534,12 +567,26 @@ impl BeboxClusterNode {
 
     /// Role of this node in the App `[state]` Raft group (if `[state]` is configured).
     pub fn state_role(&self) -> Option<Role> {
-        self.app_cluster.as_ref().map(|c| c.role())
+        #[cfg(feature = "state")]
+        {
+            self.app_cluster.as_ref().map(|c| c.role())
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            None
+        }
     }
 
     /// Leader ID of the App `[state]` Raft group (if `[state]` is configured).
     pub fn state_leader_id(&self) -> Option<NodeId> {
-        self.app_cluster.as_ref().and_then(|c| c.leader_id())
+        #[cfg(feature = "state")]
+        {
+            self.app_cluster.as_ref().and_then(|c| c.leader_id())
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            None
+        }
     }
 
     /// Role of this node in the Raft group owning `[sql]` (`rodedb`), if configured.
@@ -547,12 +594,19 @@ impl BeboxClusterNode {
         if !self.has_sql {
             return None;
         }
-        Some(
-            self.app_cluster
-                .as_ref()
-                .map(|c| c.role())
-                .unwrap_or_else(|| self.sys_consensus.role()),
-        )
+        #[cfg(feature = "state")]
+        {
+            Some(
+                self.app_cluster
+                    .as_ref()
+                    .map(|c| c.role())
+                    .unwrap_or_else(|| self.sys_consensus.role()),
+            )
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            Some(self.sys_consensus.role())
+        }
     }
 
     /// Leader ID of the Raft group owning `[sql]` (`rodedb`), if configured.
@@ -560,9 +614,16 @@ impl BeboxClusterNode {
         if !self.has_sql {
             return None;
         }
-        match &self.app_cluster {
-            Some(c) => c.leader_id(),
-            None => self.sys_consensus.leader_id(),
+        #[cfg(feature = "state")]
+        {
+            match &self.app_cluster {
+                Some(c) => c.leader_id(),
+                None => self.sys_consensus.leader_id(),
+            }
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            self.sys_consensus.leader_id()
         }
     }
 
@@ -617,13 +678,13 @@ impl BeboxClusterNode {
         if !self.has_sql {
             return Err("no [sql] configured in bebox.toml".to_string());
         }
-        match &self.app_cluster {
-            Some(c) => c.propose_app_blob(frame).map_err(|e| e.to_string()),
-            None => self
-                .sys_consensus
-                .propose_app_blob(frame)
-                .map_err(|e| e.to_string()),
+        #[cfg(feature = "state")]
+        if let Some(c) = &self.app_cluster {
+            return c.propose_app_blob(frame).map_err(|e| e.to_string());
         }
+        self.sys_consensus
+            .propose_app_blob(frame)
+            .map_err(|e| e.to_string())
     }
 
     /// Single-Cluster Mode: commits BOTH a `[state]` (`dimedb`) command AND a prepared `[sql]`
@@ -635,12 +696,19 @@ impl BeboxClusterNode {
         args: &Value,
         sql_frame: Vec<u8>,
     ) -> Result<(u64, Value), String> {
-        let app = self
-            .app_cluster
-            .as_ref()
-            .ok_or_else(|| "multi_commit requires [state] configured in bebox.toml".to_string())?;
-        app.propose_multi_commit(command, request_id, args, sql_frame)
-            .map_err(|e| e.to_string())
+        #[cfg(feature = "state")]
+        {
+            let app = self.app_cluster.as_ref().ok_or_else(|| {
+                "multi_commit requires [state] configured in bebox.toml".to_string()
+            })?;
+            app.propose_multi_commit(command, request_id, args, sql_frame)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (command, request_id, args, sql_frame);
+            Err("multi_commit requires the `state` Cargo feature and `[state]` configured in bebox.toml".to_string())
+        }
     }
 
     /// Returns receipts of all Raft-replicated CartridgeOps applied on this node.
@@ -650,6 +718,7 @@ impl BeboxClusterNode {
 
     /// Gracefully stops both the App `[state]`/`[sql]` and System/Cartridge Raft nodes.
     pub fn close(self) {
+        #[cfg(feature = "state")]
         if let Some(app) = self.app_cluster
             && let Ok(inner) = Arc::try_unwrap(app)
         {

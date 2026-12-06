@@ -12,6 +12,7 @@ Because `bebox` compiles `bebox.toml` through `unsworn`, you get first-class rem
 - **No duplicate handlers:** Turn existing REST routes into MCP tools with one config line—`bebox` maps tool arguments back into `params`, `query`, and `body` automatically and shares the route's auth and rate limit.
 - **Safer against prompt injection and retries:** Keep third-party API keys in `[outbound.*]` so tool handlers never hold secrets in memory, and pair `[state]` (`dimedb`) with `ctx.requestId` so retried agent actions execute at most once.
 - **Least-privilege tool discovery:** By default, `tools/list` only shows tools the caller's token scopes permit—keeping unauthorized capabilities hidden and avoiding wasted model context.
+- **Opt-in Ephemeral CoW Sandboxes (`[branches.mcp]`):** Enable `[branches.mcp].enabled = true` to expose `branch_create`, `branch_call` (single or batched multi-call passes in one round-trip), `branch_diff`, and `branch_rm` directly on `/mcp` so agents can test mutations against live data without touching production. See [Ephemeral CoW Branches](branches.md#opt-in-mcp-native-branch-tools-branchesmcp).
 
 ---
 

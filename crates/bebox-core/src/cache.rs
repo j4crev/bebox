@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bebox_abi::{ReadKey, ReadSet};
+#[cfg(feature = "state")]
 use dimedb_wasm::dynamic::DynamicChangeEvent;
 use serde_json::Value;
 use unsworn_core::store::{
@@ -23,6 +24,7 @@ use crate::system_db::SystemDb;
 const CACHE_SHARDS: usize = 64;
 const MAX_SHARD_ENTRIES: usize = 512;
 const MAX_LOCAL_BUCKETS: usize = 16_384;
+#[cfg(feature = "state")]
 const MAX_SEQ_HISTORY: usize = 32_768;
 const MAX_SQL_HISTORY: usize = 1024;
 
@@ -289,6 +291,7 @@ impl ReadSetCache {
 
     /// Surgically evicts every cached HTTP response that depended on any row or
     /// table mutated in `event` whose `read_seq < event.seq`.
+    #[cfg(feature = "state")]
     pub fn invalidate_change(&self, event: &DynamicChangeEvent) -> usize {
         let doomed: Vec<String> = {
             let mut st = self.deps.lock().unwrap();

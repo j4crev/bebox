@@ -30,11 +30,14 @@ use bebox_core::{
     select_evictable_cartridges,
 };
 use bytes::Bytes;
+#[cfg(feature = "state")]
 use dimedb::Options;
 use dimedb::disk::Dir;
+#[cfg(feature = "state")]
 use dimedb_wasm::WasmConfig;
-#[cfg(feature = "cluster")]
+#[cfg(all(feature = "cluster", feature = "state"))]
 use dimedb_wasm::dynamic::DynamicClusterNode;
+#[cfg(feature = "state")]
 use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicEngine, DynamicSchema};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -52,8 +55,10 @@ use unsworn_proto::{HeaderValues, Json as ProtoJson};
 use crate::branch::{
     BeboxBranch, BranchManager, BranchOutboundPolicy, BranchOutbox, BranchRecordedJob,
     BranchRecordedOutbound, BranchRecordedWorkflow, BranchStoredResponse, BranchSummary,
-    CreateBranchRequest, FusedStateBranch, OverlayProjectSource, StateBranch, decode_base64,
+    CreateBranchRequest, OverlayProjectSource, decode_base64,
 };
+#[cfg(feature = "state")]
+use crate::branch::{FusedStateBranch, StateBranch};
 use crate::js::{JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
@@ -262,6 +267,7 @@ impl OutboundExecutor for NoopOutbound {
 }
 
 /// Zero-overhead statically fused Tier 0 `dimedb` backend synthesized by `boxc`.
+#[cfg(feature = "state")]
 pub trait FusedStateBackend: Send + Sync {
     fn schema(&self) -> &DynamicSchema;
     fn published_seq(&self) -> u64;
@@ -604,6 +610,7 @@ pub struct HandledResponse {
 /// Application `[state]` (`dimedb`) storage engine: single-node embedded `DynamicEngine`,
 /// statically fused Tier 0 `FusedStateBackend`, or a live multi-host TCP Raft
 /// `DynamicClusterNode` (`RPO = 0`).
+#[cfg(feature = "state")]
 #[derive(Clone)]
 pub enum AppState {
     Embedded(Arc<DynamicEngine>),
@@ -612,7 +619,7 @@ pub enum AppState {
     Cluster(Arc<DynamicClusterNode>),
 }
 
-#[cfg(feature = "cluster")]
+#[cfg(all(feature = "cluster", feature = "state"))]
 pub(crate) fn run_cluster_fut<F: std::future::Future + Send>(fut: F) -> F::Output
 where
     F::Output: Send,
@@ -633,6 +640,7 @@ where
     }
 }
 
+#[cfg(feature = "state")]
 impl AppState {
     pub fn schema(&self) -> &DynamicSchema {
         match self {
@@ -881,10 +889,13 @@ pub struct BeboxEngine {
     startup_workers: BTreeMap<String, WorkerConfig>,
     inflight_idem: Mutex<HashSet<String>>,
     pub(crate) active_streams: AtomicUsize,
+    #[cfg(feature = "state")]
     pub state: Option<AppState>,
     pub sql: Option<Arc<AppSql>>,
     sql_replicator: OnceLock<Arc<dyn SqlReplicator>>,
+    #[cfg_attr(not(feature = "state"), allow(dead_code))]
     active_mirrors: Arc<ArcSwap<Vec<SqlMirrorConfig>>>,
+    #[cfg_attr(not(feature = "state"), allow(dead_code))]
     mirror_started: AtomicBool,
     pub system_db: Arc<SystemDb>,
     pub cache: Arc<ReadSetCache>,
@@ -898,6 +909,7 @@ pub struct BeboxEngine {
     config_file: String,
     base_memory_files: RwLock<BTreeMap<String, Vec<u8>>>,
     shadow_reports: Mutex<Vec<ShadowReport>>,
+    #[cfg(feature = "state")]
     change_tx: broadcast::Sender<DynamicChangeEvent>,
     sql_change_tx: broadcast::Sender<SqlStreamEvent>,
     backup_wal_capture: AtomicBool,
@@ -980,6 +992,7 @@ impl BeboxEngine {
         };
 
         // Open embedded `dimedb` when `[state]` is declared.
+        #[cfg(feature = "state")]
         let state = match (&compiled.state_config, &compiled.state_schema) {
             (Some(state_cfg), Some(schema)) => {
                 let mut opts = Options::default();
@@ -1015,24 +1028,59 @@ impl BeboxEngine {
             }
             _ => None,
         };
+        #[cfg(not(feature = "state"))]
+        let _ = state_dir;
 
-        if let Some(sql) = sql_override {
-            Self::from_parts_with_sql(
+        #[cfg(feature = "state")]
+        {
+            if let Some(sql) = sql_override {
+                Self::from_parts_with_sql(
+                    source,
+                    config_file,
+                    state,
+                    Some(sql),
+                    system_db,
+                    clock,
+                    rng,
+                    outbound,
+                    dev,
+                )
+            } else {
+                Self::from_parts(
+                    source,
+                    config_file,
+                    state,
+                    system_db,
+                    clock,
+                    rng,
+                    outbound,
+                    dev,
+                )
+            }
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            let sql = match sql_override {
+                Some(s) => Some(s),
+                None => match &compiled.sql_config {
+                    Some(scfg) => {
+                        let resolved_dir = resolve_project_path(source, &scfg.dir);
+                        std::fs::create_dir_all(&resolved_dir).map_err(|e| {
+                            format!("failed to create sql dir `{}`: {e}", resolved_dir.display())
+                        })?;
+                        Some(Arc::new(AppSql::open_file(
+                            &resolved_dir,
+                            scfg.memory_limit_mb,
+                            compiled.sql_schema_sql.as_deref(),
+                        )?))
+                    }
+                    None => None,
+                },
+            };
+            Self::from_parts_without_state(
                 source,
                 config_file,
-                state,
-                Some(sql),
-                system_db,
-                clock,
-                rng,
-                outbound,
-                dev,
-            )
-        } else {
-            Self::from_parts(
-                source,
-                config_file,
-                state,
+                sql,
                 system_db,
                 clock,
                 rng,
@@ -1044,6 +1092,7 @@ impl BeboxEngine {
 
     /// Builds a [`BeboxEngine`] from pre-opened [`AppState`] and [`SystemDb`] handles
     /// (opening a file-backed `[sql]` `rodedb` automatically if declared in `bebox.toml`).
+    #[cfg(feature = "state")]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         source: &dyn ProjectSource,
@@ -1083,13 +1132,65 @@ impl BeboxEngine {
         )
     }
 
+    /// Builds a [`BeboxEngine`] from pre-opened [`AppSql`] (`rodedb`) and [`SystemDb`] handles
+    /// when `bebox-runtime` is compiled without the `state` (`dimedb-wasm`) Cargo feature.
+    #[cfg(not(feature = "state"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_without_state(
+        source: &dyn ProjectSource,
+        config_file: &str,
+        sql: Option<Arc<AppSql>>,
+        system_db: Arc<SystemDb>,
+        clock: Arc<dyn BoxClock>,
+        rng: Arc<dyn BoxRng>,
+        outbound: Arc<dyn OutboundExecutor>,
+        dev: bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::from_parts_inner(
+            source,
+            config_file,
+            sql,
+            system_db,
+            clock,
+            rng,
+            outbound,
+            dev,
+        )
+    }
+
     /// Builds a [`BeboxEngine`] from pre-opened [`AppState`], optional [`AppSql`] (`rodedb`),
     /// and [`SystemDb`] handles (used by `from_parts`, `bebox-sim`, and Single-Cluster Mode).
+    #[cfg(feature = "state")]
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts_with_sql(
         source: &dyn ProjectSource,
         config_file: &str,
         state: Option<AppState>,
+        sql: Option<Arc<AppSql>>,
+        system_db: Arc<SystemDb>,
+        clock: Arc<dyn BoxClock>,
+        rng: Arc<dyn BoxRng>,
+        outbound: Arc<dyn OutboundExecutor>,
+        dev: bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::from_parts_inner(
+            source,
+            config_file,
+            state,
+            sql,
+            system_db,
+            clock,
+            rng,
+            outbound,
+            dev,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts_inner(
+        source: &dyn ProjectSource,
+        config_file: &str,
+        #[cfg(feature = "state")] state: Option<AppState>,
         sql: Option<Arc<AppSql>>,
         system_db: Arc<SystemDb>,
         clock: Arc<dyn BoxClock>,
@@ -1122,6 +1223,7 @@ impl BeboxEngine {
             for route in &initial_slot.compiled.unsworn_project.routes {
                 if let Action::Handler(h) = &route.action
                     && !h.file.ends_with(".__sse")
+                    && !h.file.ends_with(".__br")
                     && let Some(b) = source.read_bytes(&h.file)
                 {
                     initial_memory_files.insert(h.file.clone(), b);
@@ -1163,10 +1265,14 @@ impl BeboxEngine {
 
         // Wire `[state]` (`dimedb`)'s live change feed (embedded, fused Tier 0, AND clustered Raft followers!)
         // directly into `ReadSetCache` invalidation AND the `[[stream]]` SSE broadcast channel.
-        let (change_tx, _) = broadcast::channel(1024);
-        if let Some(ref app_state) = state {
-            app_state.start_change_feed(Arc::clone(&cache), change_tx.clone())?;
-        }
+        #[cfg(feature = "state")]
+        let change_tx = {
+            let (tx, _) = broadcast::channel(1024);
+            if let Some(ref app_state) = state {
+                app_state.start_change_feed(Arc::clone(&cache), tx.clone())?;
+            }
+            tx
+        };
 
         // Wire `[sql]` (`rodedb`)'s live change feed directly into `ReadSetCache::invalidate_sql_change`
         // AND `[[stream]]` SSE (`sql_table`).
@@ -1256,6 +1362,7 @@ impl BeboxEngine {
             startup_workers,
             inflight_idem: Mutex::new(HashSet::new()),
             active_streams: AtomicUsize::new(0),
+            #[cfg(feature = "state")]
             state,
             sql,
             sql_replicator: OnceLock::new(),
@@ -1273,6 +1380,7 @@ impl BeboxEngine {
             config_file: config_file.to_string(),
             base_memory_files: RwLock::new(initial_memory_files),
             shadow_reports: Mutex::new(Vec::new()),
+            #[cfg(feature = "state")]
             change_tx,
             sql_change_tx,
             backup_wal_capture: AtomicBool::new(false),
@@ -1303,6 +1411,7 @@ impl BeboxEngine {
         self.backup_wal_capture.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "state")]
     pub(crate) fn record_state_wal(&self, seq: u64, command: &str, request_id: u128, args: &Value) {
         if !self.backup_wal_capture_enabled() {
             return;
@@ -1362,18 +1471,26 @@ impl BeboxEngine {
     /// Creates a consistent online directory backup of `[state]` (`dimedb`) when backed
     /// by an embedded filesystem `DynamicEngine`. Returns `Ok(true)` if written to `to`.
     pub fn backup_state_dir(&self, to: &Path) -> Result<bool, String> {
-        let Some(AppState::Embedded(dyn_eng)) = &self.state else {
-            return Ok(false);
-        };
-        if self.project_root.is_none() {
-            return Ok(false);
-        }
-        match run_blocking_io(|| dyn_eng.backup(to)) {
-            Ok(_) => Ok(true),
-            Err(e) => {
-                tracing::debug!(error = %e, "embedded dimedb online dir backup unavailable; falling back to command log snapshot");
-                Ok(false)
+        #[cfg(feature = "state")]
+        {
+            let Some(AppState::Embedded(dyn_eng)) = &self.state else {
+                return Ok(false);
+            };
+            if self.project_root.is_none() {
+                return Ok(false);
             }
+            match run_blocking_io(|| dyn_eng.backup(to)) {
+                Ok(_) => Ok(true),
+                Err(e) => {
+                    tracing::debug!(error = %e, "embedded dimedb online dir backup unavailable; falling back to command log snapshot");
+                    Ok(false)
+                }
+            }
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = to;
+            Ok(false)
         }
     }
 
@@ -1386,14 +1503,17 @@ impl BeboxEngine {
     /// `[sql]`'s watermark lags behind `[state]` (used at startup, after hot-deploy
     /// adding new mirrors, and on `broadcast::error::RecvError::Lagged` recovery).
     pub fn reconcile_mirrors_now(&self) {
-        let (Some(app_state), Some(app_sql)) = (&self.state, &self.sql) else {
-            return;
-        };
-        let mirrors = self.active_mirrors.load();
-        if mirrors.is_empty() {
-            return;
+        #[cfg(feature = "state")]
+        {
+            let (Some(app_state), Some(app_sql)) = (&self.state, &self.sql) else {
+                return;
+            };
+            let mirrors = self.active_mirrors.load();
+            if mirrors.is_empty() {
+                return;
+            }
+            reconcile_all_mirrors(app_state, app_sql, &mirrors);
         }
-        reconcile_all_mirrors(app_state, app_sql, &mirrors);
     }
 
     /// Lazily spawns the background `bebox-sql-mirror` thread when both `[state]` and
@@ -1402,59 +1522,66 @@ impl BeboxEngine {
     /// can add/update mirrors live without restarting, and automatically reconciles
     /// from `[state]` if the broadcast channel ever lags.
     fn ensure_mirror_running(&self) -> Result<(), String> {
-        let (Some(app_state), Some(app_sql)) = (&self.state, &self.sql) else {
-            return Ok(());
-        };
-        if self.active_mirrors.load().is_empty() {
-            return Ok(());
-        }
-        if self
-            .mirror_started
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        #[cfg(feature = "state")]
         {
-            return Ok(());
-        }
-        let mut rx = self.change_tx.subscribe();
-        let mirror_state = app_state.clone();
-        let mirror_sql = Arc::clone(app_sql);
-        let active_mirrors = Arc::clone(&self.active_mirrors);
-        std::thread::Builder::new()
-            .name("bebox-sql-mirror".into())
-            .spawn(move || {
-                loop {
-                    match rx.blocking_recv() {
-                        Ok(ev) => {
-                            let mirrors = active_mirrors.load();
-                            if !mirrors.is_empty()
-                                && let Err(e) = mirror_sql.apply_state_mirror(&mirrors, &ev)
-                            {
+            let (Some(app_state), Some(app_sql)) = (&self.state, &self.sql) else {
+                return Ok(());
+            };
+            if self.active_mirrors.load().is_empty() {
+                return Ok(());
+            }
+            if self
+                .mirror_started
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Ok(());
+            }
+            let mut rx = self.change_tx.subscribe();
+            let mirror_state = app_state.clone();
+            let mirror_sql = Arc::clone(app_sql);
+            let active_mirrors = Arc::clone(&self.active_mirrors);
+            std::thread::Builder::new()
+                .name("bebox-sql-mirror".into())
+                .spawn(move || {
+                    loop {
+                        match rx.blocking_recv() {
+                            Ok(ev) => {
+                                let mirrors = active_mirrors.load();
+                                if !mirrors.is_empty()
+                                    && let Err(e) = mirror_sql.apply_state_mirror(&mirrors, &ev)
+                                {
+                                    tracing::warn!(
+                                        seq = ev.seq,
+                                        error = %e,
+                                        "state -> sql mirror failed"
+                                    );
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 tracing::warn!(
-                                    seq = ev.seq,
-                                    error = %e,
-                                    "state -> sql mirror failed"
+                                    skipped,
+                                    "state -> sql mirror lagged; reconciling full mirror tables"
                                 );
+                                let mirrors = active_mirrors.load();
+                                if !mirrors.is_empty() {
+                                    reconcile_all_mirrors(&mirror_state, &mirror_sql, &mirrors);
+                                }
                             }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
-                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            tracing::warn!(
-                                skipped,
-                                "state -> sql mirror lagged; reconciling full mirror tables"
-                            );
-                            let mirrors = active_mirrors.load();
-                            if !mirrors.is_empty() {
-                                reconcile_all_mirrors(&mirror_state, &mirror_sql, &mirrors);
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                }
-            })
-            .map(|_| ())
-            .map_err(|e| {
-                self.mirror_started.store(false, Ordering::Release);
-                format!("failed to spawn sql mirror thread: {e}")
-            })
+                })
+                .map(|_| ())
+                .map_err(|e| {
+                    self.mirror_started.store(false, Ordering::Release);
+                    format!("failed to spawn sql mirror thread: {e}")
+                })
+        }
+        #[cfg(not(feature = "state"))]
+        {
+            Ok(())
+        }
     }
 
     /// Subscribes to live `[sql]` (`rodedb`) change events for `[[stream]]` SSE routes.
@@ -1759,6 +1886,7 @@ impl BeboxEngine {
             CartridgeOp::Deploy(cartridge) => {
                 let version = cartridge.manifest.version;
                 let slot = self.compile_cartridge(&cartridge, raft_index)?;
+                #[cfg(feature = "state")]
                 if let (Some(state), Some(rules)) = (&self.state, &slot.compiled.state_rules_wasm) {
                     state.hot_swap(rules)?;
                 }
@@ -1924,23 +2052,46 @@ impl BeboxEngine {
         )
     }
 
+    /// Returns the next monotonically increasing live Cartridge version number.
+    pub fn next_cartridge_version(&self) -> u64 {
+        let cur = self.generations.load();
+        let max_loaded = cur
+            .slots
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(cur.active_version);
+        max_loaded.max(cur.active_version).saturating_add(1)
+    }
+
     /// Compiles a branch-scoped candidate [`CartridgeSlot`] from either a packed
-    /// `.cartridge` bundle or inline file overrides layered over the active project/cartridge.
+    /// `.cartridge` bundle or inline file overrides layered over the active project/cartridge,
+    /// and retains a promotable self-contained [`Cartridge`] bundle.
     ///
     /// Uses a dedicated high slot version (`>= 1_000_000`) and `seal_unversioned = false`
     /// so branch cartridges never overwrite production PKU vault secrets or active slots.
+    #[allow(clippy::type_complexity)]
     fn compile_branch_cartridge(
         &self,
         cartridge_bytes: Option<&[u8]>,
         files: &BTreeMap<String, String>,
-    ) -> Result<(Arc<CartridgeSlot>, String, Option<String>), String> {
+    ) -> Result<
+        (
+            Arc<CartridgeSlot>,
+            String,
+            Option<String>,
+            Option<Cartridge>,
+        ),
+        String,
+    > {
         let cfg = &self.compiled().branches;
         if !cfg.allow_candidate_cartridge {
             return Err("per-branch candidate cartridges are disabled in `[branches]`".to_string());
         }
         let branch_ver = self.branches.alloc_candidate_slot_version();
+        let now_ms = self.clock.now_ms();
         let dev_env = self.dev_env.load().as_ref().clone();
-        let (slot, label) = if let Some(raw) = cartridge_bytes {
+        let (slot, label, packed_candidate) = if let Some(raw) = cartridge_bytes {
             let cart = Cartridge::from_bytes(raw)?;
             let orig_ver = cart.manifest.version;
             if files.is_empty() {
@@ -1954,7 +2105,7 @@ impl BeboxEngine {
                     &self.pku,
                     false,
                 )?;
-                (slot, format!("candidate:cartridge-v{orig_ver}"))
+                (slot, format!("candidate:cartridge-v{orig_ver}"), Some(cart))
             } else {
                 let overrides: BTreeMap<String, Vec<u8>> = files
                     .iter()
@@ -1975,7 +2126,12 @@ impl BeboxEngine {
                     &self.pku,
                     false,
                 )?;
-                (slot, format!("candidate:cartridge-v{orig_ver}+patch"))
+                let packed = pack_cartridge(&src, "bebox.toml", branch_ver, now_ms)?;
+                (
+                    slot,
+                    format!("candidate:cartridge-v{orig_ver}+patch"),
+                    Some(packed),
+                )
             }
         } else {
             let overrides: BTreeMap<String, Vec<u8>> = files
@@ -2021,7 +2177,8 @@ impl BeboxEngine {
                 &self.pku,
                 false,
             )?;
-            (slot, format!("candidate:patch-b{branch_ver}"))
+            let packed = pack_cartridge(&src, &cfg_file, branch_ver, now_ms)?;
+            (slot, format!("candidate:patch-b{branch_ver}"), Some(packed))
         };
 
         if !self.startup_admin.allow_dynamic_workers
@@ -2033,7 +2190,7 @@ impl BeboxEngine {
             );
         }
         let sql_ddl = slot.compiled.sql_schema_sql.clone();
-        Ok((slot, label, sql_ddl))
+        Ok((slot, label, sql_ddl, packed_candidate))
     }
 
     /// Creates one or more isolated Ephemeral CoW Branches (`count >= 1`, sharing
@@ -2078,7 +2235,7 @@ impl BeboxEngine {
         };
 
         // Resolve branch CartridgeSlot (candidate bundle/patch, loaded version, parent, or active).
-        let (slot, cartridge_label, candidate_sql_ddl) =
+        let (slot, cartridge_label, candidate_sql_ddl, candidate_cartridge) =
             if req.cartridge_base64.is_some() || !req.files.is_empty() {
                 let raw_bytes = match &req.cartridge_base64 {
                     Some(b64) => Some(decode_base64(b64)?),
@@ -2091,17 +2248,19 @@ impl BeboxEngine {
                     .get(&ver)
                     .cloned()
                     .ok_or_else(|| format!("cartridge version {ver} is not loaded"))?;
-                (s, format!("version:v{ver}"), None)
+                (s, format!("version:v{ver}"), None, None)
             } else if let Some(ref parent) = parent_branch {
                 (
                     parent.cartridge_slot(),
                     parent.cartridge_label.read().unwrap().clone(),
                     None,
+                    parent.candidate_cartridge(),
                 )
             } else {
                 (
                     Arc::clone(&gen_snap.active_slot),
                     format!("active:v{}", gen_snap.active_version),
+                    None,
                     None,
                 )
             };
@@ -2116,6 +2275,7 @@ impl BeboxEngine {
         }
 
         // Capture shared base snapshots ONCE so bulk-forked branches pin one epoch.
+        #[cfg(feature = "state")]
         let shared_state_snap = if parent_branch.is_none() {
             self.state.as_ref().and_then(|s| s.snapshot_for_branch())
         } else {
@@ -2130,6 +2290,7 @@ impl BeboxEngine {
         let mut created = Vec::with_capacity(count);
         let mut summaries = Vec::with_capacity(count);
         for _ in 0..count {
+            #[cfg(feature = "state")]
             let state_branch = if let Some(ref parent) = parent_branch {
                 match &parent.state {
                     Some(m) => Some(Mutex::new(m.lock().unwrap().fork()?)),
@@ -2176,6 +2337,8 @@ impl BeboxEngine {
                 allow_workers: req.allow_workers,
                 cartridge: RwLock::new(Arc::clone(&slot)),
                 cartridge_label: RwLock::new(cartridge_label.clone()),
+                candidate_cartridge: RwLock::new(candidate_cartridge.clone()),
+                #[cfg(feature = "state")]
                 state: state_branch,
                 sql: sql_branch.map(Mutex::new),
                 outbox: Mutex::new(BranchOutbox::default()),
@@ -2205,7 +2368,8 @@ impl BeboxEngine {
             .branches
             .get(branch_id, now_ms)
             .ok_or_else(|| format!("branch `{branch_id}` not found or expired"))?;
-        let (slot, label, sql_ddl) = self.compile_branch_cartridge(cartridge_bytes, files)?;
+        let (slot, label, sql_ddl, candidate_cart) =
+            self.compile_branch_cartridge(cartridge_bytes, files)?;
         #[cfg(feature = "sql")]
         if let Some(ref new_cat) = slot.compiled.sql_catalog
             && let Some(ref cur_cat) = branch.cartridge_slot().compiled.sql_catalog
@@ -2218,7 +2382,7 @@ impl BeboxEngine {
         if let (Some(sql_mtx), Some(ddl)) = (&branch.sql, &sql_ddl) {
             sql_mtx.lock().unwrap().exec_ddl(ddl)?;
         }
-        branch.set_cartridge(slot, label);
+        branch.set_cartridge(slot, label, candidate_cart);
         Ok(branch.summary(false))
     }
 
@@ -2318,6 +2482,7 @@ impl BeboxEngine {
 
     /// Subscribes to live `dimedb` change events (used by reactive `[[stream]]` SSE routes).
     /// Connections stay alive across Cartridge hot-swaps!
+    #[cfg(feature = "state")]
     pub fn subscribe_changes(&self) -> broadcast::Receiver<DynamicChangeEvent> {
         self.change_tx.subscribe()
     }
@@ -2649,6 +2814,7 @@ impl BeboxEngine {
             req_body_hash,
             seq,
             explicit_id,
+            client_ip,
             trusted_peer,
             tls,
             read_set: OnceLock::new(),
@@ -3111,6 +3277,7 @@ fn is_js_or_ts(path: &str) -> bool {
         || path.ends_with(".mts")
 }
 
+#[cfg(feature = "state")]
 fn reconcile_all_mirrors(state: &AppState, sql: &AppSql, mirrors: &[SqlMirrorConfig]) {
     let target_seq = state.published_seq();
     for mirror in mirrors {
@@ -3477,6 +3644,7 @@ impl RequestCapHost {
             .check_overlay_budget(br, &self.engine.branches_config())
     }
 
+    #[cfg(feature = "state")]
     fn apply_branch_mirrors(
         &self,
         br: &BeboxBranch,
@@ -3535,20 +3703,28 @@ impl RequestCapHost {
 
 impl BoxHost for RequestCapHost {
     fn state_get(&self, table: &str, key: &Value) -> Result<Option<Value>, String> {
-        if let Some(ref br) = self.branch {
-            let st = br
+        #[cfg(feature = "state")]
+        {
+            if let Some(ref br) = self.branch {
+                let st = br
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+                return st.lock().unwrap().get_json(table, key);
+            }
+            let state = self
+                .engine
                 .state
                 .as_ref()
                 .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-            return st.lock().unwrap().get_json(table, key);
+            self.read_set.lock().unwrap().record_row(table, key);
+            state.get_json(table, key)
         }
-        let state = self
-            .engine
-            .state
-            .as_ref()
-            .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-        self.read_set.lock().unwrap().record_row(table, key);
-        state.get_json(table, key)
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (table, key);
+            Err("bebox-runtime was built without the `state` feature".to_string())
+        }
     }
 
     fn state_list(
@@ -3557,20 +3733,28 @@ impl BoxHost for RequestCapHost {
         after: Option<&Value>,
         limit: usize,
     ) -> Result<Value, String> {
-        if let Some(ref br) = self.branch {
-            let st = br
+        #[cfg(feature = "state")]
+        {
+            if let Some(ref br) = self.branch {
+                let st = br
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+                return st.lock().unwrap().list_json(table, after, limit);
+            }
+            let state = self
+                .engine
                 .state
                 .as_ref()
                 .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-            return st.lock().unwrap().list_json(table, after, limit);
+            self.read_set.lock().unwrap().record_table_scan(table);
+            state.list_json(table, after, limit)
         }
-        let state = self
-            .engine
-            .state
-            .as_ref()
-            .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-        self.read_set.lock().unwrap().record_table_scan(table);
-        state.list_json(table, after, limit)
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (table, after, limit);
+            Err("bebox-runtime was built without the `state` feature".to_string())
+        }
     }
 
     fn state_find(
@@ -3580,20 +3764,28 @@ impl BoxHost for RequestCapHost {
         value: &Value,
         limit: usize,
     ) -> Result<Value, String> {
-        if let Some(ref br) = self.branch {
-            let st = br
+        #[cfg(feature = "state")]
+        {
+            if let Some(ref br) = self.branch {
+                let st = br
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+                return st.lock().unwrap().find_json(table, index, value, limit);
+            }
+            let state = self
+                .engine
                 .state
                 .as_ref()
                 .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-            return st.lock().unwrap().find_json(table, index, value, limit);
+            self.read_set.lock().unwrap().record_table_scan(table);
+            state.find_json(table, index, value, limit)
         }
-        let state = self
-            .engine
-            .state
-            .as_ref()
-            .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-        self.read_set.lock().unwrap().record_table_scan(table);
-        state.find_json(table, index, value, limit)
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (table, index, value, limit);
+            Err("bebox-runtime was built without the `state` feature".to_string())
+        }
     }
 
     fn state_call(&self, command: &str, request_id: u128, args: &Value) -> Result<Value, String> {
@@ -3601,63 +3793,79 @@ impl BoxHost for RequestCapHost {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not mutate dimedb state".to_string());
         }
-        if let Some(ref br) = self.branch {
-            self.check_branch_budget(br)?;
-            let st = br
+        #[cfg(feature = "state")]
+        {
+            if let Some(ref br) = self.branch {
+                self.check_branch_budget(br)?;
+                let st = br
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+                let now_ms = br.now_ms(self.engine.clock.as_ref());
+                let (res, changes) = st.lock().unwrap().call_json_with_changes(
+                    command,
+                    request_id,
+                    args,
+                    Some(now_ms),
+                )?;
+                self.apply_branch_mirrors(br, &changes)?;
+                self.check_branch_budget(br)?;
+                return Ok(res);
+            }
+            let state = self
+                .engine
                 .state
                 .as_ref()
                 .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-            let now_ms = br.now_ms(self.engine.clock.as_ref());
-            let (res, changes) = st.lock().unwrap().call_json_with_changes(
-                command,
-                request_id,
-                args,
-                Some(now_ms),
-            )?;
-            self.apply_branch_mirrors(br, &changes)?;
-            self.check_branch_budget(br)?;
-            return Ok(res);
-        }
-        let state = self
-            .engine
-            .state
-            .as_ref()
-            .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-        let res = state.call_json(command, request_id, args)?;
-        let committed = res.get("outcome").and_then(Value::as_str) == Some("done");
-        if committed {
-            self.engine
-                .record_state_wal(state.published_seq(), command, request_id, args);
-        }
-        if self.engine.cache.has_tracked_deps()
-            && committed
-            && let Some(obj) = args.as_object()
-        {
-            for table in &state.schema().tables {
-                for val in obj.values() {
-                    if val.is_number() || val.is_string() {
-                        self.engine.cache.invalidate_row(&table.name, val);
+            let res = state.call_json(command, request_id, args)?;
+            let committed = res.get("outcome").and_then(Value::as_str) == Some("done");
+            if committed {
+                self.engine
+                    .record_state_wal(state.published_seq(), command, request_id, args);
+            }
+            if self.engine.cache.has_tracked_deps()
+                && committed
+                && let Some(obj) = args.as_object()
+            {
+                for table in &state.schema().tables {
+                    for val in obj.values() {
+                        if val.is_number() || val.is_string() {
+                            self.engine.cache.invalidate_row(&table.name, val);
+                        }
                     }
                 }
             }
+            Ok(res)
         }
-        Ok(res)
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (command, request_id, args);
+            Err("bebox-runtime was built without the `state` feature".to_string())
+        }
     }
 
     fn state_lookup(&self, request_id: u128) -> Result<Value, String> {
-        if let Some(ref br) = self.branch {
-            let st = br
+        #[cfg(feature = "state")]
+        {
+            if let Some(ref br) = self.branch {
+                let st = br
+                    .state
+                    .as_ref()
+                    .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
+                return st.lock().unwrap().lookup_json(request_id);
+            }
+            let state = self
+                .engine
                 .state
                 .as_ref()
                 .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-            return st.lock().unwrap().lookup_json(request_id);
+            state.lookup_json(request_id)
         }
-        let state = self
-            .engine
-            .state
-            .as_ref()
-            .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
-        state.lookup_json(request_id)
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = request_id;
+            Err("bebox-runtime was built without the `state` feature".to_string())
+        }
     }
 
     fn sql_query(&self, sql: &str, params: &[Value]) -> Result<Value, String> {
@@ -3974,59 +4182,104 @@ impl BoxHost for RequestCapHost {
             self.shadow_blocked_by_state.store(true, Ordering::Release);
             return Err("shadow execution may not invoke multi_commit".to_string());
         }
-        if let Some(ref br) = self.branch {
-            self.check_branch_budget(br)?;
-            let state_mtx = br.state.as_ref().ok_or_else(|| {
-                "multi_commit requires [state] configured in bebox.toml".to_string()
-            })?;
-            let sql_mtx = br.sql.as_ref().ok_or_else(|| {
-                "multi_commit requires [sql] configured in bebox.toml".to_string()
-            })?;
-            let mut tx = sql_mtx.lock().unwrap().begin_tx();
-            let sql_res = tx.query_sql_json(sql_stmt, sql_params)?;
-            let now_ms = br.now_ms(self.engine.clock.as_ref());
-            let (state_res, changes) = state_mtx.lock().unwrap().call_json_with_changes(
-                state_command,
-                request_id,
-                state_args,
-                Some(now_ms),
-            )?;
-            let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
-            if committed {
-                let _ = sql_mtx.lock().unwrap().commit_tx(tx)?;
-                self.apply_branch_mirrors(br, &changes)?;
-                self.check_branch_budget(br)?;
-            }
-            return Ok(json!({
-                "committed": committed,
-                "raft_index": 0,
-                "state": state_res,
-                "sql": if committed { sql_res } else { Value::Null },
-            }));
+        #[cfg(not(feature = "state"))]
+        {
+            let _ = (state_command, request_id, state_args, sql_stmt, sql_params);
+            Err(
+                "multi_commit requires the `state` Cargo feature and `[state]` configured in bebox.toml"
+                    .to_string(),
+            )
         }
-        let state =
-            self.engine.state.as_ref().ok_or_else(|| {
+        #[cfg(feature = "state")]
+        {
+            if let Some(ref br) = self.branch {
+                self.check_branch_budget(br)?;
+                let state_mtx = br.state.as_ref().ok_or_else(|| {
+                    "multi_commit requires [state] configured in bebox.toml".to_string()
+                })?;
+                let sql_mtx = br.sql.as_ref().ok_or_else(|| {
+                    "multi_commit requires [sql] configured in bebox.toml".to_string()
+                })?;
+                let mut tx = sql_mtx.lock().unwrap().begin_tx();
+                let sql_res = tx.query_sql_json(sql_stmt, sql_params)?;
+                let now_ms = br.now_ms(self.engine.clock.as_ref());
+                let (state_res, changes) = state_mtx.lock().unwrap().call_json_with_changes(
+                    state_command,
+                    request_id,
+                    state_args,
+                    Some(now_ms),
+                )?;
+                let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
+                if committed {
+                    let _ = sql_mtx.lock().unwrap().commit_tx(tx)?;
+                    self.apply_branch_mirrors(br, &changes)?;
+                    self.check_branch_budget(br)?;
+                }
+                return Ok(json!({
+                    "committed": committed,
+                    "raft_index": 0,
+                    "state": state_res,
+                    "sql": if committed { sql_res } else { Value::Null },
+                }));
+            }
+            let state = self.engine.state.as_ref().ok_or_else(|| {
                 "multi_commit requires [state] configured in bebox.toml".to_string()
             })?;
-        let app_sql =
-            self.engine.sql.as_ref().ok_or_else(|| {
+            let app_sql = self.engine.sql.as_ref().ok_or_else(|| {
                 "multi_commit requires [sql] configured in bebox.toml".to_string()
             })?;
 
-        let capture_wal = self.engine.backup_wal_capture_enabled();
-        if let Some(rep) = self.engine.sql_replicator() {
-            // Ensure local `[sql]` snapshot reflects latest Raft commits before preparing frame.
-            run_blocking_io(|| rep.read_barrier())?;
+            let capture_wal = self.engine.backup_wal_capture_enabled();
+            if let Some(rep) = self.engine.sql_replicator() {
+                // Ensure local `[sql]` snapshot reflects latest Raft commits before preparing frame.
+                run_blocking_io(|| rep.read_barrier())?;
+                let (sql_res, frame) =
+                    run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
+                let wal_copy = if capture_wal && !frame.is_empty() {
+                    Some(frame.clone())
+                } else {
+                    None
+                };
+                let (raft_index, state_res) = run_blocking_io(|| {
+                    rep.propose_multi_commit(state_command, request_id, state_args, frame)
+                })?;
+                let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
+                if committed {
+                    self.engine.record_state_wal(
+                        state.published_seq(),
+                        state_command,
+                        request_id,
+                        state_args,
+                    );
+                    if let Some(wf) = wal_copy {
+                        self.engine.record_sql_wal(app_sql.published_seq(), wf);
+                    }
+                }
+                if committed
+                    && self.engine.cache.has_tracked_deps()
+                    && let Some(obj) = state_args.as_object()
+                {
+                    for table in &state.schema().tables {
+                        for val in obj.values() {
+                            if val.is_number() || val.is_string() {
+                                self.engine.cache.invalidate_row(&table.name, val);
+                            }
+                        }
+                    }
+                }
+                return Ok(json!({
+                    "committed": committed,
+                    "raft_index": raft_index,
+                    "state": state_res,
+                    "sql": if committed { sql_res } else { Value::Null },
+                }));
+            }
+
+            // Single-node atomic orchestration: validate/prepare `[sql]` frame first, execute `[state]`
+            // command, and apply `[sql]` frame only if `[state]` accepted the command.
             let (sql_res, frame) =
                 run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
-            let wal_copy = if capture_wal && !frame.is_empty() {
-                Some(frame.clone())
-            } else {
-                None
-            };
-            let (raft_index, state_res) = run_blocking_io(|| {
-                rep.propose_multi_commit(state_command, request_id, state_args, frame)
-            })?;
+            let state_res = state.call_json(state_command, request_id, state_args)?;
             let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
             if committed {
                 self.engine.record_state_wal(
@@ -4035,66 +4288,31 @@ impl BoxHost for RequestCapHost {
                     request_id,
                     state_args,
                 );
-                if let Some(wf) = wal_copy {
-                    self.engine.record_sql_wal(app_sql.published_seq(), wf);
+                if !frame.is_empty() {
+                    let seq = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
+                    if capture_wal {
+                        self.engine.record_sql_wal(seq, frame);
+                    }
                 }
-            }
-            if committed
-                && self.engine.cache.has_tracked_deps()
-                && let Some(obj) = state_args.as_object()
-            {
-                for table in &state.schema().tables {
-                    for val in obj.values() {
-                        if val.is_number() || val.is_string() {
-                            self.engine.cache.invalidate_row(&table.name, val);
+                if self.engine.cache.has_tracked_deps()
+                    && let Some(obj) = state_args.as_object()
+                {
+                    for table in &state.schema().tables {
+                        for val in obj.values() {
+                            if val.is_number() || val.is_string() {
+                                self.engine.cache.invalidate_row(&table.name, val);
+                            }
                         }
                     }
                 }
             }
-            return Ok(json!({
+            Ok(json!({
                 "committed": committed,
-                "raft_index": raft_index,
+                "raft_index": 0,
                 "state": state_res,
                 "sql": if committed { sql_res } else { Value::Null },
-            }));
+            }))
         }
-
-        // Single-node atomic orchestration: validate/prepare `[sql]` frame first, execute `[state]`
-        // command, and apply `[sql]` frame only if `[state]` accepted the command.
-        let (sql_res, frame) = run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
-        let state_res = state.call_json(state_command, request_id, state_args)?;
-        let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
-        if committed {
-            self.engine.record_state_wal(
-                state.published_seq(),
-                state_command,
-                request_id,
-                state_args,
-            );
-            if !frame.is_empty() {
-                let seq = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
-                if capture_wal {
-                    self.engine.record_sql_wal(seq, frame);
-                }
-            }
-            if self.engine.cache.has_tracked_deps()
-                && let Some(obj) = state_args.as_object()
-            {
-                for table in &state.schema().tables {
-                    for val in obj.values() {
-                        if val.is_number() || val.is_string() {
-                            self.engine.cache.invalidate_row(&table.name, val);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(json!({
-            "committed": committed,
-            "raft_index": 0,
-            "state": state_res,
-            "sql": if committed { sql_res } else { Value::Null },
-        }))
     }
 
     fn fetch(&self, req: OutboundRequest) -> Result<OutboundResponse, String> {
@@ -4627,6 +4845,7 @@ struct RequestHost {
     req_body_hash: Vec<u8>,
     seq: u64,
     explicit_id: Option<String>,
+    client_ip: IpAddr,
     trusted_peer: bool,
     tls: bool,
     read_set: OnceLock<Arc<Mutex<ReadSet>>>,
@@ -4649,6 +4868,7 @@ impl RequestHost {
     #[inline]
     fn ensure_read_set(&self) -> Arc<Mutex<ReadSet>> {
         Arc::clone(self.read_set.get_or_init(|| {
+            #[cfg(feature = "state")]
             if let Some(ref state) = self.engine.state {
                 self.read_seq
                     .store(state.published_seq(), Ordering::Release);
@@ -4665,6 +4885,499 @@ impl RequestHost {
     fn ensure_logs(&self) -> Arc<Mutex<Vec<(String, String)>>> {
         Arc::clone(self.logs.get_or_init(|| Arc::new(Mutex::new(Vec::new()))))
     }
+
+    fn handle_branch_mcp_tool<'a>(
+        &'a self,
+        export: &'a str,
+        request_id: String,
+        args: Value,
+    ) -> Pin<Box<dyn Future<Output = Reply<Bytes>> + Send + 'a>> {
+        Box::pin(async move {
+            let json_reply = |status: u16, body: Value| -> Reply<Bytes> {
+                let mut resp = unsworn_proto::Response::new(request_id.clone(), status);
+                resp.json = Some(ProtoJson::Value(body));
+                Reply::Response {
+                    response: resp,
+                    body: Body::Empty,
+                }
+            };
+
+            let cfg = &self.slot.compiled.branches;
+            if !cfg.enabled || !cfg.mcp.enabled {
+                return json_reply(
+                    403,
+                    json!({ "error": "MCP branch tools are disabled (`[branches.mcp].enabled = false`)" }),
+                );
+            }
+            if self.branch.is_some() {
+                return json_reply(
+                    400,
+                    json!({ "error": "branch lifecycle MCP tools cannot be invoked recursively inside an active branch call" }),
+                );
+            }
+
+            let resolve_branch = |args: &Value| -> Result<Arc<BeboxBranch>, (u16, String)> {
+                let bid = args
+                    .get("branch_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (400, "missing required string `branch_id`".to_string()))?;
+                let tok = args
+                    .get("branch_token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (400, "missing required string `branch_token`".to_string()))?;
+                let now_ms = self.engine.clock.now_ms();
+                let br = self
+                    .engine
+                    .branches
+                    .get(bid, now_ms)
+                    .ok_or_else(|| (404, format!("branch `{bid}` not found or expired")))?;
+                if !br.verify_token(tok) {
+                    return Err((401, "invalid `branch_token`".to_string()));
+                }
+                Ok(br)
+            };
+
+            match export {
+                "create" => {
+                    let mut req: CreateBranchRequest = if args.is_null() {
+                        CreateBranchRequest {
+                            count: 1,
+                            ..Default::default()
+                        }
+                    } else {
+                        match serde_json::from_value(args) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                return json_reply(
+                                    400,
+                                    json!({ "error": format!("invalid branch_create arguments: {e}") }),
+                                );
+                            }
+                        }
+                    };
+                    if !cfg.mcp.allow_cartridge
+                        && (req.cartridge_base64.is_some() || !req.files.is_empty())
+                    {
+                        return json_reply(
+                            403,
+                            json!({
+                                "error": "attaching candidate Cartridges over MCP requires `[branches.mcp].allow_cartridge = true`"
+                            }),
+                        );
+                    }
+                    // Never allow MCP callers to opt into Tier 3 subprocess workers on a branch.
+                    req.allow_workers = false;
+                    let eng = Arc::clone(&self.engine);
+                    match run_blocking_io(move || eng.create_branches(req)) {
+                        Ok(branches) if branches.len() == 1 => json_reply(
+                            200,
+                            json!({
+                                "branch": branches[0],
+                                "branches": branches,
+                            }),
+                        ),
+                        Ok(branches) => json_reply(
+                            200,
+                            json!({
+                                "count": branches.len(),
+                                "branches": branches,
+                            }),
+                        ),
+                        Err(e) => json_reply(400, json!({ "error": e })),
+                    }
+                }
+                "diff" => {
+                    let br = match resolve_branch(&args) {
+                        Ok(b) => b,
+                        Err((st, e)) => return json_reply(st, json!({ "error": e })),
+                    };
+                    match br.diff_json() {
+                        Ok(diff) => json_reply(200, diff),
+                        Err(e) => json_reply(500, json!({ "error": e })),
+                    }
+                }
+                "rm" => {
+                    let br = match resolve_branch(&args) {
+                        Ok(b) => b,
+                        Err((st, e)) => return json_reply(st, json!({ "error": e })),
+                    };
+                    let _ = self.engine.branches.remove(&br.id);
+                    json_reply(200, json!({ "deleted": br.id }))
+                }
+                "cartridge" => {
+                    if !cfg.mcp.allow_cartridge {
+                        return json_reply(
+                            403,
+                            json!({
+                                "error": "`branch_cartridge` requires `[branches.mcp].allow_cartridge = true`"
+                            }),
+                        );
+                    }
+                    let br = match resolve_branch(&args) {
+                        Ok(b) => b,
+                        Err((st, e)) => return json_reply(st, json!({ "error": e })),
+                    };
+                    let cart_bytes = match args.get("cartridge_base64").and_then(Value::as_str) {
+                        Some(b64) => match decode_base64(b64) {
+                            Ok(b) => Some(b),
+                            Err(e) => return json_reply(400, json!({ "error": e })),
+                        },
+                        None => None,
+                    };
+                    let files: BTreeMap<String, String> = match args.get("files") {
+                        Some(v) if !v.is_null() => match serde_json::from_value(v.clone()) {
+                            Ok(m) => m,
+                            Err(e) => {
+                                return json_reply(
+                                    400,
+                                    json!({ "error": format!("invalid `files` map: {e}") }),
+                                );
+                            }
+                        },
+                        _ => BTreeMap::new(),
+                    };
+                    if cart_bytes.is_none() && files.is_empty() {
+                        return json_reply(
+                            400,
+                            json!({ "error": "specify `cartridge_base64` and/or `files`" }),
+                        );
+                    }
+                    let allow_breaking = args
+                        .get("allow_breaking_ddl")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let eng = Arc::clone(&self.engine);
+                    let bid = br.id.clone();
+                    match run_blocking_io(move || {
+                        eng.update_branch_cartridge(
+                            &bid,
+                            cart_bytes.as_deref(),
+                            &files,
+                            allow_breaking,
+                        )
+                    }) {
+                        Ok(summary) => json_reply(200, json!(summary)),
+                        Err(e) => json_reply(400, json!({ "error": e })),
+                    }
+                }
+                "call" => {
+                    let br = match resolve_branch(&args) {
+                        Ok(b) => b,
+                        Err((st, e)) => return json_reply(st, json!({ "error": e })),
+                    };
+                    let has_single = args.get("tool").is_some_and(|v| !v.is_null());
+                    let has_batch = args.get("calls").is_some_and(|v| !v.is_null());
+                    if has_single && has_batch {
+                        return json_reply(
+                            400,
+                            json!({ "error": "specify either `tool` (single call) or `calls` (batch), not both" }),
+                        );
+                    }
+                    if !has_single && !has_batch {
+                        return json_reply(
+                            400,
+                            json!({ "error": "missing `tool` (single call) or `calls` (batched calls)" }),
+                        );
+                    }
+
+                    let mut calls: Vec<(String, Value)> = Vec::new();
+                    if has_batch {
+                        let Some(arr) = args.get("calls").and_then(Value::as_array) else {
+                            return json_reply(400, json!({ "error": "`calls` must be an array" }));
+                        };
+                        if arr.is_empty() {
+                            return json_reply(
+                                400,
+                                json!({ "error": "`calls` must contain at least one tool call" }),
+                            );
+                        }
+                        let max_batch = cfg.mcp.max_batch_calls.max(1);
+                        if arr.len() > max_batch {
+                            return json_reply(
+                                400,
+                                json!({
+                                    "error": format!(
+                                        "batch size ({}) exceeds `[branches.mcp].max_batch_calls` ({max_batch})",
+                                        arr.len()
+                                    )
+                                }),
+                            );
+                        }
+                        for (idx, item) in arr.iter().enumerate() {
+                            let Some(tool_name) = item
+                                .get("tool")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                return json_reply(
+                                    400,
+                                    json!({ "error": format!("`calls[{idx}].tool` must be a non-empty string") }),
+                                );
+                            };
+                            if is_builtin_branch_mcp_tool(tool_name) {
+                                return json_reply(
+                                    400,
+                                    json!({ "error": format!("cannot invoke branch meta-tool `{tool_name}` inside `branch_call`") }),
+                                );
+                            }
+                            let tool_args = match item.get("arguments") {
+                                Some(Value::Object(_)) => item.get("arguments").unwrap().clone(),
+                                Some(Value::Null) | None => json!({}),
+                                Some(_) => {
+                                    return json_reply(
+                                        400,
+                                        json!({ "error": format!("`calls[{idx}].arguments` must be a JSON object") }),
+                                    );
+                                }
+                            };
+                            calls.push((tool_name.to_string(), tool_args));
+                        }
+                    } else {
+                        let Some(tool_name) = args
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return json_reply(
+                                400,
+                                json!({ "error": "`tool` must be a non-empty string" }),
+                            );
+                        };
+                        if is_builtin_branch_mcp_tool(tool_name) {
+                            return json_reply(
+                                400,
+                                json!({ "error": format!("cannot invoke branch meta-tool `{tool_name}` inside `branch_call`") }),
+                            );
+                        }
+                        let tool_args = match args.get("arguments") {
+                            Some(Value::Object(_)) => args.get("arguments").unwrap().clone(),
+                            Some(Value::Null) | None => json!({}),
+                            Some(_) => {
+                                return json_reply(
+                                    400,
+                                    json!({ "error": "`arguments` must be a JSON object" }),
+                                );
+                            }
+                        };
+                        calls.push((tool_name.to_string(), tool_args));
+                    }
+
+                    let stop_on_error = args
+                        .get("stop_on_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let branch_slot = br.cartridge_slot();
+                    let mcp_ep = branch_slot.compiled.unsworn_project.mcp.as_ref();
+                    let mcp_path = mcp_ep
+                        .map(|m| m.path.clone())
+                        .unwrap_or_else(|| "/mcp".to_string());
+                    let proto_ver = self
+                        .raw_headers
+                        .get("mcp-protocol-version")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("2026-07-28");
+
+                    let mut results = Vec::with_capacity(calls.len());
+                    let mut succeeded = 0usize;
+                    let mut failed = 0usize;
+                    let mut stopped_early = false;
+
+                    for (idx, (tool_name, tool_args)) in calls.iter().enumerate() {
+                        let rpc_body = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": idx + 1,
+                            "method": "tools/call",
+                            "params": {
+                                "name": tool_name,
+                                "arguments": tool_args,
+                                "_meta": {
+                                    "io.modelcontextprotocol/protocolVersion": proto_ver,
+                                    "io.modelcontextprotocol/clientCapabilities": {},
+                                    "io.modelcontextprotocol/clientInfo": {
+                                        "name": "bebox-branch-call",
+                                        "version": crate::BEBOX_VERSION,
+                                    }
+                                }
+                            }
+                        }))
+                        .unwrap_or_default();
+
+                        let mut builder = http::Request::builder()
+                            .method(http::Method::POST)
+                            .uri(&mcp_path);
+                        for (name, val) in &self.raw_headers {
+                            let k = name.as_str();
+                            if matches!(
+                                k,
+                                "host"
+                                    | "content-length"
+                                    | "content-type"
+                                    | "accept"
+                                    | "transfer-encoding"
+                                    | "connection"
+                            ) || k.starts_with("mcp-")
+                                || k.starts_with("x-bebox-branch")
+                            {
+                                continue;
+                            }
+                            builder = builder.header(name, val);
+                        }
+                        builder = builder
+                            .header("content-type", "application/json")
+                            .header("accept", "application/json, text/event-stream")
+                            .header("mcp-protocol-version", proto_ver)
+                            .header("mcp-method", "tools/call")
+                            .header("mcp-name", tool_name.as_str());
+
+                        if let Some(ep) = mcp_ep
+                            && let Some(tool_def) = ep.tools.iter().find(|t| t.name == *tool_name)
+                        {
+                            for ph in &tool_def.param_headers {
+                                if let Some(s) = json_path_scalar(tool_args, &ph.path) {
+                                    builder = builder.header(ph.header.as_str(), s);
+                                }
+                            }
+                        }
+
+                        let inner_req = match builder.body(Bytes::from(rpc_body)) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                failed += 1;
+                                results.push(json!({
+                                "index": idx,
+                                "tool": tool_name,
+                                "status": 500,
+                                "is_error": true,
+                                "result": { "error": format!("failed to build inner MCP request: {e}") },
+                            }));
+                                if has_batch && stop_on_error {
+                                    stopped_early = idx + 1 < calls.len();
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+
+                        let fut: Pin<Box<dyn Future<Output = HandledResponse> + Send + '_>> =
+                            Box::pin(self.engine.handle_request_on_branch(
+                                Arc::clone(&br),
+                                inner_req,
+                                self.client_ip,
+                                self.tls,
+                            ));
+                        let handled = fut.await;
+                        let status_code = handled.status.as_u16();
+                        let (is_error, payload) = extract_mcp_tool_call_result(&handled);
+                        if is_error {
+                            failed += 1;
+                        } else {
+                            succeeded += 1;
+                        }
+                        results.push(json!({
+                            "index": idx,
+                            "tool": tool_name,
+                            "status": status_code,
+                            "is_error": is_error,
+                            "result": payload,
+                        }));
+                        if has_batch && is_error && stop_on_error {
+                            stopped_early = idx + 1 < calls.len();
+                            break;
+                        }
+                    }
+
+                    if has_batch {
+                        json_reply(
+                            200,
+                            json!({
+                                "branch_id": br.id,
+                                "count": calls.len(),
+                                "executed": results.len(),
+                                "succeeded": succeeded,
+                                "failed": failed,
+                                "stopped_early": stopped_early,
+                                "results": results,
+                            }),
+                        )
+                    } else {
+                        let item = results.into_iter().next().unwrap_or_else(|| json!({}));
+                        json_reply(
+                            200,
+                            json!({
+                                "branch_id": br.id,
+                                "tool": item.get("tool").cloned().unwrap_or(Value::Null),
+                                "status": item.get("status").cloned().unwrap_or(json!(500)),
+                                "is_error": item.get("is_error").cloned().unwrap_or(json!(true)),
+                                "result": item.get("result").cloned().unwrap_or(Value::Null),
+                            }),
+                        )
+                    }
+                }
+                other => json_reply(
+                    404,
+                    json!({ "error": format!("unknown branch MCP action `{other}`") }),
+                ),
+            }
+        })
+    }
+}
+
+fn is_builtin_branch_mcp_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "branch_create" | "branch_call" | "branch_diff" | "branch_rm" | "branch_cartridge"
+    )
+}
+
+fn json_path_scalar(root: &Value, path: &[String]) -> Option<String> {
+    let mut cur = root;
+    for seg in path {
+        cur = cur.get(seg)?;
+    }
+    match cur {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_mcp_tool_call_result(handled: &HandledResponse) -> (bool, Value) {
+    let parsed: Value = match serde_json::from_slice(&handled.body) {
+        Ok(v) => v,
+        Err(_) => {
+            let text = String::from_utf8_lossy(&handled.body).to_string();
+            return (!handled.status.is_success(), json!({ "text": text }));
+        }
+    };
+    if let Some(err) = parsed.get("error") {
+        return (true, err.clone());
+    }
+    if let Some(res) = parsed.get("result") {
+        let is_err = !handled.status.is_success()
+            || res.get("isError").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(sc) = res.get("structuredContent") {
+            return (is_err, sc.clone());
+        }
+        if let Some(content) = res.get("content").and_then(Value::as_array)
+            && content.len() == 1
+            && content[0].get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = content[0].get("text").and_then(Value::as_str)
+        {
+            if let Ok(inner_json) = serde_json::from_str::<Value>(text) {
+                return (is_err, inner_json);
+            }
+            return (is_err, Value::String(text.to_string()));
+        }
+        return (is_err, res.clone());
+    }
+    (!handled.status.is_success(), parsed)
 }
 
 impl PipelineHost for RequestHost {
@@ -4825,6 +5538,15 @@ impl PipelineHost for RequestHost {
                 }
             }
         };
+
+        // Virtual opt-in MCP-native Ephemeral CoW Branch tools (`[branches.mcp].enabled = true`).
+        // `unsworn` has already enforced `[mcp]` + per-tool auth/scopes, Origin/IP checks,
+        // rate limits, and JSON Schema validation on `body_val`.
+        if handler.file == "__bebox_branch.__br" {
+            return Ok(self
+                .handle_branch_mcp_tool(handler.name.as_deref().unwrap_or(""), request.id, body_val)
+                .await);
+        }
 
         let is_main_handler = request.phase == unsworn_proto::Phase::Handle;
         let is_mutating = matches!(request.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");

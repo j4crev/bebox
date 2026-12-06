@@ -7,13 +7,14 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "sql"]
+default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "sql", "state"]
 js = ["dep:rquickjs"]
 ts-compiler = ["js", "dep:oxc"]
 wasm = ["dep:wasmtime"]
 wasm-jit = ["wasm", "wasmtime/cranelift"]
-cluster = ["dep:dimedb-consensus", "bebox-core/cluster", "dimedb-wasm/consensus"]
+cluster = ["dep:dimedb-consensus", "bebox-core/cluster", "dimedb-wasm?/consensus"]
 sql = ["dep:rodedb", "bebox-core/sql"]
+state = ["dep:dimedb-wasm", "bebox-core/state"]
 tls = [
     "dep:tokio-rustls",
     "dep:rcgen",
@@ -29,7 +30,7 @@ bebox-core = { path = "../bebox-core", default-features = false }
 bytes = { workspace = true }
 dimedb = { workspace = true }
 dimedb-consensus = { workspace = true, optional = true }
-dimedb-wasm = { workspace = true }
+dimedb-wasm = { workspace = true, optional = true }
 futures-core = "0.3"
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }

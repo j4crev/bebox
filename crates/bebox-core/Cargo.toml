@@ -7,15 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["cluster", "sql"]
+default = ["cluster", "sql", "state"]
 cluster = ["dep:dimedb-consensus"]
 sql = ["dep:rodedb"]
+state = ["dep:dimedb-wasm"]
 
 [dependencies]
 bebox-abi = { workspace = true }
 dimedb = { workspace = true }
 dimedb-consensus = { workspace = true, optional = true }
-dimedb-wasm = { workspace = true }
+dimedb-wasm = { workspace = true, optional = true }
 rodedb = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

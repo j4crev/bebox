@@ -159,13 +159,81 @@ bebox branch create --url http://127.0.0.1:8080 \
 # Or attach a pre-packed .cartridge bundle
 bebox branch create --url http://127.0.0.1:8080 --cartridge ./candidate.cartridge
 
-# List, inspect, diff, hot-swap code, shift virtual clock, and delete
+# List, inspect, diff, hot-swap code, promote candidate Cartridge, shift virtual clock, and delete
 bebox branch ls --url http://127.0.0.1:8080
 bebox branch inspect $BRANCH_ID --url http://127.0.0.1:8080
 bebox branch diff $BRANCH_ID --url http://127.0.0.1:8080
 bebox branch cartridge $BRANCH_ID --file handlers/wallet.ts=./handlers/wallet.ts --url http://127.0.0.1:8080
+bebox branch promote $BRANCH_ID --shadow --url http://127.0.0.1:8080
+bebox branch promote $BRANCH_ID --delete-branch --url http://127.0.0.1:8080
 bebox branch advance-clock $BRANCH_ID 60000 --url http://127.0.0.1:8080
 bebox branch rm $BRANCH_ID --url http://127.0.0.1:8080
+```
+
+---
+
+## Promoting a Verified Candidate Cartridge
+
+Once a per-branch candidate Cartridge (attached at branch creation or via `POST /_bebox/branches/{id}/cartridge`) passes verification, promote it directly to production or live shadow via `POST /_bebox/branches/{id}/promote` (or `bebox branch promote <id>`):
+
+```bash
+# Stage and enable as live shadow traffic first (active version stays unchanged)
+curl -X POST http://127.0.0.1:8080/_bebox/branches/$BRANCH_ID/promote \
+  -H "Authorization: Bearer $BEBOX_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "target": "shadow" }'
+
+# Or activate live immediately and clean up the ephemeral branch
+curl -X POST http://127.0.0.1:8080/_bebox/branches/$BRANCH_ID/promote \
+  -H "Authorization: Bearer $BEBOX_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "target": "live", "allow_looser": false, "delete_branch": true }'
+```
+
+Promotion deploys **code and schema only** (`CartridgeOp::Deploy` or `CartridgeOp::Stage` + `CartridgeOp::SetShadow`), runs the exact same `unsworn` policy diff and SQL schema safety checks as `/_bebox/deploy`, replicates via Raft when clustered, and **never** merges the branch's isolated data overlay into production.
+
+---
+
+## Opt-in MCP-Native Branch Tools (`[branches.mcp]`)
+
+When `[mcp]` is enabled in `bebox.toml`, you can opt into exposing ephemeral CoW branch lifecycle tools directly on `/mcp` so AI agents can fork, run isolated tool passes, diff, and tear down sandboxes autonomously:
+
+```toml
+[branches]
+enabled = true
+
+[branches.mcp]
+enabled         = true
+auth            = { scheme = "oauth", scopes = ["branches:write"] } # optional per-tool override
+allow_cartridge = false   # keep false unless agents should test code/schema patches over MCP
+max_batch_calls = 64      # max sequential calls per batched `branch_call`
+```
+
+Synthesized MCP tools (discovered via `tools/list` when permitted by caller scopes):
+
+| Tool | Description |
+| :--- | :--- |
+| `branch_create` | Fork 1 or `count` isolated CoW branches (`from_branch`, `ttl_secs`, `outbound`, `mocks`; plus `cartridge_base64`/`files` when `allow_cartridge = true`). |
+| `branch_call` | Invoke either a single inner MCP tool (`{ branch_id, branch_token, tool, arguments }`) **or** an ordered sequential batch (`{ branch_id, branch_token, calls: [{ tool, arguments }, ...], stop_on_error?: bool }`) inside the branch in one round-trip. Caller auth headers and inner tool scopes are preserved on every call. |
+| `branch_diff` | Return the structured `[state]`, `[sql]`, and outbox diff for the branch (`read_only = true`). |
+| `branch_rm` | Destroy the branch immediately and release its snapshot pins (`destructive = true`). |
+| `branch_cartridge` | *(Only when `allow_cartridge = true`)* Hot-swap a candidate `.cartridge` or `files` override onto the branch. |
+
+### Batched `branch_call` Example
+
+Multi-step agent passes (such as running 13 `learn` + 5 `codify` + 2 `recall` calls to test a workflow against live data) execute sequentially inside one isolated branch in a single LLM tool-call round-trip:
+
+```json
+{
+  "branch_id": "br_01...",
+  "branch_token": "bbx_br_...",
+  "stop_on_error": false,
+  "calls": [
+    { "tool": "learn", "arguments": { "id": 1, "topic": "retro", "fact": "..." } },
+    { "tool": "codify", "arguments": { "id": 1, "name": "rule_1", "body": "..." } },
+    { "tool": "recall", "arguments": {} }
+  ]
+}
 ```
 
 > **Note:** Offline PITR backup materialization (`bebox branch <name> --to <timestamp>`) continues to work unchanged for restoring S3/R2 snapshots into `.bebox/branches/<name>`.

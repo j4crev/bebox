@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use unsworn_core::project::Action;
 
 use crate::config::{ProjectSource, compile_project_symbolic, pack_cartridge};
+#[cfg(feature = "state")]
 use crate::tier0::{can_fuse_tier0, generate_tier0_state_module};
 #[cfg(feature = "sql")]
 use crate::tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};
@@ -170,6 +171,9 @@ pub fn generate_native_crate(
     if compiled.sql_config.is_some() {
         enabled_features.push("sql".to_string());
     }
+    if compiled.state_config.is_some() {
+        enabled_features.push("state".to_string());
+    }
 
     // Prepare output directories.
     let src_dir = build_dir.join("src");
@@ -239,19 +243,26 @@ pub fn generate_native_crate(
     if compiled.sql_config.is_some() {
         core_features.push("\"sql\"");
     }
+    if compiled.state_config.is_some() {
+        core_features.push("\"state\"");
+    }
     let core_feature_list = core_features.join(", ");
 
     // Tier 0 fusion: when `[state]` uses declarative rules/presets, compile the schema
     // straight into native Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>`.
-    let mut tier0_fused = false;
-    if let Some(ref schema) = compiled.state_schema
+    #[cfg(feature = "state")]
+    let tier0_fused = if let Some(ref schema) = compiled.state_schema
         && can_fuse_tier0(schema)
     {
         let tier0_src = generate_tier0_state_module(schema)?;
         std::fs::write(src_dir.join("tier0_state.rs"), tier0_src)
             .map_err(|e| format!("failed to write tier0_state.rs: {e}"))?;
-        tier0_fused = true;
-    }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "state"))]
+    let tier0_fused = false;
 
     // Tier 0 static SQL fusion: when `[sql.queries]` is declared, synthesize strongly typed
     // row structs and parameter-typed query wrappers straight from `rodedb::QueryCodegenSpec`.
@@ -535,4 +546,67 @@ fn is_valid_rust_ident(s: &str) -> bool {
     };
     (first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MemorySource;
+
+    #[test]
+    fn sql_only_native_build_omits_state_feature() {
+        let toml = r#"
+[app]
+name = "sql-only-app"
+version = 1
+
+[sql]
+dir = "data/sql"
+schema = "schema.sql"
+
+[[route]]
+path = "/ping"
+method = "GET"
+handler = "handlers/ping.js#ping"
+"#;
+        let src = MemorySource::default()
+            .with_text("bebox.toml", toml)
+            .with_text("schema.sql", "CREATE TABLE items (id INTEGER PRIMARY KEY);")
+            .with_text(
+                "handlers/ping.js",
+                "export function ping() { return { status: 200, json: { ok: true } }; }",
+            );
+
+        let out_dir =
+            std::env::temp_dir().join(format!("bebox-boxc-sql-only-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let ws_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        let res = generate_native_crate(
+            &src,
+            "bebox.toml",
+            &out_dir,
+            ws_root,
+            BuildOptimizers::default(),
+        )
+        .expect("generate_native_crate");
+        assert!(
+            !res.enabled_features.iter().any(|f| f == "state"),
+            "SQL-only project should not enable `state` feature: {:?}",
+            res.enabled_features
+        );
+        assert!(
+            res.enabled_features.iter().any(|f| f == "sql"),
+            "SQL-only project should enable `sql` feature: {:?}",
+            res.enabled_features
+        );
+        let cargo_toml = std::fs::read_to_string(res.crate_dir.join("Cargo.toml")).unwrap();
+        assert!(!cargo_toml.contains("\"state\""));
+        assert!(!cargo_toml.contains("dimedb-wasm"));
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
 }

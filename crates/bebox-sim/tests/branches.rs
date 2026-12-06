@@ -1018,3 +1018,779 @@ async fn live_http_server_branches_admin_api_auth_and_routing() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 5. Branch Candidate Cartridge Promotion (`POST /_bebox/branches/{id}/promote`):
+///    - Rejects promoting a branch with no candidate Cartridge (`400`).
+///    - Promotes a verified candidate Cartridge to `"shadow"` (staged + shadow enabled,
+///      active stays v1), then to `"live"` with `delete_branch: true`.
+///    - Verifies production immediately executes the promoted code while production data
+///      is NEVER modified by the branch's CoW data overlay!
+#[tokio::test]
+async fn live_http_branch_candidate_cartridge_promotion_shadow_and_live() {
+    let dir = std::env::temp_dir().join(format!(
+        "bebox-branches-promote-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("handlers")).unwrap();
+    std::fs::write(dir.join("bebox.toml"), BASE_TOML).unwrap();
+    std::fs::write(dir.join("schema.sql"), BASE_SCHEMA_SQL).unwrap();
+    std::fs::write(dir.join("handlers/shop.ts"), BASE_HANDLER_TS).unwrap();
+
+    let src = bebox_core::config::FsSource::new(&dir);
+    let engine = BeboxEngine::start_with_dirs(
+        &src,
+        "bebox.toml",
+        None::<dimedb::disk::FileDir>,
+        None::<dimedb::disk::FileDir>,
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemRng::new()),
+        Arc::new(bebox_runtime::outbound::HyperOutbound::new(
+            tokio::runtime::Handle::current(),
+        )),
+        false,
+    )
+    .expect("start BeboxEngine");
+
+    let probe = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let eng_srv = Arc::clone(&engine);
+    let srv_client = build_https_client(&[], false).unwrap();
+    let listen_str = addr.to_string();
+    let srv = tokio::spawn(async move {
+        let _ = serve_engine(eng_srv, srv_client, None, Some(listen_str)).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let client = build_https_client(&[], false).unwrap();
+    let base = format!("http://{addr}");
+    let admin_hdr = || vec![("authorization", "Bearer admin-secret-token".to_string())];
+
+    let send = |method: http::Method,
+                uri: String,
+                hdrs: Vec<(&'static str, String)>,
+                body: Option<Value>| {
+        let client = client.clone();
+        async move {
+            let mut b = http::Request::builder().method(method).uri(uri);
+            for (k, v) in hdrs {
+                b = b.header(k, v);
+            }
+            let raw = match body {
+                Some(v) => {
+                    b = b.header("content-type", "application/json");
+                    Bytes::from(serde_json::to_vec(&v).unwrap())
+                }
+                None => Bytes::new(),
+            };
+            let resp = client
+                .request(b.body(Full::new(raw)).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, parse_json(&bytes))
+        }
+    };
+
+    // Seed prod accounts.
+    let (st, _) = send(
+        http::Method::POST,
+        format!("{base}/seed"),
+        vec![],
+        Some(json!({ "id": 1, "balance": 500 })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = send(
+        http::Method::POST,
+        format!("{base}/seed"),
+        vec![],
+        Some(json!({ "id": 2, "balance": 100 })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 1. Plain branch (no candidate cartridge) cannot be promoted -> 400.
+    let (st, plain_br) = send(
+        http::Method::POST,
+        format!("{base}/_bebox/branches"),
+        admin_hdr(),
+        Some(json!({ "ttl_secs": 120 })),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let plain_id = plain_br["branch"]["id"].as_str().unwrap().to_string();
+    assert_eq!(plain_br["branch"]["has_candidate_cartridge"], false);
+
+    let (st, err_j) = send(
+        http::Method::POST,
+        format!("{base}/_bebox/branches/{plain_id}/promote"),
+        admin_hdr(),
+        Some(json!({ "target": "live" })),
+    )
+    .await;
+    assert_eq!(st, 400);
+    assert!(
+        err_j["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not have a candidate Cartridge")
+    );
+
+    // 2. Attach candidate Cartridge patch to the branch and mutate data inside the branch.
+    let patched_ts = BASE_HANDLER_TS.replace("version: \"v1\"", "version: \"v2-promoted\"");
+    let (st, updated_br) = send(
+        http::Method::POST,
+        format!("{base}/_bebox/branches/{plain_id}/cartridge"),
+        admin_hdr(),
+        Some(json!({ "files": { "handlers/shop.ts": patched_ts } })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(updated_br["has_candidate_cartridge"], true);
+
+    let br_tok = plain_br["branch"]["token"].as_str().unwrap().to_string();
+    let (st, buy_j) = send(
+        http::Method::POST,
+        format!("{base}/buy"),
+        vec![
+            ("x-bebox-branch", plain_id.clone()),
+            ("x-bebox-branch-token", br_tok.clone()),
+            ("x-api-key", "user-key".into()),
+        ],
+        Some(json!({ "order_id": 91, "from": 1, "to": 2, "amount": 200, "req_id": 9100 })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(buy_j["multi"]["committed"], true);
+
+    let (st, br_acc) = send(
+        http::Method::GET,
+        format!("{base}/account/1"),
+        vec![
+            ("x-bebox-branch", plain_id.clone()),
+            ("x-bebox-branch-token", br_tok.clone()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(br_acc["version"], "v2-promoted");
+    assert_eq!(br_acc["account"]["balance"], 300);
+
+    // 3. Promote candidate Cartridge to `"shadow"` first -> active stays v1, shadow becomes v2.
+    let (st, shadow_res) = send(
+        http::Method::POST,
+        format!("{base}/_bebox/branches/{plain_id}/promote"),
+        admin_hdr(),
+        Some(json!({ "target": "shadow" })),
+    )
+    .await;
+    assert_eq!(st, 200, "shadow promote failed: {shadow_res}");
+    assert_eq!(shadow_res["promoted"], true);
+    assert_eq!(shadow_res["target"], "shadow");
+    assert_eq!(shadow_res["active_version"], 1);
+    assert_eq!(shadow_res["shadow_version"], shadow_res["version"]);
+    assert_eq!(shadow_res["deleted_branch"], false);
+
+    // Prod still returns v1 while shadow is staged.
+    let (st, prod_acc) = send(http::Method::GET, format!("{base}/account/1"), vec![], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(prod_acc["version"], "v1");
+    assert_eq!(prod_acc["account"]["balance"], 500);
+
+    // 4. Promote candidate Cartridge to `"live"` with `delete_branch: true`.
+    let (st, live_res) = send(
+        http::Method::POST,
+        format!("{base}/_bebox/branches/{plain_id}/promote"),
+        admin_hdr(),
+        Some(json!({ "target": "live", "delete_branch": true })),
+    )
+    .await;
+    assert_eq!(st, 200, "live promote failed: {live_res}");
+    assert_eq!(live_res["promoted"], true);
+    assert_eq!(live_res["target"], "live");
+    assert_eq!(live_res["active_version"], live_res["version"]);
+    assert_eq!(live_res["deleted_branch"], true);
+
+    // Prod now executes `v2-promoted` code, while prod data is STILL untouched (balance = 500)!
+    let (st, prod_after) = send(http::Method::GET, format!("{base}/account/1"), vec![], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(prod_after["version"], "v2-promoted");
+    assert_eq!(prod_after["account"]["balance"], 500);
+
+    // Branch was automatically deleted.
+    let (st, _) = send(
+        http::Method::GET,
+        format!("{base}/_bebox/branches/{plain_id}"),
+        admin_hdr(),
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const MCP_SOPHIE_SCHEMA_SQL: &str = r#"
+CREATE TABLE memories (
+  id INTEGER PRIMARY KEY,
+  topic TEXT NOT NULL,
+  fact TEXT NOT NULL
+);
+CREATE TABLE rules (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  body TEXT NOT NULL
+);
+"#;
+
+const MCP_SOPHIE_HANDLER_TS: &str = r#"
+export function learn(req: any, ctx: any) {
+  const { id, topic, fact } = req.body;
+  ctx.sql.query("INSERT INTO memories (id, topic, fact) VALUES ($1, $2, $3)", [id, topic, fact]);
+  return { status: 200, json: { learned: id, topic } };
+}
+
+export function codify(req: any, ctx: any) {
+  const { id, name, body } = req.body;
+  ctx.sql.query("INSERT INTO rules (id, name, body) VALUES ($1, $2, $3)", [id, name, body]);
+  return { status: 200, json: { codified: id, name } };
+}
+
+export function recall(req: any, ctx: any) {
+  const mems = ctx.sql.query("SELECT id, topic, fact FROM memories ORDER BY id", []);
+  const rules = ctx.sql.query("SELECT id, name, body FROM rules ORDER BY id", []);
+  if (req.body && req.body.fail_now) {
+    return { status: 400, json: { error: "intentional recall failure" } };
+  }
+  return {
+    status: 200,
+    json: {
+      memories_count: mems.rows.length,
+      rules_count: rules.rows.length,
+      memories: mems.rows,
+      rules: rules.rows,
+    },
+  };
+}
+
+export function adminReset(_req: any, ctx: any) {
+  ctx.sql.query("DELETE FROM memories", []);
+  return { status: 200, json: { reset: true } };
+}
+"#;
+
+fn mcp_sophie_toml(branch_mcp_enabled: bool, allow_cartridge: bool) -> String {
+    format!(
+        r#"
+[app]
+name = "sophie-mcp"
+version = 1
+
+[sql]
+dir = "data/sql"
+schema = "schema.sql"
+
+[auth.agent]
+type = "api_key"
+header = "x-agent-key"
+keys = ["agent-token"]
+
+[auth.admin_key]
+type = "api_key"
+header = "x-admin-key"
+keys = ["super-admin"]
+
+[branches]
+enabled = true
+max_active = 16
+
+[branches.mcp]
+enabled = {branch_mcp_enabled}
+allow_cartridge = {allow_cartridge}
+max_batch_calls = 64
+
+[mcp]
+path = "/mcp"
+name = "sophie"
+auth = "agent"
+
+[[mcp.tool]]
+name = "learn"
+description = "Store a learned fact in SQL"
+handler = "handlers/memory.ts#learn"
+input = {{ type = "object", properties = {{ id = {{ type = "integer" }}, topic = {{ type = "string" }}, fact = {{ type = "string" }} }}, required = ["id", "topic", "fact"] }}
+
+[[mcp.tool]]
+name = "codify"
+description = "Store a codified rule in SQL"
+handler = "handlers/memory.ts#codify"
+input = {{ type = "object", properties = {{ id = {{ type = "integer" }}, name = {{ type = "string" }}, body = {{ type = "string" }} }}, required = ["id", "name", "body"] }}
+
+[[mcp.tool]]
+name = "recall"
+description = "Read memories and rules from SQL"
+handler = "handlers/memory.ts#recall"
+input = {{ type = "object", properties = {{ fail_now = {{ type = "boolean" }} }} }}
+
+[[mcp.tool]]
+name = "admin_reset"
+description = "Admin-only reset"
+handler = "handlers/memory.ts#adminReset"
+auth = "admin_key"
+input = {{ type = "object" }}
+"#
+    )
+}
+
+async fn mcp_rpc(
+    engine: &Arc<BeboxEngine>,
+    method: &str,
+    tool_name: Option<&str>,
+    mut params: Value,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Value) {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": { "name": "test-agent", "version": "1" }
+    });
+    let body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    }))
+    .unwrap();
+    let mut b = http::Request::builder()
+        .method(http::Method::POST)
+        .uri("/mcp")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", method)
+        .header("x-agent-key", "agent-token");
+    if let Some(t) = tool_name {
+        b = b.header("mcp-name", t);
+    }
+    for (k, v) in extra_headers {
+        b = b.header(*k, *v);
+    }
+    let req = b.body(Bytes::from(body)).unwrap();
+    let resp = engine
+        .handle_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .await;
+    (resp.status.as_u16(), parse_json(&resp.body))
+}
+
+fn unwrap_mcp_tool_json(rpc_resp: &Value) -> Value {
+    if let Some(sc) = rpc_resp.pointer("/result/structuredContent") {
+        return sc.clone();
+    }
+    let text = rpc_resp
+        .pointer("/result/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+}
+
+/// 6. Opt-in MCP-Native Branch Tools (`[branches.mcp]`) + Single & Batched `branch_call`:
+///    - Hidden by default (`[branches.mcp].enabled = false`).
+///    - When enabled: `tools/list` exposes `branch_create`, `branch_call`, `branch_diff`, `branch_rm`.
+///    - Single `branch_call` + 20-call batched `branch_call` (13 `learn` + 5 `codify` + 2 `recall`)
+///      execute sequentially in ONE MCP round-trip with full CoW isolation from prod!
+///    - Enforces `branch_token`, blocks recursive `branch_*`, enforces inner tool `auth`,
+///      respects `stop_on_error`, and gates `branch_cartridge` behind `allow_cartridge = true`.
+#[tokio::test]
+async fn mcp_native_branch_tools_single_and_batched_sophie_workflow() {
+    // Part A: Disabled by default -> `tools/list` does NOT include `branch_*`.
+    let toml_off = mcp_sophie_toml(false, false);
+    let src_off = MemSource::new(&[
+        ("bebox.toml", &toml_off),
+        ("schema.sql", MCP_SOPHIE_SCHEMA_SQL),
+        ("handlers/memory.ts", MCP_SOPHIE_HANDLER_TS),
+    ]);
+    let sim_off = SimBox::start(&src_off, "bebox.toml", 42).expect("start sim_off");
+    let (st, list_off) = mcp_rpc(&sim_off.engine, "tools/list", None, json!({}), &[]).await;
+    assert_eq!(st, 200);
+    let names_off: Vec<&str> = list_off["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names_off.contains(&"learn"));
+    assert!(!names_off.contains(&"branch_create"));
+    assert!(!names_off.contains(&"branch_call"));
+
+    // Part B: Enabled with `allow_cartridge = false`.
+    let toml_on = mcp_sophie_toml(true, false);
+    let src = MemSource::new(&[
+        ("bebox.toml", &toml_on),
+        ("schema.sql", MCP_SOPHIE_SCHEMA_SQL),
+        ("handlers/memory.ts", MCP_SOPHIE_HANDLER_TS),
+    ]);
+    let sim = SimBox::start(&src, "bebox.toml", 43).expect("start sim");
+
+    let (st, list_on) = mcp_rpc(&sim.engine, "tools/list", None, json!({}), &[]).await;
+    assert_eq!(st, 200);
+    let names_on: Vec<&str> = list_on["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names_on.contains(&"branch_create"));
+    assert!(names_on.contains(&"branch_call"));
+    assert!(names_on.contains(&"branch_diff"));
+    assert!(names_on.contains(&"branch_rm"));
+    assert!(!names_on.contains(&"branch_cartridge"));
+
+    // Creating a branch with `files` when `allow_cartridge = false` is rejected.
+    let (_st, denied_cart) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_create"),
+        json!({
+            "name": "branch_create",
+            "arguments": { "files": { "handlers/memory.ts": "// nope" } }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(denied_cart["result"]["isError"], true);
+
+    // 1. Create an isolated branch over MCP (`branch_create`).
+    let (st, created_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_create"),
+        json!({
+            "name": "branch_create",
+            "arguments": { "ttl_secs": 120 }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "branch_create rpc failed: {created_rpc}");
+    assert_ne!(created_rpc["result"]["isError"], true);
+    let created = unwrap_mcp_tool_json(&created_rpc);
+    let br_id = created["branch"]["id"].as_str().unwrap().to_string();
+    let br_tok = created["branch"]["token"].as_str().unwrap().to_string();
+
+    // 2. Single `branch_call` invokes `learn` inside the branch.
+    let (st, single_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": br_id,
+                "branch_token": br_tok,
+                "tool": "learn",
+                "arguments": { "id": 1, "topic": "init", "fact": "single call works" }
+            }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let single = unwrap_mcp_tool_json(&single_rpc);
+    assert_eq!(single["is_error"], false);
+    assert_eq!(single["result"]["learned"], 1);
+
+    // 3. Batched `branch_call` — 20 sequential calls in ONE round-trip (13 learn + 5 codify + 2 recall)!
+    let mut batch_calls = Vec::new();
+    for i in 2..=14 {
+        batch_calls.push(json!({
+            "tool": "learn",
+            "arguments": { "id": i, "topic": "retro", "fact": format!("fact #{i}") }
+        }));
+    }
+    for i in 1..=5 {
+        batch_calls.push(json!({
+            "tool": "codify",
+            "arguments": { "id": i, "name": format!("rule_{i}"), "body": format!("always check #{i}") }
+        }));
+    }
+    batch_calls.push(json!({ "tool": "recall", "arguments": {} }));
+    batch_calls.push(json!({ "tool": "recall", "arguments": {} }));
+    assert_eq!(batch_calls.len(), 20);
+
+    let (st, batch_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": br_id,
+                "branch_token": br_tok,
+                "calls": batch_calls,
+            }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "batched branch_call failed: {batch_rpc}");
+    let batch = unwrap_mcp_tool_json(&batch_rpc);
+    assert_eq!(batch["count"], 20);
+    assert_eq!(batch["executed"], 20);
+    assert_eq!(batch["succeeded"], 20);
+    assert_eq!(batch["failed"], 0);
+    assert_eq!(batch["stopped_early"], false);
+    let final_recall = &batch["results"][19]["result"];
+    assert_eq!(final_recall["memories_count"], 14);
+    assert_eq!(final_recall["rules_count"], 5);
+
+    // 4. Production `[sql]` is completely untouched (`0` memories, `0` rules)!
+    let (st, prod_recall_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("recall"),
+        json!({ "name": "recall", "arguments": {} }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let prod_recall = unwrap_mcp_tool_json(&prod_recall_rpc);
+    assert_eq!(prod_recall["memories_count"], 0);
+    assert_eq!(prod_recall["rules_count"], 0);
+
+    // 5. `branch_diff` over MCP shows the 14 memories + 5 rules inserted in SQL overlay.
+    let (st, diff_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_diff"),
+        json!({
+            "name": "branch_diff",
+            "arguments": { "branch_id": br_id, "branch_token": br_tok }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let diff = unwrap_mcp_tool_json(&diff_rpc);
+    assert_eq!(
+        diff["sql"]["tables"]["memories"]["puts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        14
+    );
+    assert_eq!(
+        diff["sql"]["tables"]["rules"]["puts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    // 6. Security checks: invalid token, recursive meta-tool, and inner tool auth enforcement.
+    let (_st, bad_tok) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_diff"),
+        json!({
+            "name": "branch_diff",
+            "arguments": { "branch_id": br_id, "branch_token": "wrong-token" }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(bad_tok["result"]["isError"], true);
+
+    let (_st, rec_err) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": br_id,
+                "branch_token": br_tok,
+                "tool": "branch_create",
+                "arguments": {}
+            }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(rec_err["result"]["isError"], true);
+
+    // Inner tool `admin_reset` requires `x-admin-key`: fails without it, succeeds with it!
+    let (st, unauth_inner_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": br_id,
+                "branch_token": br_tok,
+                "tool": "admin_reset",
+                "arguments": {}
+            }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let unauth_inner = unwrap_mcp_tool_json(&unauth_inner_rpc);
+    assert_eq!(unauth_inner["is_error"], true);
+    assert_eq!(unauth_inner["status"], 401);
+
+    let (st, auth_inner_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": br_id,
+                "branch_token": br_tok,
+                "tool": "admin_reset",
+                "arguments": {}
+            }
+        }),
+        &[("x-admin-key", "super-admin")],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let auth_inner = unwrap_mcp_tool_json(&auth_inner_rpc);
+    assert_eq!(auth_inner["is_error"], false);
+    assert_eq!(auth_inner["result"]["reset"], true);
+
+    // 7. `stop_on_error: true` halts batch immediately after first error.
+    let (st, stop_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": br_id,
+                "branch_token": br_tok,
+                "stop_on_error": true,
+                "calls": [
+                    { "tool": "recall", "arguments": {} },
+                    { "tool": "recall", "arguments": { "fail_now": true } },
+                    { "tool": "learn", "arguments": { "id": 999, "topic": "never", "fact": "skipped" } }
+                ]
+            }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    let stop_res = unwrap_mcp_tool_json(&stop_rpc);
+    assert_eq!(stop_res["count"], 3);
+    assert_eq!(stop_res["executed"], 2);
+    assert_eq!(stop_res["succeeded"], 1);
+    assert_eq!(stop_res["failed"], 1);
+    assert_eq!(stop_res["stopped_early"], true);
+
+    // 8. `branch_rm` destroys the branch cleanly.
+    let (st, rm_rpc) = mcp_rpc(
+        &sim.engine,
+        "tools/call",
+        Some("branch_rm"),
+        json!({
+            "name": "branch_rm",
+            "arguments": { "branch_id": br_id, "branch_token": br_tok }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(unwrap_mcp_tool_json(&rm_rpc)["deleted"], br_id);
+    assert!(
+        sim.engine
+            .branches
+            .get(&br_id, sim.clock.now_ms())
+            .is_none()
+    );
+
+    // Part C: `allow_cartridge = true` exposes `branch_cartridge` and lets agents hot-swap code on a branch.
+    let toml_cart = mcp_sophie_toml(true, true);
+    let src_cart = MemSource::new(&[
+        ("bebox.toml", &toml_cart),
+        ("schema.sql", MCP_SOPHIE_SCHEMA_SQL),
+        ("handlers/memory.ts", MCP_SOPHIE_HANDLER_TS),
+    ]);
+    let sim_cart = SimBox::start(&src_cart, "bebox.toml", 44).expect("start sim_cart");
+    let (st, list_cart) = mcp_rpc(&sim_cart.engine, "tools/list", None, json!({}), &[]).await;
+    assert_eq!(st, 200);
+    assert!(
+        list_cart["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "branch_cartridge")
+    );
+    let (_st, cr_rpc) = mcp_rpc(
+        &sim_cart.engine,
+        "tools/call",
+        Some("branch_create"),
+        json!({ "name": "branch_create", "arguments": { "ttl_secs": 120 } }),
+        &[],
+    )
+    .await;
+    let cr = unwrap_mcp_tool_json(&cr_rpc);
+    let cid = cr["branch"]["id"].as_str().unwrap().to_string();
+    let ctok = cr["branch"]["token"].as_str().unwrap().to_string();
+    let patched_handler =
+        MCP_SOPHIE_HANDLER_TS.replace("reset: true", "reset: true, patched: \"v2\"");
+    let (st, swap_rpc) = mcp_rpc(
+        &sim_cart.engine,
+        "tools/call",
+        Some("branch_cartridge"),
+        json!({
+            "name": "branch_cartridge",
+            "arguments": {
+                "branch_id": cid,
+                "branch_token": ctok,
+                "files": { "handlers/memory.ts": patched_handler }
+            }
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        unwrap_mcp_tool_json(&swap_rpc)["has_candidate_cartridge"],
+        true
+    );
+    let (st, call_v2_rpc) = mcp_rpc(
+        &sim_cart.engine,
+        "tools/call",
+        Some("branch_call"),
+        json!({
+            "name": "branch_call",
+            "arguments": {
+                "branch_id": cid,
+                "branch_token": ctok,
+                "tool": "admin_reset",
+                "arguments": {}
+            }
+        }),
+        &[("x-admin-key", "super-admin")],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        unwrap_mcp_tool_json(&call_v2_rpc)["result"]["patched"],
+        "v2"
+    );
+}

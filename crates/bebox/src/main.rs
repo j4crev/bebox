@@ -326,6 +326,28 @@ enum BranchAction {
         #[arg(long)]
         insecure: bool,
     },
+    /// Promote a branch's verified candidate Cartridge to live production or live shadow (`POST /_bebox/branches/{id}/promote`).
+    Promote {
+        /// Branch ID whose candidate Cartridge should be promoted.
+        id: String,
+        /// Stage and enable the candidate as live shadow instead of activating immediately.
+        #[arg(long)]
+        shadow: bool,
+        /// Acknowledge policy relaxations (`unsworn` diff safety check) during promotion.
+        #[arg(long)]
+        allow_looser: bool,
+        /// Destroy the ephemeral branch automatically after promotion succeeds.
+        #[arg(long)]
+        delete_branch: bool,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
+        token: Option<String>,
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        #[arg(long)]
+        insecure: bool,
+    },
     /// Destroy an ephemeral branch and release its snapshot pins immediately (`DELETE /_bebox/branches/{id}`).
     Rm {
         /// Branch ID.
@@ -1673,6 +1695,34 @@ async fn run_branch_action(action: BranchAction) -> ExitCode {
                 "{}/_bebox/branches/{id}/advance-clock",
                 url.trim_end_matches('/')
             );
+            send_admin_branch_req(
+                http::Method::POST,
+                &endpoint,
+                token.as_deref(),
+                ca_cert.as_deref(),
+                insecure,
+                Some("application/json"),
+                body,
+            )
+            .await
+        }
+        BranchAction::Promote {
+            id,
+            shadow,
+            allow_looser,
+            delete_branch,
+            url,
+            token,
+            ca_cert,
+            insecure,
+        } => {
+            let payload = serde_json::json!({
+                "target": if shadow { "shadow" } else { "live" },
+                "allow_looser": allow_looser,
+                "delete_branch": delete_branch,
+            });
+            let body = Bytes::from(serde_json::to_vec(&payload).unwrap_or_default());
+            let endpoint = format!("{}/_bebox/branches/{id}/promote", url.trim_end_matches('/'));
             send_admin_branch_req(
                 http::Method::POST,
                 &endpoint,

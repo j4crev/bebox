@@ -44,14 +44,18 @@ pub use backup::{
 };
 pub use branch::{
     BeboxBranch, BranchManager, BranchMockRule, BranchOutboundPolicy, BranchOutbox, BranchSummary,
-    CreateBranchRequest, FusedStateBranch, StateBranch,
+    CreateBranchRequest,
 };
+#[cfg(feature = "state")]
+pub use branch::{FusedStateBranch, StateBranch};
 #[cfg(feature = "cluster")]
 pub use cluster::BeboxClusterNode;
 pub use dev::{DevReloader, ReloadOutcome};
+#[cfg(feature = "state")]
+pub use engine::{AppState, FusedStateBackend};
 pub use engine::{
-    AppState, BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, FusedStateBackend,
-    HandledResponse, OutboundExecutor, StateWalFrame, SystemClock, SystemRng,
+    BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, HandledResponse, OutboundExecutor,
+    StateWalFrame, SystemClock, SystemRng,
 };
 pub use js::JsHandlerRuntime;
 pub use native::{NativeHandlerFn, NativeHandlerRuntime};

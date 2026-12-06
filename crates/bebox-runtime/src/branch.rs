@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use bebox_abi::{Cartridge, OutboundRequest, OutboundResponse};
 use bebox_core::config::{BranchesConfig, FsSource, ProjectSource};
+#[cfg(feature = "state")]
 use dimedb_wasm::dynamic::{DynamicBranch, DynamicRowChange};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ use crate::sql_bridge::AppSqlBranch;
 
 /// Trait for Tier 0 statically fused `dimedb` backends (`boxc`) to support
 /// ephemeral Copy-on-Write branches alongside `DynamicBranch`.
+#[cfg(feature = "state")]
 pub trait FusedStateBranch: Send {
     fn base_seq(&self) -> u64;
     fn seq(&self) -> u64;
@@ -50,11 +52,13 @@ pub trait FusedStateBranch: Send {
 }
 
 /// Branch-local `[state]` (`dimedb`) overlay handle.
+#[cfg(feature = "state")]
 pub enum StateBranch {
     Dynamic(Box<DynamicBranch>),
     Fused(Box<dyn FusedStateBranch>),
 }
 
+#[cfg(feature = "state")]
 impl StateBranch {
     pub fn base_seq(&self) -> u64 {
         match self {
@@ -340,6 +344,7 @@ pub struct BranchSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_branch_id: Option<String>,
     pub cartridge: String,
+    pub has_candidate_cartridge: bool,
     pub outbound: String,
     pub allow_workers: bool,
     pub created_at_ms: u64,
@@ -367,6 +372,8 @@ pub struct BeboxBranch {
     pub allow_workers: bool,
     pub cartridge: RwLock<Arc<CartridgeSlot>>,
     pub cartridge_label: RwLock<String>,
+    pub candidate_cartridge: RwLock<Option<Cartridge>>,
+    #[cfg(feature = "state")]
     pub state: Option<Mutex<StateBranch>>,
     pub sql: Option<Mutex<AppSqlBranch>>,
     pub outbox: Mutex<BranchOutbox>,
@@ -379,9 +386,19 @@ impl BeboxBranch {
         Arc::clone(&self.cartridge.read().unwrap())
     }
 
-    pub fn set_cartridge(&self, slot: Arc<CartridgeSlot>, label: String) {
+    pub fn set_cartridge(
+        &self,
+        slot: Arc<CartridgeSlot>,
+        label: String,
+        candidate: Option<Cartridge>,
+    ) {
         *self.cartridge.write().unwrap() = slot;
         *self.cartridge_label.write().unwrap() = label;
+        *self.candidate_cartridge.write().unwrap() = candidate;
+    }
+
+    pub fn candidate_cartridge(&self) -> Option<Cartridge> {
+        self.candidate_cartridge.read().unwrap().clone()
     }
 
     /// Returns the branch's effective current timestamp (real clock + optional virtual offset).
@@ -398,10 +415,13 @@ impl BeboxBranch {
 
     /// Approximate total CoW overlay bytes currently consumed by this branch.
     pub fn overlay_bytes(&self) -> usize {
+        #[cfg(feature = "state")]
         let state_b = self
             .state
             .as_ref()
             .map_or(0, |m| m.lock().unwrap().overlay_bytes());
+        #[cfg(not(feature = "state"))]
+        let state_b = 0usize;
         let sql_b = self
             .sql
             .as_ref()
@@ -427,6 +447,7 @@ impl BeboxBranch {
     }
 
     pub fn summary(&self, include_token: bool) -> BranchSummary {
+        #[cfg(feature = "state")]
         let (state_base_seq, state_seq, state_bytes) = match &self.state {
             Some(m) => {
                 let g = m.lock().unwrap();
@@ -434,6 +455,9 @@ impl BeboxBranch {
             }
             None => (None, None, 0),
         };
+        #[cfg(not(feature = "state"))]
+        let (state_base_seq, state_seq, state_bytes): (Option<u64>, Option<u64>, usize) =
+            (None, None, 0);
         let (sql_base_seq, sql_seq, sql_bytes) = match &self.sql {
             Some(m) => {
                 let g = m.lock().unwrap();
@@ -446,6 +470,7 @@ impl BeboxBranch {
             token: include_token.then(|| self.token.clone()),
             parent_branch_id: self.parent_branch_id.clone(),
             cartridge: self.cartridge_label.read().unwrap().clone(),
+            has_candidate_cartridge: self.candidate_cartridge.read().unwrap().is_some(),
             outbound: self.outbound.as_str().to_string(),
             allow_workers: self.allow_workers,
             created_at_ms: self.created_at_ms,
@@ -462,10 +487,13 @@ impl BeboxBranch {
     }
 
     pub fn diff_json(&self) -> Result<Value, String> {
+        #[cfg(feature = "state")]
         let state_diff = match &self.state {
             Some(m) => m.lock().unwrap().diff_json()?,
             None => Value::Null,
         };
+        #[cfg(not(feature = "state"))]
+        let state_diff = Value::Null;
         let sql_diff = match &self.sql {
             Some(m) => m.lock().unwrap().diff_json(),
             None => Value::Null,

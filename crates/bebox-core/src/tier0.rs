@@ -6,122 +6,138 @@
 //! boundary or `DynamicProgram` `OrderedKey` overhead, plus a `bebox_runtime::FusedStateBackend`
 //! adapter so `BeboxEngine` executes directly against native `Tier0State` B-trees.
 
+#[cfg(any(feature = "state", feature = "sql"))]
 use std::collections::BTreeSet;
+#[cfg(any(feature = "state", feature = "sql"))]
 use std::fmt::Write as _;
 
-use dimedb_wasm::dynamic::DynamicSchema;
+#[cfg(feature = "state")]
+mod state_tier0 {
+    use std::collections::BTreeSet;
+    use std::fmt::Write as _;
 
-fn resolve_tier0_error_reply(schema: &DynamicSchema) -> Option<String> {
-    for preferred in ["Invalid", "Error", "Rejected"] {
-        if let Some(r) = schema
+    use dimedb_wasm::dynamic::DynamicSchema;
+
+    use super::{pascal_case, sanitize_ident};
+
+    fn resolve_tier0_error_reply(schema: &DynamicSchema) -> Option<String> {
+        for preferred in ["Invalid", "Error", "Rejected"] {
+            if let Some(r) = schema
+                .replies
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(preferred) && r.fields.is_empty())
+            {
+                return Some(format!("Tier0Reply::{}", pascal_case(&r.name)));
+            }
+        }
+        schema
             .replies
             .iter()
-            .find(|r| r.name.eq_ignore_ascii_case(preferred) && r.fields.is_empty())
-        {
-            return Some(format!("Tier0Reply::{}", pascal_case(&r.name)));
-        }
+            .find(|r| r.fields.is_empty())
+            .map(|r| format!("Tier0Reply::{}", pascal_case(&r.name)))
     }
-    schema
-        .replies
-        .iter()
-        .find(|r| r.fields.is_empty())
-        .map(|r| format!("Tier0Reply::{}", pascal_case(&r.name)))
-}
 
-/// Returns `true` if every table/command in `schema` can be compiled cleanly to
-/// zero-allocation native Rust Tier 0 `dimedb` structs.
-pub fn can_fuse_tier0(schema: &DynamicSchema) -> bool {
-    if schema.tables.is_empty() || !schema.has_all_declarative_rules() {
-        return false;
-    }
-    let Some(err_reply) = resolve_tier0_error_reply(schema) else {
-        return false;
-    };
-    for t in &schema.tables {
-        if rust_type(&t.key).is_none() {
+    /// Returns `true` if every table/command in `schema` can be compiled cleanly to
+    /// zero-allocation native Rust Tier 0 `dimedb` structs.
+    pub fn can_fuse_tier0(schema: &DynamicSchema) -> bool {
+        if schema.tables.is_empty() || !schema.has_all_declarative_rules() {
             return false;
         }
-        if t.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
+        let Some(err_reply) = resolve_tier0_error_reply(schema) else {
             return false;
-        }
-    }
-    for c in &schema.commands {
-        if c.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
-            return false;
-        }
-        if let Some(rule) = &c.rule {
-            if rule.load.values().any(|l| l.count.is_some()) {
+        };
+        for t in &schema.tables {
+            if rust_type(&t.key).is_none() {
                 return false;
             }
-            let cmd_fields: BTreeSet<String> =
-                c.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
-            let mut optional_vars = BTreeSet::new();
-            for (vname, l) in &rule.load {
-                if let Some(ref k) = l.key
-                    && try_translate_expr(k, &optional_vars, &cmd_fields, &err_reply).is_none()
-                {
-                    return false;
-                }
-                if l.or_reject.is_none() {
-                    optional_vars.insert(sanitize_ident(vname));
-                }
+            if t.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
+                return false;
             }
-            for req in &rule.require {
-                if try_translate_expr(&req.check, &optional_vars, &cmd_fields, &err_reply).is_none()
-                {
+        }
+        for c in &schema.commands {
+            if c.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
+                return false;
+            }
+            if let Some(rule) = &c.rule {
+                if rule.load.values().any(|l| l.count.is_some()) {
                     return false;
                 }
-                for v in req.with.values() {
+                let cmd_fields: BTreeSet<String> =
+                    c.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
+                let mut optional_vars = BTreeSet::new();
+                for (vname, l) in &rule.load {
+                    if let Some(ref k) = l.key
+                        && try_translate_expr(k, &optional_vars, &cmd_fields, &err_reply).is_none()
+                    {
+                        return false;
+                    }
+                    if l.or_reject.is_none() {
+                        optional_vars.insert(sanitize_ident(vname));
+                    }
+                }
+                for req in &rule.require {
+                    if try_translate_expr(&req.check, &optional_vars, &cmd_fields, &err_reply)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    for v in req.with.values() {
+                        if try_translate_expr(v, &optional_vars, &cmd_fields, &err_reply).is_none()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                for put in &rule.put {
+                    if try_translate_expr(&put.key, &optional_vars, &cmd_fields, &err_reply)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                    for v in put.set.values() {
+                        if try_translate_expr(v, &optional_vars, &cmd_fields, &err_reply).is_none()
+                        {
+                            return false;
+                        }
+                    }
+                }
+                for del in &rule.delete {
+                    if try_translate_expr(&del.key, &optional_vars, &cmd_fields, &err_reply)
+                        .is_none()
+                    {
+                        return false;
+                    }
+                }
+                for v in rule.reply.fields.values() {
                     if try_translate_expr(v, &optional_vars, &cmd_fields, &err_reply).is_none() {
                         return false;
                     }
                 }
             }
-            for put in &rule.put {
-                if try_translate_expr(&put.key, &optional_vars, &cmd_fields, &err_reply).is_none() {
-                    return false;
-                }
-                for v in put.set.values() {
-                    if try_translate_expr(v, &optional_vars, &cmd_fields, &err_reply).is_none() {
-                        return false;
-                    }
-                }
-            }
-            for del in &rule.delete {
-                if try_translate_expr(&del.key, &optional_vars, &cmd_fields, &err_reply).is_none() {
-                    return false;
-                }
-            }
-            for v in rule.reply.fields.values() {
-                if try_translate_expr(v, &optional_vars, &cmd_fields, &err_reply).is_none() {
-                    return false;
-                }
+        }
+        for r in &schema.replies {
+            if r.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
+                return false;
             }
         }
+        true
     }
-    for r in &schema.replies {
-        if r.fields.iter().any(|f| rust_type(&f.ty).is_none()) {
-            return false;
+
+    /// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_state.rs`)
+    /// implementing `Tier0State`, `Tier0Command`, `Tier0Reply`, `Tier0Program`,
+    /// `Tier0Engine`, and `Tier0FusedState` (`impl bebox_runtime::FusedStateBackend`) directly
+    /// over `dimedb::Engine<Tier0Program>`.
+    pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, String> {
+        if !can_fuse_tier0(schema) {
+            return Err(
+                "schema contains non-declarative or unsupported types for Tier 0 fusion".into(),
+            );
         }
-    }
-    true
-}
 
-/// Generates a complete `#![forbid(unsafe_code)]` Rust source module (`tier0_state.rs`)
-/// implementing `Tier0State`, `Tier0Command`, `Tier0Reply`, `Tier0Program`,
-/// `Tier0Engine`, and `Tier0FusedState` (`impl bebox_runtime::FusedStateBackend`) directly
-/// over `dimedb::Engine<Tier0Program>`.
-pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, String> {
-    if !can_fuse_tier0(schema) {
-        return Err(
-            "schema contains non-declarative or unsupported types for Tier 0 fusion".into(),
-        );
-    }
-
-    let mut out = String::with_capacity(16384);
-    writeln!(
-        out,
-        "//! Auto-generated Tier 0 zero-allocation `dimedb` engine synthesized by `boxc`.\n\
+        let mut out = String::with_capacity(16384);
+        writeln!(
+            out,
+            "//! Auto-generated Tier 0 zero-allocation `dimedb` engine synthesized by `boxc`.\n\
          #![forbid(unsafe_code)]\n\
          #![allow(dead_code, unused_variables, unused_parens, clippy::all)]\n\n\
          use std::path::Path;\n\
@@ -136,141 +152,142 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
          use serde::{{Deserialize, Serialize}};\n\
          use serde_json::{{Value, json}};\n\
          use tokio::sync::broadcast;\n"
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    // 1. Row structs for each table.
-    for t in &schema.tables {
-        let row_name = row_struct_name(&t.name);
+        // 1. Row structs for each table.
+        for t in &schema.tables {
+            let row_name = row_struct_name(&t.name);
+            writeln!(
+                out,
+                "#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]\n\
+             pub struct {row_name} {{"
+            )
+            .unwrap();
+            for f in &t.fields {
+                let rty = rust_type(&f.ty).unwrap();
+                writeln!(out, "    pub {}: {rty},", sanitize_ident(&f.name)).unwrap();
+            }
+            writeln!(out, "}}\n").unwrap();
+
+            writeln!(
+                out,
+                "impl {row_name} {{\n    pub fn to_json(&self) -> Value {{\n        json!({{"
+            )
+            .unwrap();
+            for f in &t.fields {
+                let fid = sanitize_ident(&f.name);
+                let expr = to_json_expr(&format!("self.{fid}"), &f.ty);
+                writeln!(out, "            {:?}: {expr},", f.name).unwrap();
+            }
+            writeln!(out, "        }})\n    }}\n}}\n").unwrap();
+        }
+
+        // 2. `#[derive(Tables)] pub struct Tier0State`
+        writeln!(
+            out,
+            "#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]\n\
+         #[dimedb(writes = Tier0Write)]\n\
+         pub struct Tier0State {{"
+        )
+        .unwrap();
+        for t in &schema.tables {
+            let kty = rust_type(&t.key).unwrap();
+            let row_name = row_struct_name(&t.name);
+            writeln!(
+                out,
+                "    #[dimedb(table = {})]\n    pub {}: Table<{kty}, {row_name}>,",
+                t.tag,
+                sanitize_ident(&t.name)
+            )
+            .unwrap();
+        }
+        writeln!(out, "}}\n").unwrap();
+
+        // 3. `Tier0Command` enum
         writeln!(
             out,
             "#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]\n\
-             pub struct {row_name} {{"
+         pub enum Tier0Command {{"
         )
         .unwrap();
-        for f in &t.fields {
-            let rty = rust_type(&f.ty).unwrap();
-            writeln!(out, "    pub {}: {rty},", sanitize_ident(&f.name)).unwrap();
+        for c in &schema.commands {
+            let vname = pascal_case(&c.name);
+            if c.fields.is_empty() {
+                writeln!(out, "    #[dimedb(tag = {})]\n    {vname},", c.tag).unwrap();
+            } else {
+                writeln!(out, "    #[dimedb(tag = {})]\n    {vname} {{", c.tag).unwrap();
+                for f in &c.fields {
+                    let rty = rust_type(&f.ty).unwrap();
+                    writeln!(out, "        {}: {rty},", sanitize_ident(&f.name)).unwrap();
+                }
+                writeln!(out, "    }},").unwrap();
+            }
+        }
+        writeln!(out, "}}\n").unwrap();
+
+        // 4. `Tier0Reply` enum + `to_json`
+        writeln!(
+            out,
+            "#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]\n\
+         pub enum Tier0Reply {{"
+        )
+        .unwrap();
+        for r in &schema.replies {
+            let vname = pascal_case(&r.name);
+            if r.fields.is_empty() {
+                writeln!(out, "    #[dimedb(tag = {})]\n    {vname},", r.tag).unwrap();
+            } else {
+                writeln!(out, "    #[dimedb(tag = {})]\n    {vname} {{", r.tag).unwrap();
+                for f in &r.fields {
+                    let rty = rust_type(&f.ty).unwrap();
+                    writeln!(out, "        {}: {rty},", sanitize_ident(&f.name)).unwrap();
+                }
+                writeln!(out, "    }},").unwrap();
+            }
         }
         writeln!(out, "}}\n").unwrap();
 
         writeln!(
             out,
-            "impl {row_name} {{\n    pub fn to_json(&self) -> Value {{\n        json!({{"
+            "impl Tier0Reply {{\n    pub fn to_json(&self) -> Value {{\n        match self {{"
         )
         .unwrap();
-        for f in &t.fields {
-            let fid = sanitize_ident(&f.name);
-            let expr = to_json_expr(&format!("self.{fid}"), &f.ty);
-            writeln!(out, "            {:?}: {expr},", f.name).unwrap();
-        }
-        writeln!(out, "        }})\n    }}\n}}\n").unwrap();
-    }
-
-    // 2. `#[derive(Tables)] pub struct Tier0State`
-    writeln!(
-        out,
-        "#[derive(Debug, Clone, Default, PartialEq, Eq, Tables)]\n\
-         #[dimedb(writes = Tier0Write)]\n\
-         pub struct Tier0State {{"
-    )
-    .unwrap();
-    for t in &schema.tables {
-        let kty = rust_type(&t.key).unwrap();
-        let row_name = row_struct_name(&t.name);
-        writeln!(
-            out,
-            "    #[dimedb(table = {})]\n    pub {}: Table<{kty}, {row_name}>,",
-            t.tag,
-            sanitize_ident(&t.name)
-        )
-        .unwrap();
-    }
-    writeln!(out, "}}\n").unwrap();
-
-    // 3. `Tier0Command` enum
-    writeln!(
-        out,
-        "#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]\n\
-         pub enum Tier0Command {{"
-    )
-    .unwrap();
-    for c in &schema.commands {
-        let vname = pascal_case(&c.name);
-        if c.fields.is_empty() {
-            writeln!(out, "    #[dimedb(tag = {})]\n    {vname},", c.tag).unwrap();
+        if schema.replies.is_empty() {
+            writeln!(out, "            _ => json!({{}}),").unwrap();
         } else {
-            writeln!(out, "    #[dimedb(tag = {})]\n    {vname} {{", c.tag).unwrap();
-            for f in &c.fields {
-                let rty = rust_type(&f.ty).unwrap();
-                writeln!(out, "        {}: {rty},", sanitize_ident(&f.name)).unwrap();
-            }
-            writeln!(out, "    }},").unwrap();
-        }
-    }
-    writeln!(out, "}}\n").unwrap();
-
-    // 4. `Tier0Reply` enum + `to_json`
-    writeln!(
-        out,
-        "#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, Serialize, Deserialize)]\n\
-         pub enum Tier0Reply {{"
-    )
-    .unwrap();
-    for r in &schema.replies {
-        let vname = pascal_case(&r.name);
-        if r.fields.is_empty() {
-            writeln!(out, "    #[dimedb(tag = {})]\n    {vname},", r.tag).unwrap();
-        } else {
-            writeln!(out, "    #[dimedb(tag = {})]\n    {vname} {{", r.tag).unwrap();
-            for f in &r.fields {
-                let rty = rust_type(&f.ty).unwrap();
-                writeln!(out, "        {}: {rty},", sanitize_ident(&f.name)).unwrap();
-            }
-            writeln!(out, "    }},").unwrap();
-        }
-    }
-    writeln!(out, "}}\n").unwrap();
-
-    writeln!(
-        out,
-        "impl Tier0Reply {{\n    pub fn to_json(&self) -> Value {{\n        match self {{"
-    )
-    .unwrap();
-    if schema.replies.is_empty() {
-        writeln!(out, "            _ => json!({{}}),").unwrap();
-    } else {
-        for r in &schema.replies {
-            let vname = pascal_case(&r.name);
-            if r.fields.is_empty() {
-                writeln!(
-                    out,
-                    "            Tier0Reply::{vname} => json!({{ \"kind\": {:?} }}),",
-                    r.name
-                )
-                .unwrap();
-            } else {
-                let binds: Vec<String> = r.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
-                writeln!(
+            for r in &schema.replies {
+                let vname = pascal_case(&r.name);
+                if r.fields.is_empty() {
+                    writeln!(
+                        out,
+                        "            Tier0Reply::{vname} => json!({{ \"kind\": {:?} }}),",
+                        r.name
+                    )
+                    .unwrap();
+                } else {
+                    let binds: Vec<String> =
+                        r.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
+                    writeln!(
                     out,
                     "            Tier0Reply::{vname} {{ {} }} => json!({{\n                \"kind\": {:?},",
                     binds.join(", "),
                     r.name
                 )
                 .unwrap();
-                for f in &r.fields {
-                    let fid = sanitize_ident(&f.name);
-                    let expr = to_json_expr(&format!("(*{fid})"), &f.ty);
-                    writeln!(out, "                {:?}: {expr},", f.name).unwrap();
+                    for f in &r.fields {
+                        let fid = sanitize_ident(&f.name);
+                        let expr = to_json_expr(&format!("(*{fid})"), &f.ty);
+                        writeln!(out, "                {:?}: {expr},", f.name).unwrap();
+                    }
+                    writeln!(out, "            }}),").unwrap();
                 }
-                writeln!(out, "            }}),").unwrap();
             }
         }
-    }
-    writeln!(out, "        }}\n    }}\n}}\n").unwrap();
+        writeln!(out, "        }}\n    }}\n}}\n").unwrap();
 
-    // 5. `impl Program for Tier0Program`
-    writeln!(
+        // 5. `impl Program for Tier0Program`
+        writeln!(
         out,
         "pub struct Tier0Program;\n\n\
          impl Program for Tier0Program {{\n\
@@ -284,102 +301,103 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     )
     .unwrap();
 
-    let err_reply = resolve_tier0_error_reply(schema)
-        .ok_or_else(|| "Tier 0 fusion requires at least one unit error reply".to_string())?;
-    for c in &schema.commands {
-        let vname = pascal_case(&c.name);
-        let rule = c.rule.as_ref().unwrap();
-        if c.fields.is_empty() {
-            writeln!(out, "            Tier0Command::{vname} => {{").unwrap();
-        } else {
-            let binds: Vec<String> = c.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
-            writeln!(
-                out,
-                "            Tier0Command::{vname} {{ {} }} => {{",
-                binds.join(", ")
-            )
-            .unwrap();
-        }
+        let err_reply = resolve_tier0_error_reply(schema)
+            .ok_or_else(|| "Tier 0 fusion requires at least one unit error reply".to_string())?;
+        for c in &schema.commands {
+            let vname = pascal_case(&c.name);
+            let rule = c.rule.as_ref().unwrap();
+            if c.fields.is_empty() {
+                writeln!(out, "            Tier0Command::{vname} => {{").unwrap();
+            } else {
+                let binds: Vec<String> = c.fields.iter().map(|f| sanitize_ident(&f.name)).collect();
+                writeln!(
+                    out,
+                    "            Tier0Command::{vname} {{ {} }} => {{",
+                    binds.join(", ")
+                )
+                .unwrap();
+            }
 
-        let mut cmd_ref_fields = BTreeSet::new();
-        for f in &c.fields {
-            cmd_ref_fields.insert(sanitize_ident(&f.name));
-        }
+            let mut cmd_ref_fields = BTreeSet::new();
+            for f in &c.fields {
+                cmd_ref_fields.insert(sanitize_ident(&f.name));
+            }
 
-        let mut optional_vars = BTreeSet::new();
-        for (var_name, load) in &rule.load {
-            let var_id = sanitize_ident(var_name);
-            if let (Some(tbl), Some(key_expr)) = (&load.get, &load.key) {
-                let tbl_id = sanitize_ident(tbl);
-                let key_rust =
-                    translate_expr(key_expr, &optional_vars, &cmd_ref_fields, &err_reply)?;
-                if let Some(rej) = &load.or_reject {
-                    let rej_expr = format_reply_ctor(
-                        schema,
-                        rej,
-                        &std::collections::BTreeMap::new(),
-                        &optional_vars,
-                        &cmd_ref_fields,
-                        &err_reply,
-                    )?;
-                    writeln!(
+            let mut optional_vars = BTreeSet::new();
+            for (var_name, load) in &rule.load {
+                let var_id = sanitize_ident(var_name);
+                if let (Some(tbl), Some(key_expr)) = (&load.get, &load.key) {
+                    let tbl_id = sanitize_ident(tbl);
+                    let key_rust =
+                        translate_expr(key_expr, &optional_vars, &cmd_ref_fields, &err_reply)?;
+                    if let Some(rej) = &load.or_reject {
+                        let rej_expr = format_reply_ctor(
+                            schema,
+                            rej,
+                            &std::collections::BTreeMap::new(),
+                            &optional_vars,
+                            &cmd_ref_fields,
+                            &err_reply,
+                        )?;
+                        writeln!(
                         out,
                         "                let Some({var_id}) = state.{tbl_id}.get(&({key_rust})) else {{\n\
                              return Verdict::Reject({rej_expr});\n\
                          }};"
                     )
                     .unwrap();
-                } else {
-                    optional_vars.insert(var_id.clone());
-                    writeln!(
-                        out,
-                        "                let {var_id} = state.{tbl_id}.get(&({key_rust}));"
-                    )
-                    .unwrap();
+                    } else {
+                        optional_vars.insert(var_id.clone());
+                        writeln!(
+                            out,
+                            "                let {var_id} = state.{tbl_id}.get(&({key_rust}));"
+                        )
+                        .unwrap();
+                    }
                 }
             }
-        }
 
-        for req in &rule.require {
-            let cond = translate_expr(&req.check, &optional_vars, &cmd_ref_fields, &err_reply)?;
-            let rej_expr = format_reply_ctor(
-                schema,
-                &req.reject,
-                &req.with,
-                &optional_vars,
-                &cmd_ref_fields,
-                &err_reply,
-            )?;
-            writeln!(
-                out,
-                "                if !({cond}) {{\n\
+            for req in &rule.require {
+                let cond = translate_expr(&req.check, &optional_vars, &cmd_ref_fields, &err_reply)?;
+                let rej_expr = format_reply_ctor(
+                    schema,
+                    &req.reject,
+                    &req.with,
+                    &optional_vars,
+                    &cmd_ref_fields,
+                    &err_reply,
+                )?;
+                writeln!(
+                    out,
+                    "                if !({cond}) {{\n\
                      return Verdict::Reject({rej_expr});\n\
                  }}"
-            )
-            .unwrap();
-        }
+                )
+                .unwrap();
+            }
 
-        let multi_write = rule.put.len() + rule.delete.len() > 1;
-        writeln!(out, "                let mut writes = Vec::new();").unwrap();
-        if multi_write {
-            writeln!(
+            let multi_write = rule.put.len() + rule.delete.len() > 1;
+            writeln!(out, "                let mut writes = Vec::new();").unwrap();
+            if multi_write {
+                writeln!(
                 out,
                 "                let mut __seen_keys: std::collections::HashSet<(u8, String)> = std::collections::HashSet::new();"
             )
             .unwrap();
-        }
-        for put in &rule.put {
-            let tbl = schema
-                .tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&put.table))
-                .ok_or_else(|| format!("unknown table `{}` in Tier 0 put", put.table))?;
-            let tbl_variant = pascal_case(&tbl.name);
-            let row_name = row_struct_name(&tbl.name);
-            let key_rust = translate_expr(&put.key, &optional_vars, &cmd_ref_fields, &err_reply)?;
-            writeln!(out, "                let __put_key = {key_rust};").unwrap();
-            if multi_write {
-                writeln!(
+            }
+            for put in &rule.put {
+                let tbl = schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&put.table))
+                    .ok_or_else(|| format!("unknown table `{}` in Tier 0 put", put.table))?;
+                let tbl_variant = pascal_case(&tbl.name);
+                let row_name = row_struct_name(&tbl.name);
+                let key_rust =
+                    translate_expr(&put.key, &optional_vars, &cmd_ref_fields, &err_reply)?;
+                writeln!(out, "                let __put_key = {key_rust};").unwrap();
+                if multi_write {
+                    writeln!(
                     out,
                     "                if !__seen_keys.insert(({}, format!(\"{{:?}}\", __put_key))) {{\n\
                          return Verdict::Reject({err_reply});\n\
@@ -387,35 +405,36 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                     tbl.tag
                 )
                 .unwrap();
-            }
-            writeln!(
+                }
+                writeln!(
                 out,
                 "                writes.push(Tier0Write::{tbl_variant}(Row::Put(__put_key, {row_name} {{"
             )
             .unwrap();
-            for f in &tbl.fields {
-                let fid = sanitize_ident(&f.name);
-                let val_rust = match put.set.get(&f.name) {
-                    Some(expr) => {
-                        translate_expr(expr, &optional_vars, &cmd_ref_fields, &err_reply)?
-                    }
-                    None => default_value_for_type(&f.ty),
-                };
-                writeln!(out, "                    {fid}: {val_rust},").unwrap();
+                for f in &tbl.fields {
+                    let fid = sanitize_ident(&f.name);
+                    let val_rust = match put.set.get(&f.name) {
+                        Some(expr) => {
+                            translate_expr(expr, &optional_vars, &cmd_ref_fields, &err_reply)?
+                        }
+                        None => default_value_for_type(&f.ty),
+                    };
+                    writeln!(out, "                    {fid}: {val_rust},").unwrap();
+                }
+                writeln!(out, "                }})));").unwrap();
             }
-            writeln!(out, "                }})));").unwrap();
-        }
-        for del in &rule.delete {
-            let tbl = schema
-                .tables
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&del.table))
-                .ok_or_else(|| format!("unknown table `{}` in Tier 0 delete", del.table))?;
-            let tbl_variant = pascal_case(&tbl.name);
-            let key_rust = translate_expr(&del.key, &optional_vars, &cmd_ref_fields, &err_reply)?;
-            writeln!(out, "                let __del_key = {key_rust};").unwrap();
-            if multi_write {
-                writeln!(
+            for del in &rule.delete {
+                let tbl = schema
+                    .tables
+                    .iter()
+                    .find(|t| t.name.eq_ignore_ascii_case(&del.table))
+                    .ok_or_else(|| format!("unknown table `{}` in Tier 0 delete", del.table))?;
+                let tbl_variant = pascal_case(&tbl.name);
+                let key_rust =
+                    translate_expr(&del.key, &optional_vars, &cmd_ref_fields, &err_reply)?;
+                writeln!(out, "                let __del_key = {key_rust};").unwrap();
+                if multi_write {
+                    writeln!(
                     out,
                     "                if !__seen_keys.insert(({}, format!(\"{{:?}}\", __del_key))) {{\n\
                          return Verdict::Reject({err_reply});\n\
@@ -423,27 +442,27 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                     tbl.tag
                 )
                 .unwrap();
-            }
-            writeln!(
+                }
+                writeln!(
                 out,
                 "                writes.push(Tier0Write::{tbl_variant}(Row::Delete(__del_key)));"
             )
             .unwrap();
+            }
+
+            let reply_expr = format_reply_ctor(
+                schema,
+                &rule.reply.kind,
+                &rule.reply.fields,
+                &optional_vars,
+                &cmd_ref_fields,
+                &err_reply,
+            )?;
+            writeln!(out, "                Verdict::Accept(writes, {reply_expr})").unwrap();
+            writeln!(out, "            }}").unwrap();
         }
 
-        let reply_expr = format_reply_ctor(
-            schema,
-            &rule.reply.kind,
-            &rule.reply.fields,
-            &optional_vars,
-            &cmd_ref_fields,
-            &err_reply,
-        )?;
-        writeln!(out, "                Verdict::Accept(writes, {reply_expr})").unwrap();
-        writeln!(out, "            }}").unwrap();
-    }
-
-    writeln!(
+        writeln!(
         out,
         "        }}\n    }}\n}}\n\n\
          /// Zero-allocation native Rust `dimedb` engine for this application.\n\
@@ -475,24 +494,24 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     )
     .unwrap();
 
-    // Generate typed zero-copy point-read helpers for every table!
-    for t in &schema.tables {
-        let tid = sanitize_ident(&t.name);
-        let kty = rust_type(&t.key).unwrap();
-        let row_name = row_struct_name(&t.name);
-        writeln!(
-            out,
-            "\n    pub fn get_{tid}(&self, key: &{kty}) -> Option<{row_name}> {{\n\
+        // Generate typed zero-copy point-read helpers for every table!
+        for t in &schema.tables {
+            let tid = sanitize_ident(&t.name);
+            let kty = rust_type(&t.key).unwrap();
+            let row_name = row_struct_name(&t.name);
+            writeln!(
+                out,
+                "\n    pub fn get_{tid}(&self, key: &{kty}) -> Option<{row_name}> {{\n\
                  self.engine.read(|s| s.{tid}.get(key).cloned())\n\
              }}"
-        )
-        .unwrap();
-    }
-    writeln!(out, "}}\n").unwrap();
+            )
+            .unwrap();
+        }
+        writeln!(out, "}}\n").unwrap();
 
-    // 6. JSON parsing helpers + `Tier0FusedState` (`impl FusedStateBackend`) so `BeboxEngine`
-    //    executes directly against native `Tier0Engine` in `boxc` builds!
-    writeln!(
+        // 6. JSON parsing helpers + `Tier0FusedState` (`impl FusedStateBackend`) so `BeboxEngine`
+        //    executes directly against native `Tier0Engine` in `boxc` builds!
+        writeln!(
         out,
         "fn parse_u64_json(v: &Value) -> Result<u64, String> {{\n\
              v.as_u64()\n\
@@ -524,20 +543,20 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     )
     .unwrap();
 
-    for t in &schema.tables {
-        let tid = sanitize_ident(&t.name);
-        let parse_k = from_json_expr("key", &t.key);
-        writeln!(
-            out,
-            "        if table.eq_ignore_ascii_case({:?}) {{\n\
+        for t in &schema.tables {
+            let tid = sanitize_ident(&t.name);
+            let parse_k = from_json_expr("key", &t.key);
+            writeln!(
+                out,
+                "        if table.eq_ignore_ascii_case({:?}) {{\n\
                  let k = {parse_k}?;\n\
                  return Ok(s.{tid}.get(&k).map(|r| r.to_json()));\n\
              }}",
-            t.name
-        )
-        .unwrap();
-    }
-    writeln!(
+                t.name
+            )
+            .unwrap();
+        }
+        writeln!(
         out,
         "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
          fn tier0_list_json(s: &Tier0State, table: &str, after: Option<&Value>, limit: usize) -> Result<Value, String> {{\n\
@@ -545,13 +564,13 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     )
     .unwrap();
 
-    for t in &schema.tables {
-        let tid = sanitize_ident(&t.name);
-        let parse_after = from_json_expr("ak", &t.key);
-        let key_json = to_json_expr("(*k)", &t.key);
-        writeln!(
-            out,
-            "        if table.eq_ignore_ascii_case({:?}) {{\n\
+        for t in &schema.tables {
+            let tid = sanitize_ident(&t.name);
+            let parse_after = from_json_expr("ak", &t.key);
+            let key_json = to_json_expr("(*k)", &t.key);
+            writeln!(
+                out,
+                "        if table.eq_ignore_ascii_case({:?}) {{\n\
                  let after_k = match after {{\n\
                      Some(ak) if !ak.is_null() => Some({parse_after}?),\n\
                      _ => None,\n\
@@ -571,11 +590,11 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                  }}\n\
                  return Ok(json!({{ \"rows\": rows, \"next_cursor\": Value::Null }}));\n\
              }}",
-            t.name
-        )
-        .unwrap();
-    }
-    writeln!(
+                t.name
+            )
+            .unwrap();
+        }
+        writeln!(
         out,
         "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
          fn tier0_find_json(s: &Tier0State, table: &str, index: &str, value: &Value, limit: usize) -> Result<Value, String> {{\n\
@@ -583,12 +602,12 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
              let field_name = index.strip_prefix(\"by_\").unwrap_or(index);"
     )
     .unwrap();
-    for t in &schema.tables {
-        let tid = sanitize_ident(&t.name);
-        let key_json = to_json_expr("(*k)", &t.key);
-        writeln!(
-            out,
-            "        if table.eq_ignore_ascii_case({:?}) {{\n\
+        for t in &schema.tables {
+            let tid = sanitize_ident(&t.name);
+            let key_json = to_json_expr("(*k)", &t.key);
+            writeln!(
+                out,
+                "        if table.eq_ignore_ascii_case({:?}) {{\n\
                  let mut matched = Vec::new();\n\
                  for (k, r) in s.{tid}.iter() {{\n\
                      let rj = r.to_json();\n\
@@ -599,48 +618,48 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                  }}\n\
                  return Ok(json!({{ \"rows\": matched }}));\n\
              }}",
-            t.name
-        )
-        .unwrap();
-    }
-    writeln!(
-        out,
-        "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
-         fn tier0_parse_cmd(command: &str, args: &Value) -> Result<Tier0Command, String> {{\n\
-             Ok(match () {{"
-    )
-    .unwrap();
-
-    for c in &schema.commands {
-        let vname = pascal_case(&c.name);
-        if c.fields.is_empty() {
-            writeln!(
-                out,
-                "            _ if command.eq_ignore_ascii_case({:?}) => Tier0Command::{vname},",
-                c.name
+                t.name
             )
             .unwrap();
-        } else {
-            writeln!(
+        }
+        writeln!(
+            out,
+            "        Err(format!(\"unknown table `{{table}}`\"))\n    }}\n\n\
+         fn tier0_parse_cmd(command: &str, args: &Value) -> Result<Tier0Command, String> {{\n\
+             Ok(match () {{"
+        )
+        .unwrap();
+
+        for c in &schema.commands {
+            let vname = pascal_case(&c.name);
+            if c.fields.is_empty() {
+                writeln!(
+                    out,
+                    "            _ if command.eq_ignore_ascii_case({:?}) => Tier0Command::{vname},",
+                    c.name
+                )
+                .unwrap();
+            } else {
+                writeln!(
                 out,
                 "            _ if command.eq_ignore_ascii_case({:?}) => Tier0Command::{vname} {{",
                 c.name
             )
             .unwrap();
-            for f in &c.fields {
-                let fid = sanitize_ident(&f.name);
-                let get_arg = format!(
-                    "args.get({:?}).ok_or_else(|| format!(\"missing required field `{}` for command `{}`\"))?",
-                    f.name, f.name, c.name
-                );
-                let parsed = from_json_expr(&get_arg, &f.ty);
-                writeln!(out, "                {fid}: {parsed}?,",).unwrap();
+                for f in &c.fields {
+                    let fid = sanitize_ident(&f.name);
+                    let get_arg = format!(
+                        "args.get({:?}).ok_or_else(|| format!(\"missing required field `{}` for command `{}`\"))?",
+                        f.name, f.name, c.name
+                    );
+                    let parsed = from_json_expr(&get_arg, &f.ty);
+                    writeln!(out, "                {fid}: {parsed}?,",).unwrap();
+                }
+                writeln!(out, "            }},").unwrap();
             }
-            writeln!(out, "            }},").unwrap();
         }
-    }
 
-    writeln!(
+        writeln!(
         out,
         "            _ => return Err(format!(\"unknown command `{{command}}`\")),\n\
              }})\n    }}\n\n\
@@ -671,12 +690,12 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     )
     .unwrap();
 
-    for t in &schema.tables {
-        let tbl_variant = pascal_case(&t.name);
-        let key_json = to_json_expr("k", &t.key);
-        writeln!(
-            out,
-            "                    Tier0Write::{tbl_variant}(Row::Put(k, r)) => {{\n\
+        for t in &schema.tables {
+            let tbl_variant = pascal_case(&t.name);
+            let key_json = to_json_expr("k", &t.key);
+            writeln!(
+                out,
+                "                    Tier0Write::{tbl_variant}(Row::Put(k, r)) => {{\n\
                          changes.push(DynamicRowChange {{\n\
                              table: {:?}.to_string(),\n\
                              key: {key_json},\n\
@@ -690,12 +709,12 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
                              row: None,\n\
                          }});\n\
                      }}",
-            t.name, t.name
-        )
-        .unwrap();
-    }
+                t.name, t.name
+            )
+            .unwrap();
+        }
 
-    writeln!(
+        writeln!(
         out,
         "                }}\n\
              }}\n\
@@ -816,296 +835,301 @@ pub fn generate_tier0_state_module(schema: &DynamicSchema) -> Result<String, Str
     )
     .unwrap();
 
-    Ok(out)
-}
-
-fn to_json_expr(val_expr: &str, ty: &str) -> String {
-    match ty.trim() {
-        "u128" | "i128" => format!("Value::String(({val_expr}).to_string())"),
-        "()" => "Value::Null".to_string(),
-        _ => format!("json!({val_expr})"),
+        Ok(out)
     }
-}
 
-fn from_json_expr(val_expr: &str, ty: &str) -> String {
-    match ty.trim() {
-        "u8" => format!(
-            "parse_u64_json({val_expr}).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()))"
-        ),
-        "u16" => format!(
-            "parse_u64_json({val_expr}).and_then(|v| u16::try_from(v).map_err(|e| e.to_string()))"
-        ),
-        "u32" => format!(
-            "parse_u64_json({val_expr}).and_then(|v| u32::try_from(v).map_err(|e| e.to_string()))"
-        ),
-        "u64" => format!("parse_u64_json({val_expr})"),
-        "u128" => format!("parse_u128_json({val_expr})"),
-        "i32" => format!(
-            "parse_i64_json({val_expr}).and_then(|v| i32::try_from(v).map_err(|e| e.to_string()))"
-        ),
-        "i64" => format!("parse_i64_json({val_expr})"),
-        "i128" => format!("parse_i128_json({val_expr})"),
-        "bool" => format!("{val_expr}.as_bool().ok_or_else(|| \"expected bool\".to_string())"),
-        "String" | "string" | "str" => format!(
-            "{val_expr}.as_str().map(String::from).ok_or_else(|| \"expected string\".to_string())"
-        ),
-        "bytes" | "Vec<u8>" => format!(
-            "serde_json::from_value::<Vec<u8>>(({val_expr}).clone()).map_err(|e| e.to_string())"
-        ),
-        "()" => "Ok::<(), String>(())".to_string(),
-        _ => "Err::<(), String>(\"unsupported type\".to_string())".to_string(),
-    }
-}
-
-fn format_reply_ctor(
-    schema: &DynamicSchema,
-    kind: &str,
-    fields: &std::collections::BTreeMap<String, String>,
-    optional_vars: &BTreeSet<String>,
-    cmd_fields: &BTreeSet<String>,
-    err_reply: &str,
-) -> Result<String, String> {
-    let vname = pascal_case(kind);
-    let rep = schema
-        .replies
-        .iter()
-        .find(|r| r.name.eq_ignore_ascii_case(kind));
-    match rep {
-        Some(r) if !r.fields.is_empty() => {
-            let mut parts = Vec::new();
-            for f in &r.fields {
-                let fid = sanitize_ident(&f.name);
-                let val = match fields.get(&f.name) {
-                    Some(e) => translate_expr(e, optional_vars, cmd_fields, err_reply)?,
-                    None => default_value_for_type(&f.ty),
-                };
-                parts.push(format!("{fid}: {val}"));
-            }
-            Ok(format!("Tier0Reply::{vname} {{ {} }}", parts.join(", ")))
+    fn to_json_expr(val_expr: &str, ty: &str) -> String {
+        match ty.trim() {
+            "u128" | "i128" => format!("Value::String(({val_expr}).to_string())"),
+            "()" => "Value::Null".to_string(),
+            _ => format!("json!({val_expr})"),
         }
-        _ => Ok(format!("Tier0Reply::{vname}")),
     }
-}
 
-fn translate_expr(
-    raw: &str,
-    optional_vars: &BTreeSet<String>,
-    cmd_fields: &BTreeSet<String>,
-    err_reply: &str,
-) -> Result<String, String> {
-    try_translate_expr(raw, optional_vars, cmd_fields, err_reply)
-        .ok_or_else(|| format!("unsupported Tier 0 rule expression `{raw}`"))
-}
+    fn from_json_expr(val_expr: &str, ty: &str) -> String {
+        match ty.trim() {
+            "u8" => format!(
+                "parse_u64_json({val_expr}).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()))"
+            ),
+            "u16" => format!(
+                "parse_u64_json({val_expr}).and_then(|v| u16::try_from(v).map_err(|e| e.to_string()))"
+            ),
+            "u32" => format!(
+                "parse_u64_json({val_expr}).and_then(|v| u32::try_from(v).map_err(|e| e.to_string()))"
+            ),
+            "u64" => format!("parse_u64_json({val_expr})"),
+            "u128" => format!("parse_u128_json({val_expr})"),
+            "i32" => format!(
+                "parse_i64_json({val_expr}).and_then(|v| i32::try_from(v).map_err(|e| e.to_string()))"
+            ),
+            "i64" => format!("parse_i64_json({val_expr})"),
+            "i128" => format!("parse_i128_json({val_expr})"),
+            "bool" => format!("{val_expr}.as_bool().ok_or_else(|| \"expected bool\".to_string())"),
+            "String" | "string" | "str" => format!(
+                "{val_expr}.as_str().map(String::from).ok_or_else(|| \"expected string\".to_string())"
+            ),
+            "bytes" | "Vec<u8>" => format!(
+                "serde_json::from_value::<Vec<u8>>(({val_expr}).clone()).map_err(|e| e.to_string())"
+            ),
+            "()" => "Ok::<(), String>(())".to_string(),
+            _ => "Err::<(), String>(\"unsupported type\".to_string())".to_string(),
+        }
+    }
 
-fn try_translate_expr(
-    raw: &str,
-    optional_vars: &BTreeSet<String>,
-    cmd_fields: &BTreeSet<String>,
-    err_reply: &str,
-) -> Option<String> {
-    let mut trimmed = raw.trim();
-    while trimmed.starts_with('(') && trimmed.ends_with(')') && is_wrapped_in_parens(trimmed) {
-        trimmed = trimmed[1..trimmed.len() - 1].trim();
-    }
-    if let Some((lhs, rhs)) = split_top_level(trimmed, "||") {
-        return Some(format!(
-            "({}) || ({})",
-            try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
-            try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
-        ));
-    }
-    if let Some((lhs, rhs)) = split_top_level(trimmed, "&&") {
-        return Some(format!(
-            "({}) && ({})",
-            try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
-            try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
-        ));
-    }
-    for op in ["==", "!=", ">=", "<=", ">", "<"] {
-        if let Some((lhs, rhs)) = split_top_level(trimmed, op) {
-            let l = lhs.trim();
-            let r = rhs.trim();
-            if r == "null"
-                && optional_vars.contains(&sanitize_ident(l))
-                && (op == "==" || op == "!=")
-            {
-                let id = sanitize_ident(l);
-                return Some(if op == "==" {
-                    format!("{id}.is_none()")
-                } else {
-                    format!("{id}.is_some()")
-                });
+    fn format_reply_ctor(
+        schema: &DynamicSchema,
+        kind: &str,
+        fields: &std::collections::BTreeMap<String, String>,
+        optional_vars: &BTreeSet<String>,
+        cmd_fields: &BTreeSet<String>,
+        err_reply: &str,
+    ) -> Result<String, String> {
+        let vname = pascal_case(kind);
+        let rep = schema
+            .replies
+            .iter()
+            .find(|r| r.name.eq_ignore_ascii_case(kind));
+        match rep {
+            Some(r) if !r.fields.is_empty() => {
+                let mut parts = Vec::new();
+                for f in &r.fields {
+                    let fid = sanitize_ident(&f.name);
+                    let val = match fields.get(&f.name) {
+                        Some(e) => translate_expr(e, optional_vars, cmd_fields, err_reply)?,
+                        None => default_value_for_type(&f.ty),
+                    };
+                    parts.push(format!("{fid}: {val}"));
+                }
+                Ok(format!("Tier0Reply::{vname} {{ {} }}", parts.join(", ")))
             }
+            _ => Ok(format!("Tier0Reply::{vname}")),
+        }
+    }
+
+    fn translate_expr(
+        raw: &str,
+        optional_vars: &BTreeSet<String>,
+        cmd_fields: &BTreeSet<String>,
+        err_reply: &str,
+    ) -> Result<String, String> {
+        try_translate_expr(raw, optional_vars, cmd_fields, err_reply)
+            .ok_or_else(|| format!("unsupported Tier 0 rule expression `{raw}`"))
+    }
+
+    fn try_translate_expr(
+        raw: &str,
+        optional_vars: &BTreeSet<String>,
+        cmd_fields: &BTreeSet<String>,
+        err_reply: &str,
+    ) -> Option<String> {
+        let mut trimmed = raw.trim();
+        while trimmed.starts_with('(') && trimmed.ends_with(')') && is_wrapped_in_parens(trimmed) {
+            trimmed = trimmed[1..trimmed.len() - 1].trim();
+        }
+        if let Some((lhs, rhs)) = split_top_level(trimmed, "||") {
             return Some(format!(
-                "({}) {op} ({})",
-                try_translate_expr(l, optional_vars, cmd_fields, err_reply)?,
-                try_translate_expr(r, optional_vars, cmd_fields, err_reply)?
+                "({}) || ({})",
+                try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
+                try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
             ));
         }
-    }
-    if let Some((lhs, rhs)) = split_top_level(trimmed, "+") {
-        return Some(format!(
-            "match ({}).checked_add({}) {{ Some(__v) => __v, None => return Verdict::Reject({err_reply}) }}",
-            try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
-            try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
-        ));
-    }
-    if let Some((lhs, rhs)) = split_top_level(trimmed, "-") {
-        return Some(format!(
-            "match ({}).checked_sub({}) {{ Some(__v) => __v, None => return Verdict::Reject({err_reply}) }}",
-            try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
-            try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
-        ));
-    }
-    if let Some(inner) = trimmed.strip_prefix('!') {
-        return Some(format!(
-            "!({})",
-            try_translate_expr(inner, optional_vars, cmd_fields, err_reply)?
-        ));
-    }
-    if matches!(trimmed, "true" | "false" | "now_ms") {
-        return Some(trimmed.to_string());
-    }
-    if trimmed
-        .strip_prefix('-')
-        .unwrap_or(trimmed)
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '_')
-        && trimmed.chars().any(|c| c.is_ascii_digit())
-    {
-        return Some(trimmed.to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix("cmd.")
-        && is_simple_ident(rest)
-    {
-        let fid = sanitize_ident(rest);
-        if cmd_fields.contains(&fid) {
-            return Some(format!("(*{fid}).clone()"));
+        if let Some((lhs, rhs)) = split_top_level(trimmed, "&&") {
+            return Some(format!(
+                "({}) && ({})",
+                try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
+                try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
+            ));
         }
-        return Some(fid);
-    }
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        if !inner.contains('"') && !inner.contains('\\') {
-            return Some(format!("{inner:?}.to_string()"));
+        for op in ["==", "!=", ">=", "<=", ">", "<"] {
+            if let Some((lhs, rhs)) = split_top_level(trimmed, op) {
+                let l = lhs.trim();
+                let r = rhs.trim();
+                if r == "null"
+                    && optional_vars.contains(&sanitize_ident(l))
+                    && (op == "==" || op == "!=")
+                {
+                    let id = sanitize_ident(l);
+                    return Some(if op == "==" {
+                        format!("{id}.is_none()")
+                    } else {
+                        format!("{id}.is_some()")
+                    });
+                }
+                return Some(format!(
+                    "({}) {op} ({})",
+                    try_translate_expr(l, optional_vars, cmd_fields, err_reply)?,
+                    try_translate_expr(r, optional_vars, cmd_fields, err_reply)?
+                ));
+            }
         }
-        return None;
-    }
-    if let Some((var_raw, field_raw)) = trimmed.split_once('.')
-        && is_simple_ident(var_raw)
-        && is_simple_ident(field_raw)
-    {
-        let var = sanitize_ident(var_raw);
-        let field = sanitize_ident(field_raw);
-        if optional_vars.contains(&var) {
+        if let Some((lhs, rhs)) = split_top_level(trimmed, "+") {
+            return Some(format!(
+                "match ({}).checked_add({}) {{ Some(__v) => __v, None => return Verdict::Reject({err_reply}) }}",
+                try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
+                try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
+            ));
+        }
+        if let Some((lhs, rhs)) = split_top_level(trimmed, "-") {
+            return Some(format!(
+                "match ({}).checked_sub({}) {{ Some(__v) => __v, None => return Verdict::Reject({err_reply}) }}",
+                try_translate_expr(lhs, optional_vars, cmd_fields, err_reply)?,
+                try_translate_expr(rhs, optional_vars, cmd_fields, err_reply)?
+            ));
+        }
+        if let Some(inner) = trimmed.strip_prefix('!') {
+            return Some(format!(
+                "!({})",
+                try_translate_expr(inner, optional_vars, cmd_fields, err_reply)?
+            ));
+        }
+        if matches!(trimmed, "true" | "false" | "now_ms") {
+            return Some(trimmed.to_string());
+        }
+        if trimmed
+            .strip_prefix('-')
+            .unwrap_or(trimmed)
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '_')
+            && trimmed.chars().any(|c| c.is_ascii_digit())
+        {
+            return Some(trimmed.to_string());
+        }
+        if let Some(rest) = trimmed.strip_prefix("cmd.")
+            && is_simple_ident(rest)
+        {
+            let fid = sanitize_ident(rest);
+            if cmd_fields.contains(&fid) {
+                return Some(format!("(*{fid}).clone()"));
+            }
+            return Some(fid);
+        }
+        if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if !inner.contains('"') && !inner.contains('\\') {
+                return Some(format!("{inner:?}.to_string()"));
+            }
             return None;
         }
-        return Some(format!("{var}.{field}.clone()"));
+        if let Some((var_raw, field_raw)) = trimmed.split_once('.')
+            && is_simple_ident(var_raw)
+            && is_simple_ident(field_raw)
+        {
+            let var = sanitize_ident(var_raw);
+            let field = sanitize_ident(field_raw);
+            if optional_vars.contains(&var) {
+                return None;
+            }
+            return Some(format!("{var}.{field}.clone()"));
+        }
+        None
     }
-    None
-}
 
-fn is_simple_ident(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn is_wrapped_in_parens(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
-        return false;
+    fn is_simple_ident(s: &str) -> bool {
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     }
-    let mut depth = 0usize;
-    let mut in_str = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'"' {
-            in_str = !in_str;
-        } else if !in_str {
-            if b == b'(' {
-                depth += 1;
-            } else if b == b')' {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && i + 1 < bytes.len() {
-                    return false;
+
+    fn is_wrapped_in_parens(s: &str) -> bool {
+        let bytes = s.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut in_str = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'"' {
+                in_str = !in_str;
+            } else if !in_str {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        return false;
+                    }
                 }
             }
         }
+        depth == 0 && !in_str
     }
-    depth == 0 && !in_str
-}
 
-fn split_top_level<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
-    let bytes = s.as_bytes();
-    let op_bytes = op.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut i = 0;
-    while i + op_bytes.len() <= bytes.len() {
-        let c = bytes[i];
-        if c == b'"' {
-            in_str = !in_str;
-        } else if !in_str {
-            if c == b'(' {
-                depth += 1;
-            } else if c == b')' {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0 && &bytes[i..i + op_bytes.len()] == op_bytes {
-                if op.len() == 1
-                    && (op == ">" || op == "<")
-                    && i + 1 < bytes.len()
-                    && bytes[i + 1] == b'='
-                {
-                    i += 2;
-                    continue;
+    fn split_top_level<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+        let bytes = s.as_bytes();
+        let op_bytes = op.as_bytes();
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut i = 0;
+        while i + op_bytes.len() <= bytes.len() {
+            let c = bytes[i];
+            if c == b'"' {
+                in_str = !in_str;
+            } else if !in_str {
+                if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth = depth.saturating_sub(1);
+                } else if depth == 0 && &bytes[i..i + op_bytes.len()] == op_bytes {
+                    if op.len() == 1
+                        && (op == ">" || op == "<")
+                        && i + 1 < bytes.len()
+                        && bytes[i + 1] == b'='
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if op == "-" && s[..i].trim().is_empty() {
+                        i += 1;
+                        continue;
+                    }
+                    return Some((&s[..i], &s[i + op_bytes.len()..]));
                 }
-                if op == "-" && s[..i].trim().is_empty() {
-                    i += 1;
-                    continue;
-                }
-                return Some((&s[..i], &s[i + op_bytes.len()..]));
             }
+            i += 1;
         }
-        i += 1;
+        None
     }
-    None
-}
 
-fn rust_type(ty: &str) -> Option<&'static str> {
-    match ty.trim() {
-        "u8" => Some("u8"),
-        "u16" => Some("u16"),
-        "u32" => Some("u32"),
-        "u64" => Some("u64"),
-        "u128" => Some("u128"),
-        "i32" => Some("i32"),
-        "i64" => Some("i64"),
-        "i128" => Some("i128"),
-        "bool" => Some("bool"),
-        "String" | "string" | "str" => Some("String"),
-        "bytes" | "Vec<u8>" => Some("Vec<u8>"),
-        "()" => Some("()"),
-        _ => None,
+    fn rust_type(ty: &str) -> Option<&'static str> {
+        match ty.trim() {
+            "u8" => Some("u8"),
+            "u16" => Some("u16"),
+            "u32" => Some("u32"),
+            "u64" => Some("u64"),
+            "u128" => Some("u128"),
+            "i32" => Some("i32"),
+            "i64" => Some("i64"),
+            "i128" => Some("i128"),
+            "bool" => Some("bool"),
+            "String" | "string" | "str" => Some("String"),
+            "bytes" | "Vec<u8>" => Some("Vec<u8>"),
+            "()" => Some("()"),
+            _ => None,
+        }
+    }
+
+    fn default_value_for_type(ty: &str) -> String {
+        match ty.trim() {
+            "String" | "string" | "str" => "String::new()".into(),
+            "bytes" | "Vec<u8>" => "Vec::new()".into(),
+            "bool" => "false".into(),
+            "()" => "()".into(),
+            _ => "0".into(),
+        }
+    }
+
+    fn row_struct_name(table: &str) -> String {
+        format!("{}Row", pascal_case(table))
     }
 }
 
-fn default_value_for_type(ty: &str) -> String {
-    match ty.trim() {
-        "String" | "string" | "str" => "String::new()".into(),
-        "bytes" | "Vec<u8>" => "Vec::new()".into(),
-        "bool" => "false".into(),
-        "()" => "()".into(),
-        _ => "0".into(),
-    }
-}
+#[cfg(feature = "state")]
+pub use state_tier0::{can_fuse_tier0, generate_tier0_state_module};
 
-fn row_struct_name(table: &str) -> String {
-    format!("{}Row", pascal_case(table))
-}
-
+#[cfg(any(feature = "state", feature = "sql"))]
 fn pascal_case(s: &str) -> String {
     let mut out = String::new();
     let mut upper_next = true;
@@ -1124,6 +1148,7 @@ fn pascal_case(s: &str) -> String {
     if out.is_empty() { "Item".into() } else { out }
 }
 
+#[cfg(any(feature = "state", feature = "sql"))]
 fn sanitize_ident(s: &str) -> String {
     let mut cleaned: String = s
         .chars()
