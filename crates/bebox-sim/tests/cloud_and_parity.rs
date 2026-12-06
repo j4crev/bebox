@@ -713,15 +713,41 @@ handler = "handlers/wallet.ts#create"
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             let j = parse_json(&bytes);
             assert_eq!(j["ok"], true);
-            assert_eq!(j["active_version"], 1);
-            assert_eq!(j["bebox_version"], bebox_runtime::BEBOX_VERSION);
-            assert_eq!(j["bebox_version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(j["status"], "ok");
+            // Public `/_bebox/health` MUST NOT expose internal app/version metadata.
+            assert!(j.get("app").is_none());
+            assert!(j.get("active_version").is_none());
+            assert!(j.get("bebox_version").is_none());
             ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(ready, "HTTPS server `/_bebox/health` did not become ready");
+
+    // Authenticated admin `GET /_bebox/health` DOES return runtime metadata!
+    let admin_health_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("{base_url}/_bebox/health"))
+        .header("authorization", "Bearer cloud-admin-secret")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let admin_health_resp = insecure_client
+        .request(admin_health_req)
+        .await
+        .expect("admin HTTPS health");
+    assert_eq!(admin_health_resp.status(), StatusCode::OK);
+    let ah_bytes = admin_health_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let ah = parse_json(&ah_bytes);
+    assert_eq!(ah["ok"], true);
+    assert_eq!(ah["active_version"], 1);
+    assert_eq!(ah["bebox_version"], bebox_runtime::BEBOX_VERSION);
+    assert_eq!(ah["bebox_version"], env!("CARGO_PKG_VERSION"));
 
     // 1. Subscribe to `GET /events/accounts` SSE stream over HTTPS!
     let sse_req = http::Request::builder()
@@ -918,8 +944,8 @@ handler = "handlers/info.ts#info"
     let sim_json = parse_json(&sim_resp.body);
     assert_eq!(sim_json["version"], expected);
 
-    // 2. Live HTTP server exposes `bebox_version` on main `/_bebox/health`,
-    //    dedicated admin `/_bebox/health`, `/_bebox/status`, and `ctx.version` in handlers.
+    // 2. Live HTTP server strips metadata from unauthenticated `/_bebox/health` (main & admin),
+    //    while authenticated admin `/_bebox/health`, `/_bebox/status`, and `ctx.version` report `bebox_version`.
     let outbound = Arc::new(HyperOutbound::new(tokio::runtime::Handle::current()));
     let client = outbound.client().clone();
     let engine = BeboxEngine::open_from_source(
@@ -953,8 +979,10 @@ handler = "handlers/info.ts#info"
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             let j = parse_json(&bytes);
             assert_eq!(j["ok"], true);
-            assert_eq!(j["app"], "version-check");
-            assert_eq!(j["bebox_version"], expected);
+            assert_eq!(j["status"], "ok");
+            assert!(j.get("app").is_none());
+            assert!(j.get("active_version").is_none());
+            assert!(j.get("bebox_version").is_none());
             ready = true;
             break;
         }
@@ -962,10 +990,33 @@ handler = "handlers/info.ts#info"
     }
     assert!(ready, "main /_bebox/health did not become ready");
 
-    // Dedicated admin `/_bebox/health`
+    // Unauthenticated dedicated admin `/_bebox/health` returns minimal liveness payload only.
+    let unauth_admin_health_req = http::Request::builder()
+        .method("GET")
+        .uri(format!("{admin_base}/_bebox/health"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let unauth_admin_health_resp = client
+        .request(unauth_admin_health_req)
+        .await
+        .expect("unauth admin health");
+    assert_eq!(unauth_admin_health_resp.status(), StatusCode::OK);
+    let unauth_admin_health = parse_json(
+        &unauth_admin_health_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    );
+    assert_eq!(unauth_admin_health["ok"], true);
+    assert!(unauth_admin_health.get("bebox_version").is_none());
+
+    // Authenticated dedicated admin `/_bebox/health` returns full metadata.
     let admin_health_req = http::Request::builder()
         .method("GET")
         .uri(format!("{admin_base}/_bebox/health"))
+        .header("authorization", "Bearer ver-admin-secret")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let admin_health_resp = client
@@ -981,6 +1032,8 @@ handler = "handlers/info.ts#info"
             .unwrap()
             .to_bytes(),
     );
+    assert_eq!(admin_health["app"], "version-check");
+    assert_eq!(admin_health["active_version"], 1);
     assert_eq!(admin_health["bebox_version"], expected);
 
     // Dedicated admin `/_bebox/status`

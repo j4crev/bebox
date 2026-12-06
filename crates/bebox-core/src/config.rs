@@ -140,6 +140,12 @@ pub struct StreamRoute {
     /// Optional authenticated claim path (e.g. `"sub"` or `"claims.org_id"`) bound to the stream filter key.
     #[serde(default)]
     pub key_claim: Option<String>,
+    /// Optional `unsworn` claim/policy requirement (e.g. `require = { role = "admin" }` or expression string).
+    #[serde(default)]
+    pub require: Option<TomlValue>,
+    /// Optional `unsworn` IP allowlist/policy for this stream (e.g. `ip = ["10.0.0.0/8"]`).
+    #[serde(default)]
+    pub ip: Option<TomlValue>,
 }
 
 /// Declarative background job queue consumer (`[[job]]` in `bebox.toml`).
@@ -931,10 +937,14 @@ pub fn pack_cartridge(
                 let d = normalize_rel(dir).trim_matches('/').to_string();
                 if let Ok(entries) = source.list(&d) {
                     for rel in entries {
+                        let norm_rel = normalize_rel(&rel);
+                        if is_hidden_static_path(&norm_rel) {
+                            continue;
+                        }
                         let full = if d.is_empty() || d == "." {
-                            normalize_rel(&rel)
+                            norm_rel
                         } else {
-                            format!("{d}/{}", normalize_rel(&rel))
+                            format!("{d}/{norm_rel}")
                         };
                         files.insert(full);
                     }
@@ -1286,7 +1296,31 @@ fn compile_project_inner(
         None => AdminConfig::default(),
     };
     if let Some(ref tok) = admin.token {
-        admin.token = Some(resolve_env_template(source, tok, symbolic)?);
+        let resolved = resolve_env_template(source, tok, symbolic)?;
+        if !symbolic && resolved.trim().is_empty() {
+            return Err(
+                "`[admin].token` resolved to an empty value; refusing to fall back to unauthenticated admin access"
+                    .to_string(),
+            );
+        }
+        admin.token = Some(resolved);
+    }
+    if let Some(ref raw_listen) = admin.listen {
+        let resolved_listen = resolve_env_template(source, raw_listen, symbolic)?;
+        if (!symbolic || !resolved_listen.contains("__BEBOX_ENV_"))
+            && !is_loopback_addr(&resolved_listen)
+            && admin
+                .token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(format!(
+                "`[admin].token` is required when `[admin].listen` binds non-loopback address `{resolved_listen}`"
+            ));
+        }
+        admin.listen = Some(resolved_listen);
     }
 
     let mut cluster: Option<ClusterConfig> = match table.remove("cluster") {
@@ -1298,16 +1332,35 @@ fn compile_project_inner(
     };
     if let Some(ref mut c) = cluster {
         if let Some(ref tok) = c.auth_token {
-            c.auth_token = Some(resolve_env_template(source, tok, symbolic)?);
+            let resolved = resolve_env_template(source, tok, symbolic)?;
+            if !symbolic && resolved.trim().is_empty() {
+                return Err(
+                    "`[cluster].auth_token` resolved to an empty value; refusing to start with an empty cluster secret"
+                        .to_string(),
+                );
+            }
+            c.auth_token = Some(resolved);
         }
-        if !is_loopback_addr(&c.listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
+        if !is_loopback_addr(&c.listen)
+            && c.auth_token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
             return Err(format!(
                 "`[cluster].auth_token` is required when listening on non-loopback address `{}`",
                 c.listen
             ));
         }
         let state_listen = c.effective_state_listen();
-        if !is_loopback_addr(&state_listen) && c.auth_token.as_deref().unwrap_or("").is_empty() {
+        if !is_loopback_addr(&state_listen)
+            && c.auth_token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
             return Err(format!(
                 "`[cluster].auth_token` is required when `[cluster].state_listen` binds non-loopback address `{state_listen}`"
             ));
@@ -1781,17 +1834,40 @@ fn compile_project_inner(
             .entry("route")
             .or_insert_with(|| TomlValue::Array(Vec::new()));
         if let Some(route_arr) = route_entry.as_array_mut() {
+            let mut seen_stream_paths = std::collections::BTreeSet::new();
             for stream in &streams {
+                if !seen_stream_paths.insert(stream.path.clone()) {
+                    return Err(format!(
+                        "duplicate `[[stream]]` path `{}`",
+                        stream.path
+                    ));
+                }
+                if stream.path.starts_with("/_bebox/") || stream.path == "/_bebox" {
+                    return Err(format!(
+                        "`[[stream]]` path `{}` cannot use reserved `/_bebox` prefix",
+                        stream.path
+                    ));
+                }
                 let already_has_route = route_arr.iter().any(|r| {
                     let same_path = r.get("path").and_then(TomlValue::as_str) == Some(&stream.path);
-                    let m_ok = r
+                    let single_get = r
                         .get("method")
                         .and_then(TomlValue::as_str)
                         .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
-                    same_path && m_ok
+                    let multi_get = r
+                        .get("methods")
+                        .and_then(TomlValue::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|v| v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET")))
+                        });
+                    same_path && (single_get || multi_get)
                 });
                 if already_has_route {
-                    continue;
+                    return Err(format!(
+                        "`[[stream]]` `{}` collides with an existing `GET` `[[route]]` on the same path; remove the colliding route so stream auth cannot be bypassed",
+                        stream.path
+                    ));
                 }
                 let mut r_tbl = toml::Table::new();
                 r_tbl.insert("path".into(), TomlValue::String(stream.path.clone()));
@@ -1816,6 +1892,12 @@ fn compile_project_inner(
                     } else {
                         r_tbl.insert("auth".into(), TomlValue::String("none".into()));
                     }
+                }
+                if let Some(ref req_policy) = stream.require {
+                    r_tbl.insert("require".into(), req_policy.clone());
+                }
+                if let Some(ref ip_policy) = stream.ip {
+                    r_tbl.insert("ip".into(), ip_policy.clone());
                 }
                 route_arr.push(TomlValue::Table(r_tbl));
             }
@@ -1861,6 +1943,17 @@ fn compile_project_inner(
             errors.join("\n  - ")
         ));
     }
+
+    validate_static_route_dirs(
+        &unsworn_project,
+        config_file,
+        state_config.as_ref(),
+        sql_config.as_ref(),
+        tls.as_ref(),
+        &jobs,
+        &crons,
+        &workflows,
+    )?;
 
     Ok(CompiledBebox {
         app,
@@ -2121,4 +2214,206 @@ fn synthesize_dimedb_toml(app: &AppConfig, db_table: &toml::Table) -> Result<Str
     }
 
     toml::to_string(&out).map_err(|e| format!("failed to synthesize dimedb schema: {e}"))
+}
+
+/// Returns `true` if any path segment in `rel` is a hidden dotfile/dotdir
+/// (other than `.well-known`) or parent-traversal segment.
+pub fn is_hidden_static_path(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(|seg| {
+        if seg.is_empty() {
+            return false;
+        }
+        seg == "." || seg == ".." || (seg.starts_with('.') && seg != ".well-known")
+    })
+}
+
+fn clean_relative_project_path(raw: &str) -> Option<String> {
+    if raw.contains('\0') || raw.contains('\\') {
+        return None;
+    }
+    let p = std::path::Path::new(raw);
+    if p.is_absolute() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(os) => {
+                let s = os.to_str()?;
+                if s != "." {
+                    parts.push(s);
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn rel_paths_overlap(dir: &str, other: &str) -> bool {
+    if dir.is_empty() || other.is_empty() {
+        return true;
+    }
+    dir == other
+        || other.starts_with(&format!("{dir}/"))
+        || dir.starts_with(&format!("{other}/"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_static_route_dirs(
+    project: &Project,
+    config_file: &str,
+    state_config: Option<&StateConfig>,
+    sql_config: Option<&SqlConfig>,
+    tls: Option<&TlsConfig>,
+    jobs: &[JobConfig],
+    crons: &[CronConfig],
+    workflows: &[WorkflowConfig],
+) -> Result<(), String> {
+    let mut static_dirs = Vec::new();
+    for route in &project.routes {
+        if let project::Action::Static { dir, .. } = &route.action {
+            static_dirs.push(dir.as_str());
+        }
+    }
+    if static_dirs.is_empty() {
+        return Ok(());
+    }
+
+    let mut protected: Vec<(&str, String)> = Vec::new();
+    if let Some(c) = clean_relative_project_path(config_file)
+        && !c.is_empty()
+    {
+        protected.push(("config file", c));
+    }
+    protected.push(("lockfile", "bebox.lock".to_string()));
+    protected.push(("lockfile", "dimedb.lock".to_string()));
+
+    if let Some(sc) = state_config {
+        if let Some(d) = clean_relative_project_path(&sc.dir)
+            && !d.is_empty()
+        {
+            protected.push(("`[state].dir`", d));
+        }
+        if let Some(ref s) = sc.schema
+            && let Some(p) = clean_relative_project_path(s)
+            && !p.is_empty()
+        {
+            protected.push(("`[state].schema`", p));
+        }
+        if let Some(ref r) = sc.rules
+            && let Some(p) = clean_relative_project_path(r)
+            && !p.is_empty()
+        {
+            protected.push(("`[state].rules`", p));
+        }
+    }
+    if let Some(sc) = sql_config {
+        if let Some(d) = clean_relative_project_path(&sc.dir)
+            && !d.is_empty()
+        {
+            protected.push(("`[sql].dir`", d));
+        }
+        if let Some(ref s) = sc.schema
+            && let Some(p) = clean_relative_project_path(s)
+            && !p.is_empty()
+        {
+            protected.push(("`[sql].schema`", p));
+        }
+    }
+    if let Some(t) = tls {
+        if let Some(d) = clean_relative_project_path(t.effective_cache_dir())
+            && !d.is_empty()
+        {
+            protected.push(("`[tls].cache_dir`", d));
+        }
+        if let Some(ref c) = t.cert
+            && let Some(p) = clean_relative_project_path(c)
+            && !p.is_empty()
+        {
+            protected.push(("`[tls].cert`", p));
+        }
+        if let Some(ref k) = t.key
+            && let Some(p) = clean_relative_project_path(k)
+            && !p.is_empty()
+        {
+            protected.push(("`[tls].key`", p));
+        }
+    }
+
+    let mut push_handler = |file: &str| {
+        if file.ends_with(".__sse") {
+            return;
+        }
+        if let Some(p) = clean_relative_project_path(file)
+            && !p.is_empty()
+        {
+            protected.push(("handler source", p));
+        }
+    };
+    for route in &project.routes {
+        if let project::Action::Handler(h) = &route.action {
+            push_handler(&h.file);
+        }
+        if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
+            for b in list {
+                push_handler(&b.file);
+            }
+        }
+        if let Some(unsworn_core::config::OrOff::On(list)) = &route.high.before {
+            for b in list {
+                push_handler(&b.file);
+            }
+        }
+    }
+    for func in project.functions.values() {
+        push_handler(&func.handler.file);
+    }
+    for job in jobs {
+        if let Ok((f, _)) = split_handler_ref(&job.handler) {
+            push_handler(&f);
+        }
+    }
+    for cron in crons {
+        if let Some(ref h) = cron.handler
+            && let Ok((f, _)) = split_handler_ref(h)
+        {
+            push_handler(&f);
+        }
+    }
+    for wf in workflows {
+        if let Ok((f, _)) = split_handler_ref(&wf.handler) {
+            push_handler(&f);
+        }
+    }
+
+    for raw_dir in static_dirs {
+        let Some(clean_dir) = clean_relative_project_path(raw_dir) else {
+            return Err(format!(
+                "`static.dir` `{raw_dir}` must be a safe project-relative directory without `..` or absolute paths"
+            ));
+        };
+        if clean_dir.is_empty() {
+            return Err(
+                "`static.dir` cannot be the project root (`.`); serve a dedicated subdirectory such as `public`"
+                    .to_string(),
+            );
+        }
+        if is_hidden_static_path(&clean_dir) {
+            return Err(format!(
+                "`static.dir` `{raw_dir}` cannot point inside a hidden dot-directory"
+            ));
+        }
+        for (kind, target) in &protected {
+            if rel_paths_overlap(&clean_dir, target) {
+                return Err(format!(
+                    "`static.dir` `{raw_dir}` overlaps sensitive {kind} `{target}` and could expose project internals publicly"
+                ));
+            }
+        }
+    }
+    Ok(())
 }

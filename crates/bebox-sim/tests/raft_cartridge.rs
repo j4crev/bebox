@@ -224,12 +224,9 @@ async fn version_pinned_durable_workflow_survives_breaking_v2_deploy() {
         .await;
     assert_eq!(retry.status.as_u16(), 200);
     assert_eq!(retry.cartridge_version, 1);
-    assert_eq!(
-        retry
-            .headers
-            .get("x-bebox-cartridge-version")
-            .and_then(|v| v.to_str().ok()),
-        Some("1")
+    assert!(
+        retry.headers.get("x-bebox-cartridge-version").is_none(),
+        "public HTTP responses must not expose x-bebox-cartridge-version"
     );
     assert_eq!(
         sim.outbound.calls().len(),

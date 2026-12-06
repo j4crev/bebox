@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use bebox_core::config::ProjectSource;
+use bebox_core::config::{ProjectSource, is_hidden_static_path};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use sha2::{Digest, Sha256};
@@ -53,10 +53,14 @@ impl StaticAssetSource {
         for dir in dirs {
             if let Ok(entries) = source.list(&dir) {
                 for rel in entries {
+                    let norm_rel = normalize_rel(&rel);
+                    if is_hidden_static_path(&norm_rel) {
+                        continue;
+                    }
                     let full = if dir.is_empty() || dir == "." {
-                        normalize_rel(&rel)
+                        norm_rel
                     } else {
-                        format!("{}/{}", dir.trim_end_matches('/'), normalize_rel(&rel))
+                        format!("{}/{}", dir.trim_end_matches('/'), norm_rel)
                     };
                     if let Some(bytes) = source.read_bytes(&full) {
                         bundled.insert(full, Bytes::from(bytes));
@@ -92,7 +96,7 @@ impl StaticAssetSource {
     fn resolve_asset(&self, dir: &str, rel_file: &str) -> Option<ResolvedAsset> {
         let clean_dir = sanitize_subpath(dir)?;
         let clean_rel = sanitize_subpath(rel_file)?;
-        if clean_rel.is_empty() {
+        if clean_rel.is_empty() || is_hidden_static_path(&clean_rel) {
             return None;
         }
         match self {
@@ -160,7 +164,7 @@ pub fn serve_static_asset(
         );
     }
 
-    if sanitize_subpath(&req.rest).is_none() {
+    if sanitize_subpath(&req.rest).is_none() || is_hidden_static_path(&req.rest) {
         return problem_response(Problem::new(StatusCode::NOT_FOUND, "not found"));
     }
 

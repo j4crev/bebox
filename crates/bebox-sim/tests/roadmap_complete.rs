@@ -619,7 +619,7 @@ respond = { status = 200, json = { ok = true, transport = "http3" } }
     assert_eq!(j["ok"], true);
     assert_eq!(j["transport"], "http3");
 
-    // 5. Verify `GET /_bebox/health` over HTTP/3 also reports `bebox_version`.
+    // 5. Verify `GET /_bebox/health` over HTTP/3 returns minimal liveness payload without internal metadata.
     let h3_health_req = http::Request::builder()
         .method("GET")
         .uri("https://localhost/_bebox/health")
@@ -649,7 +649,10 @@ respond = { status = 200, json = { ok = true, transport = "http3" } }
     }
     let hj = parse_json(&h3_health_body);
     assert_eq!(hj["ok"], true);
-    assert_eq!(hj["bebox_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(hj["status"], "ok");
+    assert!(hj.get("app").is_none());
+    assert!(hj.get("active_version").is_none());
+    assert!(hj.get("bebox_version").is_none());
 
     server_ep.close(0u32.into(), b"done");
     client_ep.close(0u32.into(), b"done");

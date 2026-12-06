@@ -778,11 +778,30 @@ async fn serve_one(
             .unwrap();
     }
 
-    // 2. Cloud load-balancer & container healthcheck (`GET /_bebox/health` — unauthenticated).
+    // 2. Cloud load-balancer & container healthcheck (`GET /_bebox/health`).
+    //    Public callers receive a minimal liveness payload (`ok`, `status`);
+    //    verified admins receive runtime metadata (`app`, `active_version`, `bebox_version`).
     if path == "/_bebox/health"
         && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
     {
-        return json_resp(StatusCode::OK, health_payload(&state.engine));
+        let payload = if state.admin_on_main_port
+            && state
+                .engine
+                .verify_admin_request_on_port(req.headers(), peer_ip, false)
+                .is_ok()
+        {
+            admin_health_payload(&state.engine)
+        } else {
+            public_health_payload()
+        };
+        if req.method() == http::Method::HEAD {
+            return http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(full_body(Bytes::new()))
+                .unwrap();
+        }
+        return json_resp(StatusCode::OK, payload);
     }
 
     // 3. Authenticated `/_bebox/*` admin control plane.
@@ -790,10 +809,7 @@ async fn serve_one(
         if state.admin_on_main_port {
             return serve_admin(state, req, peer_ip, false).await;
         }
-        return json_resp(
-            StatusCode::NOT_FOUND,
-            serde_json::json!({ "error": "admin API is served on dedicated [admin].listen port" }),
-        );
+        return json_resp(StatusCode::NOT_FOUND, serde_json::json!({ "error": "not found" }));
     }
 
     // 4. Reactive `[[stream]]` SSE endpoints fed directly by `dimedb` / `rodedb` change feeds,
@@ -879,11 +895,21 @@ async fn serve_one(
     #[cfg(feature = "cluster")]
     {
         let query_str = parts.uri.query().unwrap_or("");
+        let now_secs = state.engine.clock.now_ms() / 1000;
         let verified_forward_ip = state.cluster.as_ref().and_then(|c| {
-            c.verify_forward_header(parts.method.as_str(), &path, query_str, &parts.headers)
+            c.verify_forward_header(
+                "app",
+                parts.method.as_str(),
+                &path,
+                query_str,
+                &parts.headers,
+                Some(&collected),
+                now_secs,
+            )
         });
         parts.headers.remove("x-bebox-forwarded");
         parts.headers.remove("x-bebox-forwarded-sig");
+        parts.headers.remove("x-bebox-forwarded-ts");
         parts.headers.remove("x-bebox-client-ip");
         if let Some(orig_ip) = verified_forward_ip {
             effective_peer_ip = orig_ip;
@@ -901,8 +927,15 @@ async fn serve_one(
                 cluster.leader_url()
             };
             if let Some(leader_url) = target_leader {
-                let sig =
-                    cluster.sign_forward_header(parts.method.as_str(), &path, query_str, peer_ip);
+                let sig = cluster.sign_forward_header(
+                    "app",
+                    parts.method.as_str(),
+                    &path,
+                    query_str,
+                    peer_ip,
+                    Some(&collected),
+                    now_secs,
+                );
                 return forward_http_to_leader(
                     &state.client,
                     &leader_url,
@@ -911,7 +944,7 @@ async fn serve_one(
                     &parts.method,
                     &parts.headers,
                     peer_ip,
-                    &sig,
+                    sig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
                     collected,
                 )
                 .await;
@@ -922,6 +955,7 @@ async fn serve_one(
     {
         parts.headers.remove("x-bebox-forwarded");
         parts.headers.remove("x-bebox-forwarded-sig");
+        parts.headers.remove("x-bebox-forwarded-ts");
         parts.headers.remove("x-bebox-client-ip");
     }
 
@@ -948,7 +982,14 @@ async fn serve_one(
     builder.body(full_body(handled.body)).unwrap()
 }
 
-pub(crate) fn health_payload(engine: &BeboxEngine) -> serde_json::Value {
+pub(crate) fn public_health_payload() -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "status": "ok",
+    })
+}
+
+pub(crate) fn admin_health_payload(engine: &BeboxEngine) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
         "status": "ok",
@@ -965,22 +1006,47 @@ async fn serve_admin(
     dedicated_admin_port: bool,
 ) -> http::Response<BoxBody> {
     let path = req.uri().path().to_string();
-    if path == "/_bebox/health"
-        && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
-    {
-        return json_resp(StatusCode::OK, health_payload(&state.engine));
-    }
-
     let query = req.uri().query().unwrap_or("").to_string();
     #[cfg(feature = "cluster")]
-    let verified_forward_ip = state
-        .cluster
-        .as_ref()
-        .and_then(|c| c.verify_forward_header(req.method().as_str(), &path, &query, req.headers()));
+    let now_secs = state.engine.clock.now_ms() / 1000;
+    #[cfg(feature = "cluster")]
+    let verified_forward_ip = state.cluster.as_ref().and_then(|c| {
+        c.verify_forward_header(
+            "admin",
+            req.method().as_str(),
+            &path,
+            &query,
+            req.headers(),
+            None,
+            now_secs,
+        )
+    });
     #[cfg(feature = "cluster")]
     let check_ip = verified_forward_ip.unwrap_or(peer_ip);
     #[cfg(not(feature = "cluster"))]
     let check_ip = peer_ip;
+
+    if path == "/_bebox/health"
+        && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
+    {
+        let payload = if state
+            .engine
+            .verify_admin_request_on_port(req.headers(), check_ip, dedicated_admin_port)
+            .is_ok()
+        {
+            admin_health_payload(&state.engine)
+        } else {
+            public_health_payload()
+        };
+        if req.method() == http::Method::HEAD {
+            return http::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(full_body(Bytes::new()))
+                .unwrap();
+        }
+        return json_resp(StatusCode::OK, payload);
+    }
 
     if let Err((status, msg)) =
         state
@@ -1054,7 +1120,15 @@ async fn serve_admin(
         && verified_forward_ip.is_none()
         && let Some(leader_url) = cluster.leader_url()
     {
-        let sig = cluster.sign_forward_header(method.as_str(), &path, &query, check_ip);
+        let sig = cluster.sign_forward_header(
+            "admin",
+            method.as_str(),
+            &path,
+            &query,
+            check_ip,
+            None,
+            now_secs,
+        );
         return forward_http_to_leader(
             &state.client,
             &leader_url,
@@ -1063,7 +1137,7 @@ async fn serve_admin(
             &method,
             &headers_clone,
             check_ip,
-            &sig,
+            sig.as_ref().map(|(ts, s)| (ts.as_str(), s.as_str())),
             body_bytes,
         )
         .await;
@@ -1429,7 +1503,7 @@ async fn forward_http_to_leader(
     method: &http::Method,
     headers: &http::HeaderMap,
     client_ip: IpAddr,
-    forward_sig: &str,
+    forward_sig: Option<(&str, &str)>,
     body: Bytes,
 ) -> http::Response<BoxBody> {
     let q = if query.is_empty() {
@@ -1438,12 +1512,14 @@ async fn forward_http_to_leader(
         format!("?{query}")
     };
     let uri = format!("{}{path}{q}", leader_url.trim_end_matches('/'));
-    let mut b = http::Request::builder()
-        .method(method.clone())
-        .uri(&uri)
-        .header("x-bebox-forwarded", "1")
-        .header("x-bebox-client-ip", client_ip.to_string())
-        .header("x-bebox-forwarded-sig", forward_sig);
+    let mut b = http::Request::builder().method(method.clone()).uri(&uri);
+    if let Some((ts, sig)) = forward_sig {
+        b = b
+            .header("x-bebox-forwarded", "1")
+            .header("x-bebox-client-ip", client_ip.to_string())
+            .header("x-bebox-forwarded-ts", ts)
+            .header("x-bebox-forwarded-sig", sig);
+    }
     for (k, v) in headers {
         let name = k.as_str();
         if matches!(
@@ -1456,6 +1532,7 @@ async fn forward_http_to_leader(
                 | "content-length"
                 | "x-bebox-forwarded"
                 | "x-bebox-forwarded-sig"
+                | "x-bebox-forwarded-ts"
                 | "x-bebox-client-ip"
         ) {
             continue;
@@ -1463,9 +1540,10 @@ async fn forward_http_to_leader(
         b = b.header(k, v);
     }
     let Ok(req) = b.body(Full::new(body)) else {
+        tracing::warn!(leader_url = %leader_url, path = %path, "invalid cluster leader forward URL");
         return json_resp(
             StatusCode::BAD_GATEWAY,
-            serde_json::json!({ "error": format!("invalid leader URL `{uri}`") }),
+            serde_json::json!({ "error": "invalid cluster leader target" }),
         );
     };
     match client.request(req).await {
@@ -1488,14 +1566,15 @@ async fn forward_http_to_leader(
                 }
                 out = out.header(k, v);
             }
-            out.header("x-bebox-forwarded-to-leader", leader_url)
-                .body(full_body(bytes))
-                .unwrap()
+            out.body(full_body(bytes)).unwrap()
         }
-        Err(e) => json_resp(
-            StatusCode::BAD_GATEWAY,
-            serde_json::json!({ "error": format!("failed forwarding request to leader `{leader_url}`: {e}") }),
-        ),
+        Err(e) => {
+            tracing::warn!(leader_url = %leader_url, error = %e, "failed forwarding request to cluster leader");
+            json_resp(
+                StatusCode::BAD_GATEWAY,
+                serde_json::json!({ "error": "failed forwarding request to cluster leader" }),
+            )
+        }
     }
 }
 
