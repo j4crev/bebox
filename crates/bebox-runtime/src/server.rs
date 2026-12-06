@@ -855,11 +855,12 @@ async fn serve_one(
             .authorize_stream_request(&stream_cfg, preflight_req, peer_ip, is_tls)
             .await
         {
-            Ok((filter_key, preflight_headers)) => serve_sse(
+            Ok((filter_key, preflight_headers, permit)) => serve_sse(
                 Arc::clone(&state.engine),
                 stream_cfg,
                 filter_key,
                 &preflight_headers,
+                permit,
             ),
             Err(handled) => {
                 let mut builder = http::Response::builder().status(handled.status);
@@ -2195,28 +2196,13 @@ fn json_resp(status: StatusCode, val: serde_json::Value) -> http::Response<BoxBo
         .unwrap()
 }
 
-pub(crate) struct StreamCountGuard(Arc<BeboxEngine>);
-
-impl Drop for StreamCountGuard {
-    fn drop(&mut self) {
-        self.0
-            .active_streams
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// Spawns a live SSE producer channel backed by `dimedb` (`[state]`) or `rodedb` (`[sql]`)
-/// change feeds and tracks the active stream count until the returned [`StreamCountGuard`] drops.
+/// change feeds; the caller holds the [`crate::engine::StreamPermit`] until the client disconnects.
 pub(crate) fn spawn_sse_channel(
     engine: Arc<BeboxEngine>,
     stream_cfg: bebox_core::StreamRoute,
     filter_key: Option<String>,
-) -> (mpsc::Receiver<Bytes>, StreamCountGuard) {
-    engine
-        .active_streams
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let guard = StreamCountGuard(Arc::clone(&engine));
-
+) -> mpsc::Receiver<Bytes> {
     let (tx, rx_chunks) = mpsc::channel::<Bytes>(64);
 
     if let Some(sql_table) = stream_cfg.sql_table.clone() {
@@ -2317,7 +2303,7 @@ pub(crate) fn spawn_sse_channel(
         }
     }
 
-    (rx_chunks, guard)
+    rx_chunks
 }
 
 /// Builds the common SSE `200 OK` HTTP response headers (shared by HTTP/1.1, HTTP/2, and HTTP/3).
@@ -2350,15 +2336,19 @@ fn serve_sse(
     stream_cfg: bebox_core::StreamRoute,
     filter_key: Option<String>,
     preflight_headers: &http::HeaderMap,
+    permit: crate::engine::StreamPermit,
 ) -> http::Response<BoxBody> {
-    let (rx_chunks, guard) = spawn_sse_channel(engine, stream_cfg, filter_key);
-    let stream = ReceiverStream(rx_chunks, guard);
+    let rx_chunks = spawn_sse_channel(engine, stream_cfg, filter_key);
+    let stream = ReceiverStream(rx_chunks, permit);
     build_sse_response_builder(preflight_headers)
         .body(StreamBody::new(stream).boxed())
         .unwrap()
 }
 
-struct ReceiverStream(mpsc::Receiver<Bytes>, #[allow(dead_code)] StreamCountGuard);
+struct ReceiverStream(
+    mpsc::Receiver<Bytes>,
+    #[allow(dead_code)] crate::engine::StreamPermit,
+);
 
 impl futures_core::Stream for ReceiverStream {
     type Item = Result<Frame<Bytes>, Infallible>;

@@ -8,7 +8,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -72,7 +72,44 @@ use crate::worker::WorkerRuntime;
 const MAX_CALL_DEPTH: u32 = 16;
 const MAX_SHADOW_REPORTS: usize = 1024;
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 256;
-pub(crate) const MAX_ACTIVE_SSE_STREAMS: usize = 1024;
+pub const MAX_ACTIVE_SSE_STREAMS: usize = 1024;
+pub const DEFAULT_MAX_SSE_STREAMS_PER_IP: usize = 32;
+
+#[derive(Default)]
+struct SseStreamTracker {
+    total: usize,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+/// RAII permit representing one active SSE connection counted toward both the global
+/// ([`MAX_ACTIVE_SSE_STREAMS`]) and per-IP concurrent SSE stream limits.
+///
+/// Dropping the permit automatically releases the global and per-IP slots.
+pub struct StreamPermit {
+    engine: Arc<BeboxEngine>,
+    ip: IpAddr,
+}
+
+impl std::fmt::Debug for StreamPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamPermit")
+            .field("ip", &self.ip)
+            .finish()
+    }
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        let mut guard = self.engine.stream_tracker.lock().unwrap();
+        guard.total = guard.total.saturating_sub(1);
+        if let Some(cnt) = guard.per_ip.get_mut(&self.ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
 
 /// Runs potentially blocking synchronous work (`dimedb` WAL `fsync`, Tier 3 IPC)
 /// safely when called inline on a multi-threaded Tokio worker thread, allowing
@@ -888,7 +925,7 @@ pub struct BeboxEngine {
     startup_admin: AdminConfig,
     startup_workers: BTreeMap<String, WorkerConfig>,
     inflight_idem: Mutex<HashSet<String>>,
-    pub(crate) active_streams: AtomicUsize,
+    stream_tracker: Mutex<SseStreamTracker>,
     #[cfg(feature = "state")]
     pub state: Option<AppState>,
     pub sql: Option<Arc<AppSql>>,
@@ -1361,7 +1398,7 @@ impl BeboxEngine {
             startup_admin,
             startup_workers,
             inflight_idem: Mutex::new(HashSet::new()),
-            active_streams: AtomicUsize::new(0),
+            stream_tracker: Mutex::new(SseStreamTracker::default()),
             #[cfg(feature = "state")]
             state,
             sql,
@@ -2487,8 +2524,63 @@ impl BeboxEngine {
         self.change_tx.subscribe()
     }
 
+    /// Returns the total number of active SSE stream connections across all clients.
+    pub fn active_stream_count(&self) -> usize {
+        self.stream_tracker.lock().unwrap().total
+    }
+
+    /// Returns the number of active SSE stream connections for a single client IP.
+    pub fn active_stream_count_for_ip(&self, ip: IpAddr) -> usize {
+        self.stream_tracker
+            .lock()
+            .unwrap()
+            .per_ip
+            .get(&ip.to_canonical())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn try_acquire_stream_permit(
+        self: &Arc<Self>,
+        client_ip: IpAddr,
+        per_ip_limit: usize,
+        route_path: &str,
+        slot_version: u64,
+    ) -> Result<StreamPermit, HandledResponse> {
+        let canonical_ip = client_ip.to_canonical();
+        let mut tracker = self.stream_tracker.lock().unwrap();
+        if tracker.total >= MAX_ACTIVE_SSE_STREAMS {
+            return Err(json_handled_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "maximum concurrent SSE stream connections reached" }),
+                route_path.to_string(),
+                slot_version,
+            ));
+        }
+        let ip_count = tracker.per_ip.get(&canonical_ip).copied().unwrap_or(0);
+        if ip_count >= per_ip_limit {
+            return Err(json_handled_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({
+                    "error": "maximum concurrent SSE stream connections per IP reached",
+                    "limit": per_ip_limit,
+                }),
+                route_path.to_string(),
+                slot_version,
+            ));
+        }
+        tracker.total += 1;
+        *tracker.per_ip.entry(canonical_ip).or_insert(0) += 1;
+        Ok(StreamPermit {
+            engine: Arc::clone(self),
+            ip: canonical_ip,
+        })
+    }
+
     /// Runs full `unsworn` gateway authentication, IP/CORS/rate-limit checks, credential
-    /// revocation, URL-decoded `key_query`, and `key_claim` enforcement for `[[stream]]` SSE (`BBX-01`).
+    /// revocation, URL-decoded `key_query`, `key_claim` enforcement, and atomic global +
+    /// per-IP concurrent connection caps for `[[stream]]` SSE (`BBX-01`).
     #[allow(clippy::result_large_err)]
     pub async fn authorize_stream_request(
         self: &Arc<Self>,
@@ -2496,19 +2588,40 @@ impl BeboxEngine {
         req: http::Request<Bytes>,
         peer_ip: IpAddr,
         is_tls: bool,
-    ) -> Result<(Option<String>, http::HeaderMap), HandledResponse> {
+    ) -> Result<(Option<String>, http::HeaderMap, StreamPermit), HandledResponse> {
         let snap = self.generations.load();
         let active_slot = &snap.active_slot;
         let raw_query = req.uri().query().map(String::from);
         let route_path = req.uri().path().to_string();
+        let client_ip = active_slot.client_ip.resolve(peer_ip, req.headers());
+        let canonical_ip = client_ip.to_canonical();
+        let per_ip_limit = stream_cfg
+            .max_connections_per_ip
+            .unwrap_or(DEFAULT_MAX_SSE_STREAMS_PER_IP)
+            .clamp(1, MAX_ACTIVE_SSE_STREAMS);
 
-        if self.active_streams.load(Ordering::Relaxed) >= MAX_ACTIVE_SSE_STREAMS {
-            return Err(json_handled_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({ "error": "maximum concurrent SSE stream connections reached" }),
-                route_path,
-                active_slot.version,
-            ));
+        // Fast-reject before running preflight if global or per-IP concurrent caps are full.
+        {
+            let tracker = self.stream_tracker.lock().unwrap();
+            if tracker.total >= MAX_ACTIVE_SSE_STREAMS {
+                return Err(json_handled_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": "maximum concurrent SSE stream connections reached" }),
+                    route_path,
+                    active_slot.version,
+                ));
+            }
+            if tracker.per_ip.get(&canonical_ip).copied().unwrap_or(0) >= per_ip_limit {
+                return Err(json_handled_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({
+                        "error": "maximum concurrent SSE stream connections per IP reached",
+                        "limit": per_ip_limit,
+                    }),
+                    route_path,
+                    active_slot.version,
+                ));
+            }
         }
 
         if let Some(revoked) =
@@ -2522,7 +2635,6 @@ impl BeboxEngine {
             ));
         }
 
-        let client_ip = active_slot.client_ip.resolve(peer_ip, req.headers());
         let trusted_peer = active_slot.client_ip.trusts(peer_ip);
         let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let raw_headers = req.headers().clone();
@@ -2607,7 +2719,15 @@ impl BeboxEngine {
             filter_key = Some(claim_str);
         }
 
-        Ok((filter_key, preflight_resp.headers))
+        // Atomically acquire both global and per-IP concurrent SSE slots (no TOCTOU race).
+        let permit = self.try_acquire_stream_permit(
+            client_ip,
+            per_ip_limit,
+            &route_path,
+            active_slot.version,
+        )?;
+
+        Ok((filter_key, preflight_resp.headers, permit))
     }
 
     /// Handles one HTTP request through the full `unsworn-core` pipeline,

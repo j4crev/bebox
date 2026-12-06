@@ -147,6 +147,9 @@ pub struct StreamRoute {
     /// Optional `unsworn` IP allowlist/policy for this stream (e.g. `ip = ["10.0.0.0/8"]`).
     #[serde(default)]
     pub ip: Option<TomlValue>,
+    /// Maximum simultaneous SSE connections allowed from a single client IP (default: `32`).
+    #[serde(default)]
+    pub max_connections_per_ip: Option<usize>,
 }
 
 /// Declarative background job queue consumer (`[[job]]` in `bebox.toml`).

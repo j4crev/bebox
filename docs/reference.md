@@ -703,6 +703,7 @@ ip          = { allow = ["10.0.0.0/8"] }
 | `key_claim` | string | none | Authenticated claim path (e.g. `"sub"` or `"claims.org_id"`) used to scope streamed rows to the caller. |
 | `require` | table / string | none | Optional `unsworn` `require` policy enforced before opening the stream. |
 | `ip` | table / list | none | Optional IP allow/deny policy enforced before opening the stream. |
+| `max_connections_per_ip` | integer | `32` | Maximum concurrent open SSE connections permitted from a single resolved client IP (clamped to the global cap of `1024`; excess requests receive `429 Too Many Requests`). |
 
 ---
 
