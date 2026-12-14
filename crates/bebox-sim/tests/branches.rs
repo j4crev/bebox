@@ -29,6 +29,11 @@ impl MemSource {
         }
         Self { files }
     }
+
+    fn with_bytes(mut self, path: &str, bytes: Vec<u8>) -> Self {
+        self.files.insert(path.to_string(), bytes);
+        self
+    }
 }
 
 impl ProjectSource for MemSource {
@@ -1793,4 +1798,660 @@ async fn mcp_native_branch_tools_single_and_batched_sophie_workflow() {
         unwrap_mcp_tool_json(&call_v2_rpc)["result"]["patched"],
         "v2"
     );
+}
+
+/// Builds a tiny portable Wasm handler module that keeps a mutable `(global $hits (mut i32))`
+/// and increments it on every `bebox_handle` call, returning `{"status":200,"json":{"hits":N}}`
+/// (for 1 <= N <= 9). Used to verify Wasm instance pools never leak state between prod and branches.
+fn build_stateful_counter_wasm() -> Vec<u8> {
+    fn push_uleb(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn push_sleb_i32(out: &mut Vec<u8>, mut v: i32) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+            if done {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn push_sleb_i64(out: &mut Vec<u8>, mut v: i64) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0);
+            if done {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn push_section(wasm: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        wasm.push(id);
+        push_uleb(wasm, payload.len() as u32);
+        wasm.extend_from_slice(payload);
+    }
+
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    // Type section (id = 1):
+    // type 0: (i32) -> i32  [bebox_alloc]
+    // type 1: (i32, i32, i32, i32) -> i64  [bebox_handle]
+    let types = vec![
+        0x02, // 2 types
+        0x60, 0x01, 0x7f, 0x01, 0x7f, // (i32) -> i32
+        0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7e, // (i32*4) -> i64
+    ];
+    push_section(&mut wasm, 1, &types);
+
+    // Function section (id = 3): func 0 -> type 0, func 1 -> type 1
+    push_section(&mut wasm, 3, &[0x02, 0x00, 0x01]);
+
+    // Memory section (id = 5): 1 page (64 KiB)
+    push_section(&mut wasm, 5, &[0x01, 0x00, 0x01]);
+
+    // Global section (id = 6):
+    // global 0 ($hits): mut i32 = 0
+    // global 1 ($bump): mut i32 = 2048
+    let mut globals = vec![0x02];
+    globals.extend_from_slice(&[0x7f, 0x01, 0x41]); // i32, mut, i32.const
+    push_sleb_i32(&mut globals, 0);
+    globals.push(0x0b);
+    globals.extend_from_slice(&[0x7f, 0x01, 0x41]); // i32, mut, i32.const
+    push_sleb_i32(&mut globals, 2048);
+    globals.push(0x0b);
+    push_section(&mut wasm, 6, &globals);
+
+    // Export section (id = 7): memory, bebox_alloc (func 0), bebox_handle (func 1)
+    let mut exports = vec![0x03];
+    for (name, kind, idx) in [
+        ("memory", 0x02u8, 0u8),
+        ("bebox_alloc", 0x00u8, 0u8),
+        ("bebox_handle", 0x00u8, 1u8),
+    ] {
+        push_uleb(&mut exports, name.len() as u32);
+        exports.extend_from_slice(name.as_bytes());
+        exports.push(kind);
+        exports.push(idx);
+    }
+    push_section(&mut wasm, 7, &exports);
+
+    // Code section (id = 10):
+    // func 0 (bebox_alloc): local 1 = $bump; $bump += param 0; return local 1
+    let mut f0 = vec![
+        0x01, 0x01, 0x7f, // 1 local of type i32 (index 1)
+        0x23, 0x01, // global.get 1 ($bump)
+        0x22, 0x01, // local.tee 1
+        0x20, 0x00, // local.get 0 ($len)
+        0x6a, // i32.add
+        0x24, 0x01, // global.set 1 ($bump)
+        0x20, 0x01, // local.get 1
+        0x0b, // end
+    ];
+    // func 1 (bebox_handle):
+    //   $hits = $hits + 1
+    //   memory[1053] = 48 + $hits
+    //   return (1024 << 32) | 32
+    let template = br#"{"status":200,"json":{"hits":0}}"#;
+    assert_eq!(template.len(), 32);
+    assert_eq!(template[29], b'0');
+    let mut f1 = vec![
+        0x00, // 0 locals
+        0x23, 0x00, // global.get 0 ($hits)
+        0x41, 0x01, // i32.const 1
+        0x6a, // i32.add
+        0x24, 0x00, // global.set 0 ($hits)
+        0x41, // i32.const 1053
+    ];
+    push_sleb_i32(&mut f1, 1024 + 29);
+    f1.extend_from_slice(&[
+        0x41, 48, // i32.const '0'
+        0x23, 0x00, // global.get 0 ($hits)
+        0x6a, // i32.add
+        0x3a, 0x00, 0x00, // i32.store8 align=0 offset=0
+        0x42, // i64.const ((1024 << 32) | 32)
+    ]);
+    let packed = ((1024u64 << 32) | (template.len() as u64)) as i64;
+    push_sleb_i64(&mut f1, packed);
+    f1.push(0x0b); // end
+
+    let mut code = vec![0x02];
+    push_uleb(&mut code, f0.len() as u32);
+    code.append(&mut f0);
+    push_uleb(&mut code, f1.len() as u32);
+    code.append(&mut f1);
+    push_section(&mut wasm, 10, &code);
+
+    // Data section (id = 11): active segment at mem 0, offset 1024
+    let mut data = vec![0x01, 0x00, 0x41];
+    push_sleb_i32(&mut data, 1024);
+    data.push(0x0b);
+    push_uleb(&mut data, template.len() as u32);
+    data.extend_from_slice(template);
+    push_section(&mut wasm, 11, &data);
+
+    wasm
+}
+
+#[tokio::test]
+async fn branch_isolates_js_wasm_pools_and_rate_limit_buckets() {
+    let toml = r#"
+[app]
+name = "branch-isolation-test"
+version = 1
+
+[server]
+listen = "127.0.0.1:0"
+
+[admin]
+token = "admin-secret"
+
+[branches]
+enabled = true
+max_active = 32
+default_ttl_secs = 60
+max_ttl_secs = 300
+
+[[route]]
+method = "POST"
+path = "/js-bump"
+auth = "none"
+handler = "handlers/stateful.ts#bump"
+
+[[route]]
+method = "POST"
+path = "/wasm-bump"
+auth = "none"
+handler = "handlers/counter.wasm#bump"
+
+[[route]]
+method = "GET"
+path = "/limited"
+auth = "none"
+rate_limit = { requests = 2, per = "1m" }
+handler = "handlers/stateful.ts#limited"
+"#;
+
+    let js_handler = r#"
+let hits = 0;
+export function bump() {
+    hits += 1;
+    return { status: 200, json: { hits } };
+}
+export function limited(_req, ctx) {
+    return { status: 200, json: { ok: true, now: ctx.nowMs() } };
+}
+"#;
+
+    let src = MemSource::new(&[("bebox.toml", toml), ("handlers/stateful.ts", js_handler)])
+        .with_bytes("handlers/counter.wasm", build_stateful_counter_wasm());
+    let sim = SimBox::start(&src, "bebox.toml", 77).expect("start SimBox");
+
+    // Bulk-fork two sibling branches reusing the active CartridgeSlot (no candidate cartridge).
+    let created = sim
+        .engine
+        .create_branches(CreateBranchRequest {
+            count: 2,
+            ..Default::default()
+        })
+        .expect("create 2 sibling branches");
+    let b1 = sim
+        .engine
+        .branches
+        .get(&created[0].id, sim.clock.now_ms())
+        .unwrap();
+    let b2 = sim
+        .engine
+        .branches
+        .get(&created[1].id, sim.clock.now_ms())
+        .unwrap();
+
+    // 1. QuickJS isolate pool isolation: prod, b1, and b2 each maintain independent module globals.
+    assert_eq!(parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"], 1);
+    assert_eq!(parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"], 2);
+
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 1);
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 2);
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 3);
+
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b2.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 1);
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b2.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 2);
+
+    // Production's JS isolate was never touched by b1 or b2.
+    assert_eq!(parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"], 3);
+
+    // 2. Wasm instance pool isolation: prod, b1, and b2 never share Wasm linear memory / globals.
+    assert_eq!(parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"], 1);
+    assert_eq!(parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"], 2);
+
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/wasm-bump", &[], Some(json!({}))).await.body)["hits"], 1);
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/wasm-bump", &[], Some(json!({}))).await.body)["hits"], 2);
+
+    assert_eq!(parse_json(&branch_req(&sim.engine, &b2.id, "POST", "/wasm-bump", &[], Some(json!({}))).await.body)["hits"], 1);
+
+    // Production's Wasm instance was never touched by b1 or b2.
+    assert_eq!(parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"], 3);
+
+    // 3. Per-branch rate-limit buckets: enforced within each branch, isolated from prod & siblings,
+    //    and driven by the branch's virtual clock (`advance_clock`).
+    assert_eq!(branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(), 200);
+    assert_eq!(branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(), 200);
+    assert_eq!(
+        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(),
+        429,
+        "third request inside b1 must hit the 2/1m rate limit"
+    );
+
+    // Production and sibling branch b2 have independent untouched buckets.
+    assert_eq!(prod_get(&sim, "/limited").await.status.as_u16(), 200);
+    assert_eq!(prod_get(&sim, "/limited").await.status.as_u16(), 200);
+    assert_eq!(branch_req(&sim.engine, &b2.id, "GET", "/limited", &[], None).await.status.as_u16(), 200);
+
+    // Advancing b1's virtual clock refills ONLY b1's bucket without touching prod's clock.
+    b1.advance_clock(61_000);
+    assert_eq!(
+        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(),
+        200,
+        "advancing branch virtual clock must refill branch rate-limit bucket"
+    );
+}
+
+#[tokio::test]
+async fn branch_strict_overlay_budget_rolls_back_and_accounts_outbox_and_idempotency() {
+    let toml = r#"
+[app]
+name = "branch-budget-test"
+version = 1
+
+[server]
+listen = "127.0.0.1:0"
+
+[admin]
+token = "admin-secret"
+
+[branches]
+enabled = true
+max_active = 16
+default_ttl_secs = 60
+max_ttl_secs = 300
+max_overlay_mb = 1
+max_total_overlay_mb = 2
+
+[auth.api]
+type = "api_key"
+header = "X-Api-Key"
+keys = ["user-key"]
+
+[sql]
+dir = "data/sql"
+schema = "schema.sql"
+
+[[job]]
+name = "work"
+handler = "handlers/budget.ts#onWork"
+
+[[route]]
+method = "POST"
+path = "/insert"
+auth = "none"
+max_body = "4mb"
+handler = "handlers/budget.ts#insertRow"
+
+[[route]]
+method = "GET"
+path = "/rows"
+auth = "none"
+handler = "handlers/budget.ts#listRows"
+
+[[route]]
+method = "POST"
+path = "/enqueue"
+auth = "none"
+max_body = "4mb"
+handler = "handlers/budget.ts#enqueueWork"
+
+[[route]]
+method = "POST"
+path = "/idem"
+auth = "api"
+handler = "handlers/budget.ts#idemResp"
+"#;
+
+    let schema = r#"
+CREATE TABLE items (
+    id INT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+"#;
+
+    let handler = r#"
+export function insertRow(req, ctx) {
+    try {
+        ctx.sql.exec("INSERT INTO items (id, body) VALUES ($1, $2)", [req.body.id, req.body.body]);
+        return { status: 200, json: { ok: true, id: req.body.id } };
+    } catch (e) {
+        return { status: 413, json: { ok: false, error: String(e) } };
+    }
+}
+export function listRows(_req, ctx) {
+    const r = ctx.sql.query("SELECT id FROM items ORDER BY id ASC", []);
+    return { status: 200, json: { rows: r.rows } };
+}
+export function enqueueWork(req, ctx) {
+    try {
+        const j = ctx.jobs.enqueue("work", { blob: req.body.blob });
+        return { status: 200, json: { ok: true, job: j } };
+    } catch (e) {
+        return { status: 413, json: { ok: false, error: String(e) } };
+    }
+}
+export function idemResp(req) {
+    const pad = "x".repeat(req.body.size || 64);
+    return { status: 200, json: { pad } };
+}
+export function onWork() {
+    return { status: 200, json: { ok: true } };
+}
+"#;
+
+    let src = MemSource::new(&[
+        ("bebox.toml", toml),
+        ("schema.sql", schema),
+        ("handlers/budget.ts", handler),
+    ]);
+    let sim = SimBox::start(&src, "bebox.toml", 88).expect("start SimBox");
+
+    let created = sim
+        .engine
+        .create_branches(CreateBranchRequest::default())
+        .expect("create branch");
+    let br = sim
+        .engine
+        .branches
+        .get(&created[0].id, sim.clock.now_ms())
+        .unwrap();
+
+    // 1. Small SQL insert succeeds.
+    let r1 = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/insert",
+        &[],
+        Some(json!({ "id": 1, "body": "small" })),
+    )
+    .await;
+    assert_eq!(r1.status.as_u16(), 200);
+    let bytes_after_r1 = br.overlay_bytes();
+    assert!(bytes_after_r1 > 0 && bytes_after_r1 <= br.max_overlay_bytes);
+
+    // 2. Oversized SQL insert (> 1 MiB) MUST fail AND roll back completely!
+    let huge = "A".repeat(1_400_000);
+    let r2 = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/insert",
+        &[],
+        Some(json!({ "id": 2, "body": huge })),
+    )
+    .await;
+    assert_eq!(r2.status.as_u16(), 413);
+    assert!(
+        parse_json(&r2.body)["error"]
+            .as_str()
+            .unwrap()
+            .contains("overlay memory cap exceeded")
+    );
+    assert!(
+        br.overlay_bytes() <= br.max_overlay_bytes,
+        "rolled-back write must leave overlay_bytes ({}) <= max ({})",
+        br.overlay_bytes(),
+        br.max_overlay_bytes
+    );
+    // Row 2 must NOT exist in SQL or in diff_json().
+    let rows = parse_json(&branch_req(&sim.engine, &br.id, "GET", "/rows", &[], None).await.body);
+    assert_eq!(rows["rows"], json!([{ "id": 1 }]));
+    let diff = br.diff_json().expect("diff_json");
+    assert_eq!(diff["sql"]["tables"]["items"]["puts"].as_array().unwrap().len(), 1);
+
+    // Subsequent normal insert still works cleanly after rollback.
+    let r3 = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/insert",
+        &[],
+        Some(json!({ "id": 3, "body": "still-fits" })),
+    )
+    .await;
+    assert_eq!(r3.status.as_u16(), 200);
+    let rows2 = parse_json(&branch_req(&sim.engine, &br.id, "GET", "/rows", &[], None).await.body);
+    assert_eq!(rows2["rows"], json!([{ "id": 1 }, { "id": 3 }]));
+
+    // 3. Outbox bytes are counted in overlay_bytes and oversized job payloads are rejected cleanly.
+    let before_job = br.overlay_bytes();
+    let j_ok = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/enqueue",
+        &[],
+        Some(json!({ "blob": "j".repeat(65_536) })),
+    )
+    .await;
+    assert_eq!(j_ok.status.as_u16(), 200);
+    assert!(
+        br.overlay_bytes() >= before_job + 65_536,
+        "outbox job payload must be reflected in branch overlay_bytes"
+    );
+
+    let j_big = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/enqueue",
+        &[],
+        Some(json!({ "blob": "Z".repeat(1_200_000) })),
+    )
+    .await;
+    assert_eq!(j_big.status.as_u16(), 413);
+    assert_eq!(br.outbox.lock().unwrap().jobs.len(), 1);
+    assert!(br.overlay_bytes() <= br.max_overlay_bytes);
+
+    // 4. Branch-local idempotency entries are counted in overlay_bytes and capped cleanly.
+    let before_idem = br.overlay_bytes();
+    let id_ok = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/idem",
+        &[("x-api-key", "user-key"), ("idempotency-key", "idem-64k")],
+        Some(json!({ "size": 65_536 })),
+    )
+    .await;
+    assert_eq!(id_ok.status.as_u16(), 200);
+    assert!(
+        br.overlay_bytes() >= before_idem + 65_536,
+        "branch idempotency response must be reflected in branch overlay_bytes"
+    );
+
+    // Oversized idempotency response must not push branch past max_overlay_bytes.
+    let id_big = branch_req(
+        &sim.engine,
+        &br.id,
+        "POST",
+        "/idem",
+        &[("x-api-key", "user-key"), ("idempotency-key", "idem-huge")],
+        Some(json!({ "size": 1_200_000 })),
+    )
+    .await;
+    assert_eq!(id_big.status.as_u16(), 200);
+    assert!(
+        br.overlay_bytes() <= br.max_overlay_bytes,
+        "oversized idempotency response must not exceed max_overlay_bytes"
+    );
+}
+
+#[tokio::test]
+async fn branch_candidate_cartridge_cleans_up_pku_vault_on_delete_hotswap_and_error() {
+    // 2 KiB outbound secret header: 40 leaked candidate cartridges would exceed the 64 KiB PKU page!
+    let big_secret = format!("Bearer {}", "s".repeat(2048));
+    let toml = format!(
+        r#"
+[app]
+name = "branch-pku-cleanup"
+version = 1
+
+[server]
+listen = "127.0.0.1:0"
+
+[admin]
+token = "admin-secret"
+
+[branches]
+enabled = true
+max_active = 32
+default_ttl_secs = 60
+max_ttl_secs = 300
+allow_candidate_cartridge = true
+
+[outbound.payments]
+url = "https://payments.example.test"
+methods = ["POST"]
+paths = ["/charge"]
+headers = {{ Authorization = "{big_secret}" }}
+
+[[route]]
+method = "GET"
+path = "/ping"
+auth = "none"
+handler = "handlers/app.ts#ping"
+"#
+    );
+    let handler_v1 = r#"export function ping() { return { status: 200, json: { v: 1 } }; }"#;
+    let src = MemSource::new(&[("bebox.toml", &toml), ("handlers/app.ts", handler_v1)]);
+    let sim = SimBox::start(&src, "bebox.toml", 99).expect("start SimBox");
+
+    let baseline_keys: std::collections::BTreeSet<String> =
+        sim.engine.pku.read_all_secrets().into_keys().collect();
+    assert!(baseline_keys.contains("v1:payments:authorization"));
+    assert!(baseline_keys.contains("payments:authorization"));
+
+    // 1. Create + delete 45 candidate-cartridge branches (> 90 KiB cumulative secrets if leaked).
+    for i in 0..45 {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "handlers/app.ts".to_string(),
+            format!("export function ping() {{ return {{ status: 200, json: {{ v: {i} }} }}; }}"),
+        );
+        let created = sim
+            .engine
+            .create_branches(CreateBranchRequest {
+                files,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("candidate branch {i} failed (PKU vault leaked?): {e}"));
+        let bid = &created[0].id;
+        let br = sim.engine.branches.get(bid, sim.clock.now_ms()).unwrap();
+        let ver = br.cartridge_slot().version;
+        let expected_key = format!("v{ver}:payments:authorization");
+        assert!(
+            sim.engine.pku.read_all_secrets().contains_key(&expected_key),
+            "live candidate branch must have its versioned secret sealed in PKU vault"
+        );
+        drop(br);
+        let _ = sim.engine.branches.remove(bid);
+        assert!(
+            !sim.engine.pku.read_all_secrets().contains_key(&expected_key),
+            "deleted candidate branch must immediately remove its versioned secret from PKU vault"
+        );
+    }
+
+    // 2. Hot-swapping a branch's candidate cartridge removes the old versioned PKU secret.
+    let mut files_a = BTreeMap::new();
+    files_a.insert(
+        "handlers/app.ts".to_string(),
+        r#"export function ping() { return { status: 200, json: { v: "a" } }; }"#.to_string(),
+    );
+    let created = sim
+        .engine
+        .create_branches(CreateBranchRequest {
+            files: files_a,
+            ttl_secs: Some(30),
+            ..Default::default()
+        })
+        .expect("create candidate branch");
+    let bid = created[0].id.clone();
+    let old_ver = sim
+        .engine
+        .branches
+        .get(&bid, sim.clock.now_ms())
+        .unwrap()
+        .cartridge_slot()
+        .version;
+    let mut files_b = BTreeMap::new();
+    files_b.insert(
+        "handlers/app.ts".to_string(),
+        r#"export function ping() { return { status: 200, json: { v: "b" } }; }"#.to_string(),
+    );
+    sim.engine
+        .update_branch_cartridge(&bid, None, &files_b, false)
+        .expect("hot-swap branch cartridge");
+    let new_ver = sim
+        .engine
+        .branches
+        .get(&bid, sim.clock.now_ms())
+        .unwrap()
+        .cartridge_slot()
+        .version;
+    assert_ne!(old_ver, new_ver);
+    let after_swap = sim.engine.pku.read_all_secrets();
+    assert!(!after_swap.contains_key(&format!("v{old_ver}:payments:authorization")));
+    assert!(after_swap.contains_key(&format!("v{new_ver}:payments:authorization")));
+
+    // 3. Reaping an expired branch also drops its CartridgeSlot and cleans up its PKU secret.
+    sim.clock.advance_ms(60_000);
+    assert_eq!(sim.engine.reap_expired_branches(), 1);
+    assert!(
+        !sim.engine
+            .pku
+            .read_all_secrets()
+            .contains_key(&format!("v{new_ver}:payments:authorization"))
+    );
+
+    // 4. Failed candidate cartridge compilation (e.g. broken TS syntax) rolls back PKU secrets too.
+    let mut bad_files = BTreeMap::new();
+    bad_files.insert(
+        "handlers/app.ts".to_string(),
+        "export function ping( { broken syntax".to_string(),
+    );
+    assert!(
+        sim.engine
+            .create_branches(CreateBranchRequest {
+                files: bad_files,
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Final PKU keys must match baseline exactly (zero leaked v1000000+ entries, prod intact).
+    let final_keys: std::collections::BTreeSet<String> =
+        sim.engine.pku.read_all_secrets().into_keys().collect();
+    assert_eq!(final_keys, baseline_keys);
 }

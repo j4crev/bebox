@@ -93,6 +93,27 @@ impl Drop for HostSlotGuard<'_> {
     }
 }
 
+/// Isolated per-branch warm QuickJS isolate pool so branch execution never
+/// shares module-level JS state with production or sibling branches.
+#[derive(Default)]
+pub struct BranchJsPool {
+    #[cfg(feature = "js")]
+    pools: Mutex<HashMap<(u64, String), Vec<PooledIsolate>>>,
+}
+
+impl BranchJsPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        #[cfg(feature = "js")]
+        {
+            self.pools.lock().unwrap().clear();
+        }
+    }
+}
+
 /// Manages in-process QuickJS handler modules and warm isolate pools.
 pub struct JsHandlerRuntime {
     #[cfg(feature = "js")]
@@ -251,8 +272,24 @@ impl JsHandlerRuntime {
         req: &HandlerRequest,
         host: Arc<dyn BoxHost>,
     ) -> Result<HandlerResponse, String> {
+        self.invoke_with_pool(module_path, handler_name, req, host, None)
+    }
+
+    /// Executes `handler_name` inside either the Cartridge's shared warm pool
+    /// (`branch_pool == None`) or an isolated per-branch [`BranchJsPool`]
+    /// (`branch_pool == Some((slot_version, pool))`).
+    pub fn invoke_with_pool(
+        &self,
+        module_path: &str,
+        handler_name: &str,
+        req: &HandlerRequest,
+        host: Arc<dyn BoxHost>,
+        branch_pool: Option<(u64, &BranchJsPool)>,
+    ) -> Result<HandlerResponse, String> {
         #[cfg(feature = "js")]
         {
+            const MAX_BRANCH_POOLED_ISOLATES: usize = 4;
+
             let loaded = self
                 .modules
                 .read()
@@ -263,7 +300,15 @@ impl JsHandlerRuntime {
 
             let req_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
 
-            let popped = loaded.pool.lock().unwrap().pop();
+            let popped = match branch_pool {
+                Some((ver, bp)) => bp
+                    .pools
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(ver, module_path.to_string()))
+                    .and_then(Vec::pop),
+                None => loaded.pool.lock().unwrap().pop(),
+            };
             let mut isolate = match popped {
                 Some(iso) => {
                     *iso.host_slot.lock().unwrap() = Some(host);
@@ -313,9 +358,24 @@ impl JsHandlerRuntime {
                     {
                         isolate.rt.run_gc();
                     }
-                    let mut pool = loaded.pool.lock().unwrap();
-                    if pool.len() < self.config.max_pooled_isolates {
-                        pool.push(isolate);
+                    match branch_pool {
+                        Some((ver, bp)) => {
+                            let cap = self
+                                .config
+                                .max_pooled_isolates
+                                .min(MAX_BRANCH_POOLED_ISOLATES);
+                            let mut pools = bp.pools.lock().unwrap();
+                            let entry = pools.entry((ver, module_path.to_string())).or_default();
+                            if entry.len() < cap {
+                                entry.push(isolate);
+                            }
+                        }
+                        None => {
+                            let mut pool = loaded.pool.lock().unwrap();
+                            if pool.len() < self.config.max_pooled_isolates {
+                                pool.push(isolate);
+                            }
+                        }
                     }
                     Ok(parsed)
                 }
@@ -327,7 +387,7 @@ impl JsHandlerRuntime {
         }
         #[cfg(not(feature = "js"))]
         {
-            let _ = (req, host);
+            let _ = (req, host, branch_pool);
             Err(format!(
                 "cannot invoke `{module_path}#{handler_name}`: binary was built without `js` feature"
             ))

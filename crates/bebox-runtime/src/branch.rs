@@ -8,8 +8,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use bebox_abi::{Cartridge, OutboundRequest, OutboundResponse};
 use bebox_core::config::{BranchesConfig, FsSource, ProjectSource};
@@ -18,9 +19,31 @@ use dimedb_wasm::dynamic::{DynamicBranch, DynamicRowChange};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use unsworn_core::store::{Bucket, take_token};
 
 use crate::engine::{BoxClock, CartridgeSlot};
+use crate::js::BranchJsPool;
 use crate::sql_bridge::AppSqlBranch;
+use crate::wasm::BranchWasmPool;
+
+const MAX_BRANCH_RATE_LIMIT_BUCKETS: usize = 1_024;
+
+/// Estimates the heap footprint of a JSON value without serializing it.
+pub fn json_approx_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(s) => 24usize.saturating_add(s.len()),
+        Value::Array(arr) => arr.iter().fold(24usize, |acc, item| {
+            acc.saturating_add(json_approx_bytes(item))
+        }),
+        Value::Object(map) => map.iter().fold(32usize, |acc, (k, val)| {
+            acc.saturating_add(32)
+                .saturating_add(k.len())
+                .saturating_add(json_approx_bytes(val))
+        }),
+    }
+}
 
 /// Trait for Tier 0 statically fused `dimedb` backends (`boxc`) to support
 /// ephemeral Copy-on-Write branches alongside `DynamicBranch`.
@@ -258,12 +281,31 @@ pub struct BranchRecordedJob {
     pub recorded_at_ms: u64,
 }
 
+impl BranchRecordedJob {
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.id.len())
+            .saturating_add(self.queue.len())
+            .saturating_add(self.dedupe_key.as_ref().map_or(0, String::len))
+            .saturating_add(json_approx_bytes(&self.payload))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchRecordedWorkflow {
     pub id: String,
     pub name: String,
     pub input: Value,
     pub recorded_at_ms: u64,
+}
+
+impl BranchRecordedWorkflow {
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.id.len())
+            .saturating_add(self.name.len())
+            .saturating_add(json_approx_bytes(&self.input))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,11 +318,38 @@ pub struct BranchRecordedOutbound {
     pub recorded_at_ms: u64,
 }
 
+impl BranchRecordedOutbound {
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.service.len())
+            .saturating_add(self.method.len())
+            .saturating_add(self.path.len())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BranchOutbox {
     pub jobs: Vec<BranchRecordedJob>,
     pub workflows: Vec<BranchRecordedWorkflow>,
     pub outbound_calls: Vec<BranchRecordedOutbound>,
+}
+
+impl BranchOutbox {
+    pub fn approx_bytes(&self) -> usize {
+        let j = self
+            .jobs
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.approx_bytes()));
+        let w = self
+            .workflows
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.approx_bytes()));
+        let o = self
+            .outbound_calls
+            .iter()
+            .fold(0usize, |acc, item| acc.saturating_add(item.approx_bytes()));
+        j.saturating_add(w).saturating_add(o)
+    }
 }
 
 /// Branch-local stored HTTP idempotency entry (never written to prod `SystemDb`).
@@ -290,6 +359,22 @@ pub struct BranchStoredResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl BranchStoredResponse {
+    pub fn approx_bytes(&self, key: &str) -> usize {
+        let hdr_bytes = self.headers.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(48)
+                .saturating_add(k.len())
+                .saturating_add(v.len())
+        });
+        std::mem::size_of::<Self>()
+            .saturating_add(64)
+            .saturating_add(key.len())
+            .saturating_add(self.body_hash.len())
+            .saturating_add(hdr_bytes)
+            .saturating_add(self.body.len())
+    }
 }
 
 /// Request payload for creating one or more ephemeral CoW branches (`POST /_bebox/branches`).
@@ -373,11 +458,19 @@ pub struct BeboxBranch {
     pub cartridge: RwLock<Arc<CartridgeSlot>>,
     pub cartridge_label: RwLock<String>,
     pub candidate_cartridge: RwLock<Option<Cartridge>>,
+    pub js_pool: BranchJsPool,
+    pub wasm_pool: BranchWasmPool,
     #[cfg(feature = "state")]
     pub state: Option<Mutex<StateBranch>>,
     pub sql: Option<Mutex<AppSqlBranch>>,
     pub outbox: Mutex<BranchOutbox>,
     pub idempotency: Mutex<BTreeMap<String, BranchStoredResponse>>,
+    pub rate_limits: Mutex<HashMap<String, Bucket>>,
+    pub state_overlay_bytes: AtomicUsize,
+    pub sql_overlay_bytes: AtomicUsize,
+    pub outbox_bytes: AtomicUsize,
+    pub idempotency_bytes: AtomicUsize,
+    pub rate_limit_bytes: AtomicUsize,
     pub request_count: AtomicU64,
 }
 
@@ -395,6 +488,9 @@ impl BeboxBranch {
         *self.cartridge.write().unwrap() = slot;
         *self.cartridge_label.write().unwrap() = label;
         *self.candidate_cartridge.write().unwrap() = candidate;
+        // Drop warm isolates/instances compiled against the previous cartridge slot.
+        self.js_pool.clear();
+        self.wasm_pool.clear();
     }
 
     pub fn candidate_cartridge(&self) -> Option<Cartridge> {
@@ -413,20 +509,79 @@ impl BeboxBranch {
         self.clock_offset_ms.fetch_add(delta_ms, Ordering::Relaxed) + delta_ms
     }
 
-    /// Approximate total CoW overlay bytes currently consumed by this branch.
+    /// Updates the cached `[state]` overlay byte counter.
+    #[inline]
+    pub fn set_state_overlay_bytes(&self, bytes: usize) {
+        self.state_overlay_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Updates the cached `[sql]` overlay byte counter.
+    #[inline]
+    pub fn set_sql_overlay_bytes(&self, bytes: usize) {
+        self.sql_overlay_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Updates the cached outbox byte counter.
+    #[inline]
+    pub fn set_outbox_bytes(&self, bytes: usize) {
+        self.outbox_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Updates the cached idempotency map byte counter.
+    #[inline]
+    pub fn add_idempotency_bytes(&self, delta: usize) {
+        self.idempotency_bytes.fetch_add(delta, Ordering::Relaxed);
+    }
+
+    /// Updates the branch-local rate-limit bucket for `key` using the branch's
+    /// effective timestamp (`now_ms`), never touching production rate-limit state.
+    pub fn take_rate_limit(
+        &self,
+        key: &str,
+        requests: u32,
+        per: Duration,
+        now_ms: u64,
+    ) -> Option<Duration> {
+        let now = Duration::from_millis(now_ms);
+        let mut buckets = self.rate_limits.lock().unwrap();
+        let mut cleared = false;
+        if buckets.len() >= MAX_BRANCH_RATE_LIMIT_BUCKETS && !buckets.contains_key(key) {
+            buckets.clear();
+            cleared = true;
+        }
+        let is_new = !buckets.contains_key(key);
+        let prev = buckets.get(key).copied();
+        let (next, wait) = take_token(prev, now, requests, per);
+        buckets.insert(key.to_string(), next);
+        if cleared {
+            let entry_bytes = key
+                .len()
+                .saturating_add(std::mem::size_of::<Bucket>())
+                .saturating_add(64);
+            self.rate_limit_bytes.store(entry_bytes, Ordering::Relaxed);
+        } else if is_new {
+            let entry_bytes = key
+                .len()
+                .saturating_add(std::mem::size_of::<Bucket>())
+                .saturating_add(64);
+            self.rate_limit_bytes
+                .fetch_add(entry_bytes, Ordering::Relaxed);
+        }
+        wait
+    }
+
+    /// Approximate total in-memory bytes currently consumed by this branch
+    /// (`[state]` overlay + `[sql]` overlay + outbox + idempotency + rate-limit buckets).
+    ///
+    /// Lock-free (`O(1)`) so budget checks never contend with or deadlock against
+    /// branch storage locks.
     pub fn overlay_bytes(&self) -> usize {
-        #[cfg(feature = "state")]
-        let state_b = self
-            .state
-            .as_ref()
-            .map_or(0, |m| m.lock().unwrap().overlay_bytes());
-        #[cfg(not(feature = "state"))]
-        let state_b = 0usize;
-        let sql_b = self
-            .sql
-            .as_ref()
-            .map_or(0, |m| m.lock().unwrap().overlay_bytes());
-        state_b.saturating_add(sql_b)
+        self.state_overlay_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(self.sql_overlay_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.outbox_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.idempotency_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.rate_limit_bytes.load(Ordering::Relaxed))
     }
 
     pub fn is_expired(&self, now_ms: u64) -> bool {
@@ -448,22 +603,21 @@ impl BeboxBranch {
 
     pub fn summary(&self, include_token: bool) -> BranchSummary {
         #[cfg(feature = "state")]
-        let (state_base_seq, state_seq, state_bytes) = match &self.state {
+        let (state_base_seq, state_seq) = match &self.state {
             Some(m) => {
                 let g = m.lock().unwrap();
-                (Some(g.base_seq()), Some(g.seq()), g.overlay_bytes())
+                (Some(g.base_seq()), Some(g.seq()))
             }
-            None => (None, None, 0),
+            None => (None, None),
         };
         #[cfg(not(feature = "state"))]
-        let (state_base_seq, state_seq, state_bytes): (Option<u64>, Option<u64>, usize) =
-            (None, None, 0);
-        let (sql_base_seq, sql_seq, sql_bytes) = match &self.sql {
+        let (state_base_seq, state_seq): (Option<u64>, Option<u64>) = (None, None);
+        let (sql_base_seq, sql_seq) = match &self.sql {
             Some(m) => {
                 let g = m.lock().unwrap();
-                (Some(g.base_seq()), Some(g.seq()), g.overlay_bytes())
+                (Some(g.base_seq()), Some(g.seq()))
             }
-            None => (None, None, 0),
+            None => (None, None),
         };
         BranchSummary {
             id: self.id.clone(),
@@ -481,7 +635,7 @@ impl BeboxBranch {
             state_seq,
             sql_base_seq,
             sql_seq,
-            overlay_bytes: state_bytes.saturating_add(sql_bytes),
+            overlay_bytes: self.overlay_bytes(),
             max_overlay_bytes: self.max_overlay_bytes,
         }
     }
@@ -591,6 +745,29 @@ impl BranchManager {
                 cfg.max_active
             ));
         }
+        let mut batch_bytes = 0usize;
+        for b in &new_branches {
+            let b_bytes = b.overlay_bytes();
+            if b_bytes > b.max_overlay_bytes {
+                return Err(format!(
+                    "branch `{}` overlay memory cap exceeded ({b_bytes} > {} bytes)",
+                    b.id, b.max_overlay_bytes
+                ));
+            }
+            batch_bytes = batch_bytes.saturating_add(b_bytes);
+        }
+        let max_total = cfg.max_total_overlay_mb.saturating_mul(1024 * 1024);
+        if max_total > 0 && batch_bytes > 0 {
+            let cur_total = guard
+                .values()
+                .fold(0usize, |acc, b| acc.saturating_add(b.overlay_bytes()));
+            let projected = cur_total.saturating_add(batch_bytes);
+            if projected > max_total {
+                return Err(format!(
+                    "node-wide branch overlay cap exceeded ({projected} > {max_total} bytes)"
+                ));
+            }
+        }
         for b in new_branches {
             guard.insert(b.id.clone(), b);
         }
@@ -637,25 +814,36 @@ impl BranchManager {
     }
 
     /// Checks both the branch's individual overlay cap and the node-wide
-    /// aggregate overlay cap.
+    /// aggregate overlay cap (with an optional proposed `delta_bytes` addition).
     pub fn check_overlay_budget(
         &self,
         branch: &BeboxBranch,
         cfg: &BranchesConfig,
     ) -> Result<(), String> {
-        let cur = branch.overlay_bytes();
-        if cur > branch.max_overlay_bytes {
+        self.check_overlay_budget_for_delta(branch, cfg, 0)
+    }
+
+    /// Checks whether adding `delta_bytes` to `branch` stays within both
+    /// `branch.max_overlay_bytes` and the node-wide `max_total_overlay_mb` cap.
+    pub fn check_overlay_budget_for_delta(
+        &self,
+        branch: &BeboxBranch,
+        cfg: &BranchesConfig,
+        delta_bytes: usize,
+    ) -> Result<(), String> {
+        let projected_branch = branch.overlay_bytes().saturating_add(delta_bytes);
+        if projected_branch > branch.max_overlay_bytes {
             return Err(format!(
-                "branch `{}` overlay memory cap exceeded ({cur} > {} bytes)",
+                "branch `{}` overlay memory cap exceeded ({projected_branch} > {} bytes)",
                 branch.id, branch.max_overlay_bytes
             ));
         }
         let max_total = cfg.max_total_overlay_mb.saturating_mul(1024 * 1024);
         if max_total > 0 {
-            let total = self.total_overlay_bytes();
-            if total > max_total {
+            let projected_total = self.total_overlay_bytes().saturating_add(delta_bytes);
+            if projected_total > max_total {
                 return Err(format!(
-                    "node-wide branch overlay cap exceeded ({total} > {max_total} bytes)"
+                    "node-wide branch overlay cap exceeded ({projected_total} > {max_total} bytes)"
                 ));
             }
         }
