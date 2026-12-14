@@ -441,13 +441,12 @@ impl CartridgeSlot {
         }
         // If any subsequent step (handler compile, static load, etc.) fails on a
         // candidate Cartridge, immediately roll back its `v{version}:` PKU entries.
-        let mut pku_rollback = (!seal_unversioned && has_versioned_secrets).then(|| {
-            PkuVersionRollbackGuard {
+        let mut pku_rollback =
+            (!seal_unversioned && has_versioned_secrets).then(|| PkuVersionRollbackGuard {
                 pku: pku.as_ref(),
                 version,
                 armed: true,
-            }
-        });
+            });
 
         let mut max_body = compiled_raw.unsworn_project.server.max_body;
         for route in &compiled_raw.unsworn_project.routes {
@@ -2494,10 +2493,11 @@ impl BeboxEngine {
             }
             let new_sql_bytes = sql_guard.overlay_bytes();
             let delta = new_sql_bytes.saturating_sub(old_sql_bytes);
-            if let Err(e) =
-                self.branches
-                    .check_overlay_budget_for_delta(&branch, &self.branches_config(), delta)
-            {
+            if let Err(e) = self.branches.check_overlay_budget_for_delta(
+                &branch,
+                &self.branches_config(),
+                delta,
+            ) {
                 *sql_guard = sql_ckpt;
                 return Err(e);
             }
@@ -3865,7 +3865,11 @@ impl RequestCapHost {
             .check_overlay_budget(br, &self.engine.branches_config())
     }
 
-    fn check_branch_budget_delta(&self, br: &BeboxBranch, delta_bytes: usize) -> Result<(), String> {
+    fn check_branch_budget_delta(
+        &self,
+        br: &BeboxBranch,
+        delta_bytes: usize,
+    ) -> Result<(), String> {
         self.engine.branches.check_overlay_budget_for_delta(
             br,
             &self.engine.branches_config(),

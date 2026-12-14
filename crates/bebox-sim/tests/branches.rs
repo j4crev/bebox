@@ -2022,37 +2022,182 @@ export function limited(_req, ctx) {
         .unwrap();
 
     // 1. QuickJS isolate pool isolation: prod, b1, and b2 each maintain independent module globals.
-    assert_eq!(parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"], 1);
-    assert_eq!(parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"], 2);
+    assert_eq!(
+        parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"],
+        1
+    );
+    assert_eq!(
+        parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"],
+        2
+    );
 
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 1);
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 2);
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 3);
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b1.id,
+                "POST",
+                "/js-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        1
+    );
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b1.id,
+                "POST",
+                "/js-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        2
+    );
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b1.id,
+                "POST",
+                "/js-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        3
+    );
 
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b2.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 1);
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b2.id, "POST", "/js-bump", &[], Some(json!({}))).await.body)["hits"], 2);
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b2.id,
+                "POST",
+                "/js-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        1
+    );
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b2.id,
+                "POST",
+                "/js-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        2
+    );
 
     // Production's JS isolate was never touched by b1 or b2.
-    assert_eq!(parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"], 3);
+    assert_eq!(
+        parse_json(&prod_post_json(&sim, "/js-bump", &json!({})).await.body)["hits"],
+        3
+    );
 
     // 2. Wasm instance pool isolation: prod, b1, and b2 never share Wasm linear memory / globals.
-    assert_eq!(parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"], 1);
-    assert_eq!(parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"], 2);
+    assert_eq!(
+        parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"],
+        1
+    );
+    assert_eq!(
+        parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"],
+        2
+    );
 
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/wasm-bump", &[], Some(json!({}))).await.body)["hits"], 1);
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b1.id, "POST", "/wasm-bump", &[], Some(json!({}))).await.body)["hits"], 2);
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b1.id,
+                "POST",
+                "/wasm-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        1
+    );
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b1.id,
+                "POST",
+                "/wasm-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        2
+    );
 
-    assert_eq!(parse_json(&branch_req(&sim.engine, &b2.id, "POST", "/wasm-bump", &[], Some(json!({}))).await.body)["hits"], 1);
+    assert_eq!(
+        parse_json(
+            &branch_req(
+                &sim.engine,
+                &b2.id,
+                "POST",
+                "/wasm-bump",
+                &[],
+                Some(json!({}))
+            )
+            .await
+            .body
+        )["hits"],
+        1
+    );
 
     // Production's Wasm instance was never touched by b1 or b2.
-    assert_eq!(parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"], 3);
+    assert_eq!(
+        parse_json(&prod_post_json(&sim, "/wasm-bump", &json!({})).await.body)["hits"],
+        3
+    );
 
     // 3. Per-branch rate-limit buckets: enforced within each branch, isolated from prod & siblings,
     //    and driven by the branch's virtual clock (`advance_clock`).
-    assert_eq!(branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(), 200);
-    assert_eq!(branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(), 200);
     assert_eq!(
-        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(),
+        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None)
+            .await
+            .status
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None)
+            .await
+            .status
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None)
+            .await
+            .status
+            .as_u16(),
         429,
         "third request inside b1 must hit the 2/1m rate limit"
     );
@@ -2060,12 +2205,21 @@ export function limited(_req, ctx) {
     // Production and sibling branch b2 have independent untouched buckets.
     assert_eq!(prod_get(&sim, "/limited").await.status.as_u16(), 200);
     assert_eq!(prod_get(&sim, "/limited").await.status.as_u16(), 200);
-    assert_eq!(branch_req(&sim.engine, &b2.id, "GET", "/limited", &[], None).await.status.as_u16(), 200);
+    assert_eq!(
+        branch_req(&sim.engine, &b2.id, "GET", "/limited", &[], None)
+            .await
+            .status
+            .as_u16(),
+        200
+    );
 
     // Advancing b1's virtual clock refills ONLY b1's bucket without touching prod's clock.
     b1.advance_clock(61_000);
     assert_eq!(
-        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None).await.status.as_u16(),
+        branch_req(&sim.engine, &b1.id, "GET", "/limited", &[], None)
+            .await
+            .status
+            .as_u16(),
         200,
         "advancing branch virtual clock must refill branch rate-limit bucket"
     );
@@ -2225,10 +2379,20 @@ export function onWork() {
         br.max_overlay_bytes
     );
     // Row 2 must NOT exist in SQL or in diff_json().
-    let rows = parse_json(&branch_req(&sim.engine, &br.id, "GET", "/rows", &[], None).await.body);
+    let rows = parse_json(
+        &branch_req(&sim.engine, &br.id, "GET", "/rows", &[], None)
+            .await
+            .body,
+    );
     assert_eq!(rows["rows"], json!([{ "id": 1 }]));
     let diff = br.diff_json().expect("diff_json");
-    assert_eq!(diff["sql"]["tables"]["items"]["puts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        diff["sql"]["tables"]["items"]["puts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Subsequent normal insert still works cleanly after rollback.
     let r3 = branch_req(
@@ -2241,7 +2405,11 @@ export function onWork() {
     )
     .await;
     assert_eq!(r3.status.as_u16(), 200);
-    let rows2 = parse_json(&branch_req(&sim.engine, &br.id, "GET", "/rows", &[], None).await.body);
+    let rows2 = parse_json(
+        &branch_req(&sim.engine, &br.id, "GET", "/rows", &[], None)
+            .await
+            .body,
+    );
     assert_eq!(rows2["rows"], json!([{ "id": 1 }, { "id": 3 }]));
 
     // 3. Outbox bytes are counted in overlay_bytes and oversized job payloads are rejected cleanly.
@@ -2372,13 +2540,19 @@ handler = "handlers/app.ts#ping"
         let ver = br.cartridge_slot().version;
         let expected_key = format!("v{ver}:payments:authorization");
         assert!(
-            sim.engine.pku.read_all_secrets().contains_key(&expected_key),
+            sim.engine
+                .pku
+                .read_all_secrets()
+                .contains_key(&expected_key),
             "live candidate branch must have its versioned secret sealed in PKU vault"
         );
         drop(br);
         let _ = sim.engine.branches.remove(bid);
         assert!(
-            !sim.engine.pku.read_all_secrets().contains_key(&expected_key),
+            !sim.engine
+                .pku
+                .read_all_secrets()
+                .contains_key(&expected_key),
             "deleted candidate branch must immediately remove its versioned secret from PKU vault"
         );
     }
