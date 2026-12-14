@@ -93,6 +93,27 @@ struct LoadedModule {
     pool: Mutex<Vec<PooledInstance>>,
 }
 
+/// Isolated per-branch warm Wasm instance pool so branch execution never
+/// shares Wasm linear memory or static globals with production or sibling branches.
+#[derive(Default)]
+pub struct BranchWasmPool {
+    #[cfg(feature = "wasm")]
+    pools: Mutex<HashMap<(u64, String), Vec<PooledInstance>>>,
+}
+
+impl BranchWasmPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        #[cfg(feature = "wasm")]
+        {
+            self.pools.lock().unwrap().clear();
+        }
+    }
+}
+
 /// Manages compiled Wasm handler modules and warm instance pools for fast in-process invocation.
 pub struct WasmHandlerRuntime {
     #[cfg(feature = "wasm")]
@@ -296,8 +317,24 @@ impl WasmHandlerRuntime {
         req: &HandlerRequest,
         host: Arc<dyn BoxHost>,
     ) -> Result<HandlerResponse, String> {
+        self.invoke_with_pool(module_path, handler_name, req, host, None)
+    }
+
+    /// Executes `handler_name` inside either the Cartridge's shared warm pool
+    /// (`branch_pool == None`) or an isolated per-branch [`BranchWasmPool`]
+    /// (`branch_pool == Some((slot_version, pool))`).
+    pub fn invoke_with_pool(
+        &self,
+        module_path: &str,
+        handler_name: &str,
+        req: &HandlerRequest,
+        host: Arc<dyn BoxHost>,
+        branch_pool: Option<(u64, &BranchWasmPool)>,
+    ) -> Result<HandlerResponse, String> {
         #[cfg(feature = "wasm")]
         {
+            const MAX_BRANCH_POOLED_INSTANCES: usize = 4;
+
             let loaded = self
                 .modules
                 .read()
@@ -306,7 +343,15 @@ impl WasmHandlerRuntime {
                 .cloned()
                 .ok_or_else(|| format!("Wasm module `{module_path}` not loaded"))?;
 
-            let popped = loaded.pool.lock().unwrap().pop();
+            let popped = match branch_pool {
+                Some((ver, bp)) => bp
+                    .pools
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(ver, module_path.to_string()))
+                    .and_then(Vec::pop),
+                None => loaded.pool.lock().unwrap().pop(),
+            };
             let mut inst = match popped {
                 Some(mut existing) => {
                     existing.store.data_mut().host = Some(host);
@@ -395,9 +440,24 @@ impl WasmHandlerRuntime {
                     inst.memory.data_size(&inst.store) <= self.config.max_pooled_memory_bytes;
                 let arena_ok = inst.reset_fn.is_some() || inst.has_reactor_init || inst.uses < 256;
                 if mem_ok && arena_ok {
-                    let mut pool = loaded.pool.lock().unwrap();
-                    if pool.len() < self.config.max_pooled_instances {
-                        pool.push(inst);
+                    match branch_pool {
+                        Some((ver, bp)) => {
+                            let cap = self
+                                .config
+                                .max_pooled_instances
+                                .min(MAX_BRANCH_POOLED_INSTANCES);
+                            let mut pools = bp.pools.lock().unwrap();
+                            let entry = pools.entry((ver, module_path.to_string())).or_default();
+                            if entry.len() < cap {
+                                entry.push(inst);
+                            }
+                        }
+                        None => {
+                            let mut pool = loaded.pool.lock().unwrap();
+                            if pool.len() < self.config.max_pooled_instances {
+                                pool.push(inst);
+                            }
+                        }
                     }
                 }
             }
@@ -406,7 +466,7 @@ impl WasmHandlerRuntime {
         }
         #[cfg(not(feature = "wasm"))]
         {
-            let _ = (req, host);
+            let _ = (req, host, branch_pool);
             Err(format!(
                 "cannot invoke `{module_path}#{handler_name}`: binary was built without `wasm` feature"
             ))

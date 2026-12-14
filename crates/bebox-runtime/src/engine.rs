@@ -8,7 +8,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +50,7 @@ use unsworn_core::pipeline::{
 };
 use unsworn_core::policy::HandlerRef;
 use unsworn_core::project::Action;
+use unsworn_core::store::{CachedResponse, RateLimiter, ResponseCache, StoreError};
 use unsworn_proto::{HeaderValues, Json as ProtoJson};
 
 use crate::branch::{
@@ -59,14 +60,14 @@ use crate::branch::{
 };
 #[cfg(feature = "state")]
 use crate::branch::{FusedStateBranch, StateBranch};
-use crate::js::{JsHandlerConfig, JsHandlerRuntime};
+use crate::js::{BranchJsPool, JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
 use crate::pku::PkuVault;
 use crate::sql_bridge::{
     AppSql, AppTx, OutboxEntry, SqlReplicator, SqlStreamEvent, SqlWalFrame, merge_rode_read_set,
 };
 use crate::static_files::{StaticAssetSource, serve_static_asset};
-use crate::wasm::{PRECOMPILED_WASM_MAGIC, WasmHandlerConfig, WasmHandlerRuntime};
+use crate::wasm::{BranchWasmPool, PRECOMPILED_WASM_MAGIC, WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
 
 const MAX_CALL_DEPTH: u32 = 16;
@@ -357,6 +358,31 @@ pub struct CartridgeSlot {
     pub js: Arc<JsHandlerRuntime>,
     pub workers: Arc<WorkerRuntime>,
     pub max_body_bytes: usize,
+    /// When set (candidate branch Cartridges with unique monotonic version IDs),
+    /// removes `v{version}:...` secrets from `PkuVault` when the last `Arc<CartridgeSlot>` drops.
+    pku_cleanup: Option<Arc<PkuVault>>,
+}
+
+impl Drop for CartridgeSlot {
+    fn drop(&mut self) {
+        if let Some(ref pku) = self.pku_cleanup {
+            pku.remove_version(self.version);
+        }
+    }
+}
+
+struct PkuVersionRollbackGuard<'a> {
+    pku: &'a PkuVault,
+    version: u64,
+    armed: bool,
+}
+
+impl Drop for PkuVersionRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pku.remove_version(self.version);
+        }
+    }
 }
 
 fn zeroize_string(s: &mut String) {
@@ -377,7 +403,7 @@ impl CartridgeSlot {
         version: u64,
         raft_index: u64,
         keys: Arc<KeyCache>,
-        pku: &PkuVault,
+        pku: &Arc<PkuVault>,
         seal_unversioned: bool,
     ) -> Result<Arc<Self>, String> {
         let mut compiled_raw = compile_project(source, config_file)?;
@@ -404,13 +430,23 @@ impl CartridgeSlot {
                 }
             }
         }
-        if !vault_secrets.is_empty() {
+        let has_versioned_secrets = !vault_secrets.is_empty();
+        if has_versioned_secrets {
             zeroize_string(&mut compiled_raw.unsworn_toml);
-            let _ = pku.upsert_secrets(&vault_secrets);
+            let upsert_res = pku.upsert_secrets(&vault_secrets);
             for v in vault_secrets.values_mut() {
                 zeroize_string(v);
             }
+            upsert_res?;
         }
+        // If any subsequent step (handler compile, static load, etc.) fails on a
+        // candidate Cartridge, immediately roll back its `v{version}:` PKU entries.
+        let mut pku_rollback =
+            (!seal_unversioned && has_versioned_secrets).then(|| PkuVersionRollbackGuard {
+                pku: pku.as_ref(),
+                version,
+                armed: true,
+            });
 
         let mut max_body = compiled_raw.unsworn_project.server.max_body;
         for route in &compiled_raw.unsworn_project.routes {
@@ -505,6 +541,11 @@ impl CartridgeSlot {
         let version_header = http::HeaderValue::from_str(&version.to_string())
             .unwrap_or_else(|_| http::HeaderValue::from_static("1"));
 
+        if let Some(ref mut guard) = pku_rollback {
+            guard.armed = false;
+        }
+        let pku_cleanup = (!seal_unversioned && has_versioned_secrets).then(|| Arc::clone(pku));
+
         Ok(Arc::new(Self {
             version,
             version_header,
@@ -517,6 +558,7 @@ impl CartridgeSlot {
             js,
             workers,
             max_body_bytes,
+            pku_cleanup,
         }))
     }
 
@@ -530,6 +572,7 @@ impl CartridgeSlot {
         pku: &Arc<PkuVault>,
         shadow_mode: bool,
         allow_workers: bool,
+        branch: Option<&BeboxBranch>,
         shadow_blocked_by_state: &AtomicBool,
     ) -> Result<HandlerResponse, CallError> {
         let export_name = handler.name.as_deref().unwrap_or("handler");
@@ -561,11 +604,19 @@ impl CartridgeSlot {
                 )
                 .map_err(CallError::Handler)
         } else if handler.file.ends_with(".wasm") {
-            run_blocking_io(|| self.wasm.invoke(&handler.file, export_name, req, cap_host))
-                .map_err(CallError::Handler)
+            let bp = branch.map(|b| (self.version, &b.wasm_pool));
+            run_blocking_io(|| {
+                self.wasm
+                    .invoke_with_pool(&handler.file, export_name, req, cap_host, bp)
+            })
+            .map_err(CallError::Handler)
         } else if is_js_or_ts(&handler.file) {
-            run_blocking_io(|| self.js.invoke(&handler.file, export_name, req, cap_host))
-                .map_err(CallError::Handler)
+            let bp = branch.map(|b| (self.version, &b.js_pool));
+            run_blocking_io(|| {
+                self.js
+                    .invoke_with_pool(&handler.file, export_name, req, cap_host, bp)
+            })
+            .map_err(CallError::Handler)
         } else {
             Err(CallError::Unavailable(format!(
                 "handler `{}` is not an in-process .rs, .wasm, .js, .ts, or registered Tier 3 worker module",
@@ -2356,6 +2407,14 @@ impl BeboxEngine {
                 sb.exec_ddl(ddl)?;
             }
 
+            #[cfg(feature = "state")]
+            let init_state_bytes = state_branch
+                .as_ref()
+                .map_or(0, |m| m.lock().unwrap().overlay_bytes());
+            #[cfg(not(feature = "state"))]
+            let init_state_bytes = 0usize;
+            let init_sql_bytes = sql_branch.as_ref().map_or(0, |s| s.overlay_bytes());
+
             let id = self.branches.generate_branch_id();
             let token = self.branches.generate_branch_token();
             let clock_off = parent_branch
@@ -2375,11 +2434,19 @@ impl BeboxEngine {
                 cartridge: RwLock::new(Arc::clone(&slot)),
                 cartridge_label: RwLock::new(cartridge_label.clone()),
                 candidate_cartridge: RwLock::new(candidate_cartridge.clone()),
+                js_pool: BranchJsPool::new(),
+                wasm_pool: BranchWasmPool::new(),
                 #[cfg(feature = "state")]
                 state: state_branch,
                 sql: sql_branch.map(Mutex::new),
                 outbox: Mutex::new(BranchOutbox::default()),
                 idempotency: Mutex::new(BTreeMap::new()),
+                rate_limits: Mutex::new(HashMap::new()),
+                state_overlay_bytes: AtomicUsize::new(init_state_bytes),
+                sql_overlay_bytes: AtomicUsize::new(init_sql_bytes),
+                outbox_bytes: AtomicUsize::new(0),
+                idempotency_bytes: AtomicUsize::new(0),
+                rate_limit_bytes: AtomicUsize::new(0),
                 request_count: AtomicU64::new(0),
             });
             summaries.push(branch.summary(true));
@@ -2417,7 +2484,24 @@ impl BeboxEngine {
         #[cfg(not(feature = "sql"))]
         let _ = allow_breaking_ddl;
         if let (Some(sql_mtx), Some(ddl)) = (&branch.sql, &sql_ddl) {
-            sql_mtx.lock().unwrap().exec_ddl(ddl)?;
+            let mut sql_guard = sql_mtx.lock().unwrap();
+            let old_sql_bytes = branch.sql_overlay_bytes.load(Ordering::Relaxed);
+            let sql_ckpt = sql_guard.fork();
+            if let Err(e) = sql_guard.exec_ddl(ddl) {
+                *sql_guard = sql_ckpt;
+                return Err(e);
+            }
+            let new_sql_bytes = sql_guard.overlay_bytes();
+            let delta = new_sql_bytes.saturating_sub(old_sql_bytes);
+            if let Err(e) = self.branches.check_overlay_budget_for_delta(
+                &branch,
+                &self.branches_config(),
+                delta,
+            ) {
+                *sql_guard = sql_ckpt;
+                return Err(e);
+            }
+            branch.set_sql_overlay_bytes(new_sql_bytes);
         }
         branch.set_cartridge(slot, label, candidate_cart);
         Ok(branch.summary(false))
@@ -3014,15 +3098,31 @@ impl BeboxEngine {
                         &pending.path,
                         &pending.idem_key,
                     ]);
-                    br.idempotency.lock().unwrap().insert(
-                        composite,
-                        BranchStoredResponse {
-                            body_hash: pending.req_body_hash,
-                            status: status_code,
-                            headers: hdr_pairs,
-                            body: body_out.to_vec(),
-                        },
-                    );
+                    let stored = BranchStoredResponse {
+                        body_hash: pending.req_body_hash,
+                        status: status_code,
+                        headers: hdr_pairs,
+                        body: body_out.to_vec(),
+                    };
+                    let mut idem_guard = br.idempotency.lock().unwrap();
+                    let new_bytes = stored.approx_bytes(&composite);
+                    let prev_bytes = idem_guard
+                        .get(&composite)
+                        .map_or(0, |old| old.approx_bytes(&composite));
+                    let delta = new_bytes.saturating_sub(prev_bytes);
+                    if self
+                        .branches
+                        .check_overlay_budget_for_delta(br, &self.branches_config(), delta)
+                        .is_ok()
+                    {
+                        idem_guard.insert(composite, stored);
+                        if new_bytes >= prev_bytes {
+                            br.add_idempotency_bytes(new_bytes - prev_bytes);
+                        } else {
+                            br.idempotency_bytes
+                                .fetch_sub(prev_bytes - new_bytes, Ordering::Relaxed);
+                        }
+                    }
                 } else {
                     let row = StoredHttpRow {
                         status: status_code,
@@ -3719,6 +3819,7 @@ impl BeboxEngine {
             &self.pku,
             false,
             true,
+            None,
             &shadow_blocked,
         );
 
@@ -3764,10 +3865,33 @@ impl RequestCapHost {
             .check_overlay_budget(br, &self.engine.branches_config())
     }
 
-    #[cfg(feature = "state")]
-    fn apply_branch_mirrors(
+    fn check_branch_budget_delta(
         &self,
         br: &BeboxBranch,
+        delta_bytes: usize,
+    ) -> Result<(), String> {
+        self.engine.branches.check_overlay_budget_for_delta(
+            br,
+            &self.engine.branches_config(),
+            delta_bytes,
+        )
+    }
+
+    #[cfg(feature = "state")]
+    fn has_branch_mirrors(&self, br: &BeboxBranch) -> bool {
+        br.sql.is_some()
+            && self
+                .slot
+                .compiled
+                .sql_config
+                .as_ref()
+                .is_some_and(|c| !c.mirrors.is_empty())
+    }
+
+    #[cfg(feature = "state")]
+    fn apply_branch_mirrors_locked(
+        &self,
+        sql_guard: &mut crate::sql_bridge::AppSqlBranch,
         changes: &[dimedb_wasm::dynamic::DynamicRowChange],
     ) -> Result<(), String> {
         if changes.is_empty() {
@@ -3779,12 +3903,7 @@ impl RequestCapHost {
         if sql_cfg.mirrors.is_empty() {
             return Ok(());
         }
-        if let Some(ref sql_mtx) = br.sql {
-            sql_mtx
-                .lock()
-                .unwrap()
-                .apply_mirror_changes(&sql_cfg.mirrors, changes)?;
-        }
+        sql_guard.apply_mirror_changes(&sql_cfg.mirrors, changes)?;
         Ok(())
     }
 
@@ -3917,19 +4036,64 @@ impl BoxHost for RequestCapHost {
         {
             if let Some(ref br) = self.branch {
                 self.check_branch_budget(br)?;
-                let st = br
+                let st_mtx = br
                     .state
                     .as_ref()
                     .ok_or_else(|| "no [state] configured in bebox.toml".to_string())?;
                 let now_ms = br.now_ms(self.engine.clock.as_ref());
-                let (res, changes) = st.lock().unwrap().call_json_with_changes(
+                let use_mirrors = self.has_branch_mirrors(br);
+                // Always lock `state` before `sql` to maintain a strict global lock order.
+                let mut st_guard = st_mtx.lock().unwrap();
+                let mut sql_guard_opt = if use_mirrors {
+                    br.sql.as_ref().map(|m| m.lock().unwrap())
+                } else {
+                    None
+                };
+                let old_state_b = br.state_overlay_bytes.load(Ordering::Relaxed);
+                let old_sql_b = br.sql_overlay_bytes.load(Ordering::Relaxed);
+                let state_ckpt = st_guard.fork()?;
+                let sql_ckpt = sql_guard_opt.as_ref().map(|g| g.fork());
+
+                let (res, changes) = match st_guard.call_json_with_changes(
                     command,
                     request_id,
                     args,
                     Some(now_ms),
-                )?;
-                self.apply_branch_mirrors(br, &changes)?;
-                self.check_branch_budget(br)?;
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        *st_guard = state_ckpt;
+                        return Err(e);
+                    }
+                };
+                if let Some(ref mut sql_guard) = sql_guard_opt
+                    && let Err(e) = self.apply_branch_mirrors_locked(sql_guard, &changes)
+                {
+                    *st_guard = state_ckpt;
+                    if let Some(ckpt) = sql_ckpt {
+                        **sql_guard = ckpt;
+                    }
+                    return Err(e);
+                }
+
+                let new_state_b = st_guard.overlay_bytes();
+                let new_sql_b = sql_guard_opt
+                    .as_ref()
+                    .map_or(old_sql_b, |g| g.overlay_bytes());
+                let delta = new_state_b
+                    .saturating_add(new_sql_b)
+                    .saturating_sub(old_state_b.saturating_add(old_sql_b));
+                if let Err(e) = self.check_branch_budget_delta(br, delta) {
+                    *st_guard = state_ckpt;
+                    if let (Some(sql_guard), Some(ckpt)) = (sql_guard_opt.as_mut(), sql_ckpt) {
+                        **sql_guard = ckpt;
+                    }
+                    return Err(e);
+                }
+                br.set_state_overlay_bytes(new_state_b);
+                if sql_guard_opt.is_some() {
+                    br.set_sql_overlay_bytes(new_sql_b);
+                }
                 return Ok(res);
             }
             let state = self
@@ -3990,13 +4154,30 @@ impl BoxHost for RequestCapHost {
 
     fn sql_query(&self, sql: &str, params: &[Value]) -> Result<Value, String> {
         if let Some(ref br) = self.branch {
-            self.check_branch_budget(br)?;
             let sql_mtx = br
                 .sql
                 .as_ref()
                 .ok_or_else(|| "no [sql] configured in bebox.toml".to_string())?;
-            let res = sql_mtx.lock().unwrap().query_sql_json(sql, params)?;
+            let mut sql_guard = sql_mtx.lock().unwrap();
+            let mut tx = sql_guard.begin_tx();
+            let res = tx.query_sql_json(sql, params)?;
+            if tx.pending_write_keys().is_empty() {
+                return Ok(res);
+            }
             self.check_branch_budget(br)?;
+            let old_sql_b = br.sql_overlay_bytes.load(Ordering::Relaxed);
+            let sql_ckpt = sql_guard.fork();
+            if let Err(e) = sql_guard.commit_tx(tx) {
+                *sql_guard = sql_ckpt;
+                return Err(e);
+            }
+            let new_sql_b = sql_guard.overlay_bytes();
+            let delta = new_sql_b.saturating_sub(old_sql_b);
+            if let Err(e) = self.check_branch_budget_delta(br, delta) {
+                *sql_guard = sql_ckpt;
+                return Err(e);
+            }
+            br.set_sql_overlay_bytes(new_sql_b);
             return Ok(res);
         }
         let app_sql = self
@@ -4096,25 +4277,51 @@ impl BoxHost for RequestCapHost {
                 .unwrap()
                 .remove(&tx_id)
                 .unwrap_or_default();
-            self.check_branch_budget(br)?;
+            let staged_jobs: Vec<BranchRecordedJob> = staged
+                .into_iter()
+                .map(|entry| BranchRecordedJob {
+                    id: entry.id,
+                    queue: entry.queue,
+                    payload: entry.payload,
+                    run_at_ms: entry.run_at_ms,
+                    dedupe_key: entry.dedupe_key,
+                    recorded_at_ms: entry.created_at_ms,
+                })
+                .collect();
+            let staged_bytes = staged_jobs
+                .iter()
+                .fold(0usize, |acc, j| acc.saturating_add(j.approx_bytes()));
+            if tx.pending_write_keys().is_empty() && staged_jobs.is_empty() {
+                return Ok(json!({ "committed": true, "seq": 0, "branch": br.id }));
+            }
+            self.check_branch_budget_delta(br, staged_bytes)?;
             let sql_mtx = br
                 .sql
                 .as_ref()
                 .ok_or_else(|| "no [sql] configured in bebox.toml".to_string())?;
-            let seq = sql_mtx.lock().unwrap().commit_tx(tx)?;
-            self.check_branch_budget(br)?;
-            if !staged.is_empty() {
-                let mut outbox = br.outbox.lock().unwrap();
-                for entry in staged {
-                    outbox.jobs.push(BranchRecordedJob {
-                        id: entry.id,
-                        queue: entry.queue,
-                        payload: entry.payload,
-                        run_at_ms: entry.run_at_ms,
-                        dedupe_key: entry.dedupe_key,
-                        recorded_at_ms: entry.created_at_ms,
-                    });
+            let mut sql_guard = sql_mtx.lock().unwrap();
+            let old_sql_b = br.sql_overlay_bytes.load(Ordering::Relaxed);
+            let sql_ckpt = sql_guard.fork();
+            let seq = match sql_guard.commit_tx(tx) {
+                Ok(s) => s,
+                Err(e) => {
+                    *sql_guard = sql_ckpt;
+                    return Err(e);
                 }
+            };
+            let new_sql_b = sql_guard.overlay_bytes();
+            let sql_delta = new_sql_b.saturating_sub(old_sql_b);
+            let total_delta = sql_delta.saturating_add(staged_bytes);
+            if let Err(e) = self.check_branch_budget_delta(br, total_delta) {
+                *sql_guard = sql_ckpt;
+                return Err(e);
+            }
+            br.set_sql_overlay_bytes(new_sql_b);
+            drop(sql_guard);
+            if !staged_jobs.is_empty() {
+                let mut outbox = br.outbox.lock().unwrap();
+                outbox.jobs.extend(staged_jobs);
+                br.set_outbox_bytes(outbox.approx_bytes());
             }
             return Ok(json!({ "committed": true, "seq": seq, "branch": br.id }));
         }
@@ -4320,21 +4527,53 @@ impl BoxHost for RequestCapHost {
                 let sql_mtx = br.sql.as_ref().ok_or_else(|| {
                     "multi_commit requires [sql] configured in bebox.toml".to_string()
                 })?;
-                let mut tx = sql_mtx.lock().unwrap().begin_tx();
+                // Acquire `state` before `sql` to maintain a strict global lock order.
+                let mut state_guard = state_mtx.lock().unwrap();
+                let mut sql_guard = sql_mtx.lock().unwrap();
+                let mut tx = sql_guard.begin_tx();
                 let sql_res = tx.query_sql_json(sql_stmt, sql_params)?;
+                let old_state_b = br.state_overlay_bytes.load(Ordering::Relaxed);
+                let old_sql_b = br.sql_overlay_bytes.load(Ordering::Relaxed);
+                let state_ckpt = state_guard.fork()?;
+                let sql_ckpt = sql_guard.fork();
                 let now_ms = br.now_ms(self.engine.clock.as_ref());
-                let (state_res, changes) = state_mtx.lock().unwrap().call_json_with_changes(
+                let (state_res, changes) = match state_guard.call_json_with_changes(
                     state_command,
                     request_id,
                     state_args,
                     Some(now_ms),
-                )?;
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        *state_guard = state_ckpt;
+                        return Err(e);
+                    }
+                };
                 let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
                 if committed {
-                    let _ = sql_mtx.lock().unwrap().commit_tx(tx)?;
-                    self.apply_branch_mirrors(br, &changes)?;
-                    self.check_branch_budget(br)?;
+                    if let Err(e) = sql_guard.commit_tx(tx) {
+                        *state_guard = state_ckpt;
+                        *sql_guard = sql_ckpt;
+                        return Err(e);
+                    }
+                    if let Err(e) = self.apply_branch_mirrors_locked(&mut sql_guard, &changes) {
+                        *state_guard = state_ckpt;
+                        *sql_guard = sql_ckpt;
+                        return Err(e);
+                    }
                 }
+                let new_state_b = state_guard.overlay_bytes();
+                let new_sql_b = sql_guard.overlay_bytes();
+                let delta = new_state_b
+                    .saturating_add(new_sql_b)
+                    .saturating_sub(old_state_b.saturating_add(old_sql_b));
+                if let Err(e) = self.check_branch_budget_delta(br, delta) {
+                    *state_guard = state_ckpt;
+                    *sql_guard = sql_ckpt;
+                    return Err(e);
+                }
+                br.set_state_overlay_bytes(new_state_b);
+                br.set_sql_overlay_bytes(new_sql_b);
                 return Ok(json!({
                     "committed": committed,
                     "raft_index": 0,
@@ -4467,18 +4706,18 @@ impl BoxHost for RequestCapHost {
                         )
                     })?;
                     let resp = rule.to_response();
-                    br.outbox
-                        .lock()
-                        .unwrap()
-                        .outbound_calls
-                        .push(BranchRecordedOutbound {
-                            service: req.service.clone(),
-                            method,
-                            path: req.path.clone(),
-                            mocked: true,
-                            status: resp.status,
-                            recorded_at_ms: now_ms,
-                        });
+                    let rec = BranchRecordedOutbound {
+                        service: req.service.clone(),
+                        method,
+                        path: req.path.clone(),
+                        mocked: true,
+                        status: resp.status,
+                        recorded_at_ms: now_ms,
+                    };
+                    self.check_branch_budget_delta(br, rec.approx_bytes())?;
+                    let mut outbox = br.outbox.lock().unwrap();
+                    outbox.outbound_calls.push(rec);
+                    br.set_outbox_bytes(outbox.approx_bytes());
                     return Ok(resp);
                 }
                 BranchOutboundPolicy::ReadOnly => {
@@ -4495,18 +4734,18 @@ impl BoxHost for RequestCapHost {
                         svc.max_response,
                         &req,
                     )?;
-                    br.outbox
-                        .lock()
-                        .unwrap()
-                        .outbound_calls
-                        .push(BranchRecordedOutbound {
-                            service: req.service.clone(),
-                            method,
-                            path: req.path.clone(),
-                            mocked: false,
-                            status: resp.status,
-                            recorded_at_ms: now_ms,
-                        });
+                    let rec = BranchRecordedOutbound {
+                        service: req.service.clone(),
+                        method,
+                        path: req.path.clone(),
+                        mocked: false,
+                        status: resp.status,
+                        recorded_at_ms: now_ms,
+                    };
+                    self.check_branch_budget_delta(br, rec.approx_bytes())?;
+                    let mut outbox = br.outbox.lock().unwrap();
+                    outbox.outbound_calls.push(rec);
+                    br.set_outbox_bytes(outbox.approx_bytes());
                     return Ok(resp);
                 }
                 BranchOutboundPolicy::Live => {
@@ -4517,18 +4756,18 @@ impl BoxHost for RequestCapHost {
                         svc.max_response,
                         &req,
                     )?;
-                    br.outbox
-                        .lock()
-                        .unwrap()
-                        .outbound_calls
-                        .push(BranchRecordedOutbound {
-                            service: req.service.clone(),
-                            method,
-                            path: req.path.clone(),
-                            mocked: false,
-                            status: resp.status,
-                            recorded_at_ms: now_ms,
-                        });
+                    let rec = BranchRecordedOutbound {
+                        service: req.service.clone(),
+                        method,
+                        path: req.path.clone(),
+                        mocked: false,
+                        status: resp.status,
+                        recorded_at_ms: now_ms,
+                    };
+                    self.check_branch_budget_delta(br, rec.approx_bytes())?;
+                    let mut outbox = br.outbox.lock().unwrap();
+                    outbox.outbound_calls.push(rec);
+                    br.set_outbox_bytes(outbox.approx_bytes());
                     return Ok(resp);
                 }
             }
@@ -4595,6 +4834,7 @@ impl BoxHost for RequestCapHost {
                 &self.engine.pku,
                 self.shadow_mode,
                 allow_workers,
+                self.branch.as_deref(),
                 &self.shadow_blocked_by_state,
             )
             .map_err(|e| e.to_string())?;
@@ -4677,14 +4917,17 @@ impl BoxHost for RequestCapHost {
                     "branch": br.id,
                 }));
             }
-            outbox.jobs.push(BranchRecordedJob {
+            let rec = BranchRecordedJob {
                 id: id.clone(),
                 queue: queue.to_string(),
                 payload: payload.clone(),
                 run_at_ms,
                 dedupe_key: dedupe_key.map(str::to_string),
                 recorded_at_ms: now_ms,
-            });
+            };
+            self.check_branch_budget_delta(br, rec.approx_bytes())?;
+            outbox.jobs.push(rec);
+            br.set_outbox_bytes(outbox.approx_bytes());
             return Ok(json!({
                 "id": id,
                 "queue": queue,
@@ -4725,7 +4968,11 @@ impl BoxHost for RequestCapHost {
             let mut outbox = br.outbox.lock().unwrap();
             let before = outbox.jobs.len();
             outbox.jobs.retain(|j| j.id != job_id);
-            return Ok(outbox.jobs.len() < before);
+            let removed = outbox.jobs.len() < before;
+            if removed {
+                br.set_outbox_bytes(outbox.approx_bytes());
+            }
+            return Ok(removed);
         }
         let now_ms = self.engine.clock.now_ms();
         run_blocking_io(|| self.engine.system_db.cancel_job(job_id, now_ms))
@@ -4754,12 +5001,15 @@ impl BoxHost for RequestCapHost {
             let created = if outbox.workflows.iter().any(|w| w.id == id) {
                 false
             } else {
-                outbox.workflows.push(BranchRecordedWorkflow {
+                let rec = BranchRecordedWorkflow {
                     id: id.clone(),
                     name: name.to_string(),
                     input: input.clone(),
                     recorded_at_ms: now_ms,
-                });
+                };
+                self.check_branch_budget_delta(br, rec.approx_bytes())?;
+                outbox.workflows.push(rec);
+                br.set_outbox_bytes(outbox.approx_bytes());
                 true
             };
             return Ok(json!({
@@ -4833,7 +5083,11 @@ impl BoxHost for RequestCapHost {
             let mut outbox = br.outbox.lock().unwrap();
             let before = outbox.workflows.len();
             outbox.workflows.retain(|w| w.id != workflow_id);
-            return Ok(outbox.workflows.len() < before);
+            let removed = outbox.workflows.len() < before;
+            if removed {
+                br.set_outbox_bytes(outbox.approx_bytes());
+            }
+            return Ok(removed);
         }
         let now_ms = self.engine.clock.now_ms();
         run_blocking_io(|| self.engine.system_db.cancel_workflow(workflow_id, now_ms))
@@ -5500,29 +5754,77 @@ fn extract_mcp_tool_call_result(handled: &HandledResponse) -> (bool, Value) {
     (!handled.status.is_success(), parsed)
 }
 
+/// Per-request `unsworn-core` store adapter routing live requests to the shared
+/// `ReadSetCache` and branch/shadow requests to isolated zero-allocation stores.
+#[derive(Clone)]
+enum RequestPipelineStore {
+    Live(RequestStore),
+    Shadow,
+    Branch {
+        branch: Arc<BeboxBranch>,
+        clock: Arc<dyn BoxClock>,
+    },
+}
+
+impl RateLimiter for RequestPipelineStore {
+    async fn take(
+        &self,
+        key: &str,
+        requests: u32,
+        per: Duration,
+    ) -> Result<Option<Duration>, StoreError> {
+        match self {
+            RequestPipelineStore::Live(store) => store.take(key, requests, per).await,
+            RequestPipelineStore::Shadow => Ok(None),
+            RequestPipelineStore::Branch { branch, clock } => {
+                let now_ms = branch.now_ms(clock.as_ref());
+                Ok(branch.take_rate_limit(key, requests, per, now_ms))
+            }
+        }
+    }
+}
+
+impl ResponseCache for RequestPipelineStore {
+    async fn get(&self, key: &str) -> Result<Option<CachedResponse>, StoreError> {
+        match self {
+            RequestPipelineStore::Live(store) => store.get(key).await,
+            RequestPipelineStore::Shadow | RequestPipelineStore::Branch { .. } => Ok(None),
+        }
+    }
+
+    async fn put(&self, key: &str, value: CachedResponse) -> Result<(), StoreError> {
+        match self {
+            RequestPipelineStore::Live(store) => store.put(key, value).await,
+            RequestPipelineStore::Shadow | RequestPipelineStore::Branch { .. } => Ok(()),
+        }
+    }
+}
+
 impl PipelineHost for RequestHost {
     type RequestBody = Bytes;
     type ResponseBody = Bytes;
-    type Store = RequestStore;
+    type Store = RequestPipelineStore;
 
     #[inline]
     fn store(&self) -> Self::Store {
+        if let Some(ref br) = self.branch {
+            // Ephemeral branch requests bypass the live HTTP cache and enforce
+            // rate limits against a branch-local bucket map driven by the branch clock.
+            return RequestPipelineStore::Branch {
+                branch: Arc::clone(br),
+                clock: Arc::clone(&self.engine.clock),
+            };
+        }
+        if self.shadow_mode {
+            return RequestPipelineStore::Shadow;
+        }
         let rseq = self.read_seq.load(Ordering::Acquire);
         let sql_rseq = self.sql_read_seq.load(Ordering::Acquire);
-        if self.shadow_mode || self.branch.is_some() {
-            // Shadow and ephemeral branch requests bypass the live HTTP cache so they
-            // always see branch/staged state and never pollute production cache entries.
-            let clock = Arc::clone(&self.engine.clock);
-            ReadSetCache::new_with_clock(Arc::new(move || clock.now_ms())).for_request_opt_seqs(
-                self.read_set.get().cloned(),
-                rseq,
-                sql_rseq,
-            )
-        } else {
-            self.engine
-                .cache
-                .for_request_opt_seqs(self.read_set.get().cloned(), rseq, sql_rseq)
-        }
+        RequestPipelineStore::Live(self.engine.cache.for_request_opt_seqs(
+            self.read_set.get().cloned(),
+            rseq,
+            sql_rseq,
+        ))
     }
 
     #[inline]
@@ -5892,6 +6194,7 @@ impl PipelineHost for RequestHost {
                 &self.engine.pku,
                 shadow_mode,
                 allow_workers,
+                self.branch.as_deref(),
                 &self.shadow_blocked_by_state,
             )?
         } else {
@@ -5900,6 +6203,7 @@ impl PipelineHost for RequestHost {
             let pku = Arc::clone(&self.engine.pku);
             let shadow_blocked = Arc::clone(&self.shadow_blocked_by_state);
             let handler_owned = handler.clone();
+            let branch_owned = self.branch.clone();
             tokio::task::spawn_blocking(move || {
                 slot_run.dispatch_handler_sync(
                     &handler_owned,
@@ -5909,6 +6213,7 @@ impl PipelineHost for RequestHost {
                     &pku,
                     shadow_mode,
                     allow_workers,
+                    branch_owned.as_deref(),
                     &shadow_blocked,
                 )
             })

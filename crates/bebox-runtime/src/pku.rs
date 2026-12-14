@@ -98,41 +98,101 @@ impl PkuVault {
         }
     }
 
-    /// Stores a secret map inside the PKU-protected memory domain.
-    pub fn store_secrets(&self, secrets: &BTreeMap<String, String>) -> Result<(), String> {
-        self.with_domain_unlocked(|| {
-            let mut guard = self.inner.lock().unwrap();
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            if self.hardware_enabled && !guard.page_ptr.is_null() {
-                let bytes = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
-                if bytes.len() > VAULT_PAGE_BYTES {
-                    return Err("secret vault exceeds 64 KiB PKU page capacity".to_string());
-                }
+    fn read_locked(&self, guard: &VaultInner) -> BTreeMap<String, String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.hardware_enabled && !guard.page_ptr.is_null() {
+            if guard.used_len == 0 {
+                return BTreeMap::new();
+            }
+            // SAFETY: `page_ptr..page_ptr+used_len` is valid initialized memory unlocked via PKRU.
+            let slice = unsafe { std::slice::from_raw_parts(guard.page_ptr, guard.used_len) };
+            return serde_json::from_slice(slice).unwrap_or_default();
+        }
+        guard.fallback.clone()
+    }
+
+    fn write_locked(
+        &self,
+        guard: &mut VaultInner,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.hardware_enabled && !guard.page_ptr.is_null() {
+            if secrets.is_empty() {
                 // SAFETY: `page_ptr` is a valid `VAULT_PAGE_BYTES` mmap region, unlocked via PKRU,
                 // and exclusively accessed under `self.inner` mutex.
                 unsafe {
                     std::ptr::write_bytes(guard.page_ptr, 0, VAULT_PAGE_BYTES);
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.page_ptr, bytes.len());
                 }
-                guard.used_len = bytes.len();
+                guard.used_len = 0;
                 return Ok(());
             }
-            guard.fallback = secrets.clone();
-            Ok(())
+            let mut bytes = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
+            if bytes.len() > VAULT_PAGE_BYTES {
+                for b in &mut bytes {
+                    unsafe { std::ptr::write_volatile(b, 0) };
+                }
+                return Err("secret vault exceeds 64 KiB PKU page capacity".to_string());
+            }
+            // SAFETY: `page_ptr` is a valid `VAULT_PAGE_BYTES` mmap region, unlocked via PKRU,
+            // and exclusively accessed under `self.inner` mutex.
+            unsafe {
+                std::ptr::write_bytes(guard.page_ptr, 0, VAULT_PAGE_BYTES);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.page_ptr, bytes.len());
+            }
+            guard.used_len = bytes.len();
+            for b in &mut bytes {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+            return Ok(());
+        }
+        guard.fallback = secrets.clone();
+        Ok(())
+    }
+
+    /// Stores a secret map inside the PKU-protected memory domain.
+    pub fn store_secrets(&self, secrets: &BTreeMap<String, String>) -> Result<(), String> {
+        self.with_domain_unlocked(|| {
+            let mut guard = self.inner.lock().unwrap();
+            self.write_locked(&mut guard, secrets)
         })
     }
 
-    /// Merges new or updated secret entries into the PKU-protected memory domain
-    /// (used on hot-deploy so version-pinned workflows keep their prior secrets too).
+    /// Merges new or updated secret entries atomically into the PKU-protected memory
+    /// domain (used on hot-deploy so version-pinned workflows keep their prior secrets too).
     pub fn upsert_secrets(&self, extra: &BTreeMap<String, String>) -> Result<(), String> {
         if extra.is_empty() {
             return Ok(());
         }
-        let mut merged = self.read_all_secrets();
-        for (k, v) in extra {
-            merged.insert(k.clone(), v.clone());
-        }
-        self.store_secrets(&merged)
+        self.with_domain_unlocked(|| {
+            let mut guard = self.inner.lock().unwrap();
+            let mut merged = self.read_locked(&guard);
+            for (k, v) in extra {
+                merged.insert(k.clone(), v.clone());
+            }
+            self.write_locked(&mut guard, &merged)
+        })
+    }
+
+    /// Removes all secret entries whose key starts with `prefix` and rewrites
+    /// the PKU-protected page, returning the number of entries removed.
+    pub fn remove_prefix(&self, prefix: &str) -> usize {
+        self.with_domain_unlocked(|| {
+            let mut guard = self.inner.lock().unwrap();
+            let mut cur = self.read_locked(&guard);
+            let before = cur.len();
+            cur.retain(|k, _| !k.starts_with(prefix));
+            let removed = before.saturating_sub(cur.len());
+            if removed > 0 {
+                let _ = self.write_locked(&mut guard, &cur);
+            }
+            removed
+        })
+    }
+
+    /// Removes all version-scoped secret entries (`v{version}:...`) from the vault.
+    pub fn remove_version(&self, version: u64) -> usize {
+        self.remove_prefix(&format!("v{version}:"))
     }
 
     /// Reads all secrets from the PKU-protected vault (briefly unlocking PKRU
@@ -140,16 +200,7 @@ impl PkuVault {
     pub fn read_all_secrets(&self) -> BTreeMap<String, String> {
         self.with_domain_unlocked(|| {
             let guard = self.inner.lock().unwrap();
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            if self.hardware_enabled && !guard.page_ptr.is_null() {
-                if guard.used_len == 0 {
-                    return BTreeMap::new();
-                }
-                // SAFETY: `page_ptr..page_ptr+used_len` is valid initialized memory unlocked via PKRU.
-                let slice = unsafe { std::slice::from_raw_parts(guard.page_ptr, guard.used_len) };
-                return serde_json::from_slice(slice).unwrap_or_default();
-            }
-            guard.fallback.clone()
+            self.read_locked(&guard)
         })
     }
 
