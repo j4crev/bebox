@@ -23,8 +23,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-release:
+    name: Verify versions, lockfile & publishConfig
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify core crate versions, lockfile, and npm publishConfig
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+
+          out = subprocess.check_output(
+              ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
+              text=True,
+          )
+          pkgs = {p["name"]: p["version"] for p in json.loads(out)["packages"]}
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          expected = ref_name.removeprefix("v") if ref.startswith("refs/tags/v") else pkgs["bebox"]
+
+          core_crates = ("bebox", "bebox-abi", "bebox-core", "bebox-runtime", "bebox-sim", "bebox-bench")
+          errors = [
+              f"workspace ({name}): {pkgs[name]} != expected {expected}"
+              for name in core_crates
+              if pkgs[name] != expected
+          ]
+          js_pkg = json.loads(pathlib.Path("sdk/js/package.json").read_text())
+          if js_pkg.get("name", "").startswith("@") and not js_pkg.get("private", False):
+              access = (js_pkg.get("publishConfig") or {}).get("access")
+              if access != "public":
+                  errors.append(f"sdk/js/package.json: publishConfig.access must be 'public' (got {access!r})")
+          if errors:
+              print("Release preflight failed:\n  - " + "\n  - ".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified core bebox crates and Cargo.lock at {expected}")
+          PY
+
   build:
     name: Build bebox CLI (${{ matrix.target }})
+    needs: [verify-release]
     permissions:
       contents: read
       id-token: write # sign the build attestation
@@ -116,6 +160,7 @@ jobs:
 
   build-python:
     name: Build Python SDK package
+    needs: [verify-release]
     permissions:
       contents: read
       id-token: write # sign the build attestation

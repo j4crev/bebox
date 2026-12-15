@@ -140,6 +140,7 @@ jobs:
       - name: Run JS SDK tests and TypeScript typecheck
         working-directory: sdk/js
         run: |
+          node -e 'const pkg = require("./package.json"); if (pkg.name?.startsWith("@") && !pkg.private && pkg.publishConfig?.access !== "public") { console.error(`${pkg.name} must set publishConfig.access = "public"`); process.exit(1); }'
           npm test
           npx --yes -p typescript tsc --noEmit --strict --module nodenext --moduleResolution nodenext --target es2022 test/types.ts
           npm pack --dry-run
