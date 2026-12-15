@@ -3360,3 +3360,179 @@ respond = { status = 200, json = { ok = true } }
     let _ = std::fs::remove_dir_all(&project_dir_bare);
     let _ = std::fs::remove_dir_all(&abs_sql_dir);
 }
+
+/// Regression test for `bebox-change-feed` (`engine.rs`) and `bebox-sql-feed`
+/// (`sql_bridge.rs`): both background threads must hold `Weak<ReadSetCache>`
+/// rather than strong `Arc<ReadSetCache>`, so no reference cycle keeps
+/// `ReadSetCache` / `SystemDb` alive past shutdown and `BeboxEngine` drops
+/// `SystemDb` synchronously.
+#[tokio::test]
+async fn change_feed_threads_hold_weak_cache_and_drop_system_db_synchronously() {
+    let config = r#"
+[app]
+name = "weak-cache-drop"
+version = 1
+
+[server]
+listen = "127.0.0.1:8080"
+
+[state]
+dir = "data/ledger"
+preset = "ledger"
+
+[sql]
+dir = "data/store"
+schema_sql = """
+CREATE TABLE notes (
+    id UINT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+"""
+
+[[route]]
+path = "/snapshot/{account}"
+method = "GET"
+auth = "none"
+params = { account = { type = "integer", min = 1 } }
+cache = { ttl = "60s" }
+handler = "handlers/app.ts#getSnapshot"
+
+[[route]]
+path = "/mutate"
+method = "POST"
+auth = "none"
+handler = "handlers/app.ts#mutate"
+"#;
+
+    let ts = r#"
+export function getSnapshot(req: any, ctx: any) {
+  const acct = ctx.state.get("accounts", Number(req.params.account));
+  const notes = ctx.sql.query("SELECT id, body FROM notes ORDER BY id ASC", []);
+  return { status: 200, json: { account: acct, notes: notes.rows } };
+}
+
+export function mutate(req: any, ctx: any) {
+  ctx.state.call("CreateAccount", req.body.request_id, {
+    account: req.body.account,
+    balance: req.body.balance,
+  });
+  ctx.sql.exec("INSERT INTO notes (id, body) VALUES ($1, $2)", [req.body.note_id, req.body.body]);
+  return { status: 201, json: { ok: true } };
+}
+"#;
+
+    let src = MemSource::new(&[("bebox.toml", config), ("handlers/app.ts", ts)]);
+
+    // Case 1: Idle engine with both `[state]` and `[sql]` change-feed threads active.
+    {
+        let sim = SimBox::start(&src, "bebox.toml", 7701).expect("idle SimBox start");
+        assert!(sim.engine.state.is_some());
+        assert!(sim.engine.sql.is_some());
+        assert_eq!(
+            Arc::strong_count(&sim.engine.cache),
+            1,
+            "change-feed threads must hold Weak<ReadSetCache>, not strong Arc<ReadSetCache>"
+        );
+        assert!(
+            Arc::weak_count(&sim.engine.cache) >= 2,
+            "expected both [state] and [sql] change-feed threads to hold Weak<ReadSetCache>"
+        );
+
+        let cache_weak = Arc::downgrade(&sim.engine.cache);
+        let sys_weak = Arc::downgrade(&sim.engine.system_db);
+        drop(sim);
+
+        assert_eq!(
+            cache_weak.strong_count(),
+            0,
+            "ReadSetCache must drop synchronously when BeboxEngine drops"
+        );
+        assert!(cache_weak.upgrade().is_none());
+        assert_eq!(
+            sys_weak.strong_count(),
+            0,
+            "SystemDb must drop synchronously without ReadSetCache reference cycles"
+        );
+        assert!(sys_weak.upgrade().is_none());
+    }
+
+    // Case 2: After live `[state]` + `[sql]` mutations flow through both change-feed
+    // threads and invalidate `ReadSetCache`, dropping `SimBox` still drops
+    // `ReadSetCache` and `SystemDb` synchronously.
+    {
+        let sim = SimBox::start(&src, "bebox.toml", 7702).expect("live SimBox start");
+
+        // Prime ReadSetCache with an initial read.
+        let r0 = sim.send("GET", "/snapshot/101", &[], None).await;
+        assert_eq!(r0.status.as_u16(), 200);
+        let b0 = parse_json(&r0.body);
+        assert!(b0["account"].is_null());
+        assert_eq!(b0["notes"].as_array().unwrap().len(), 0);
+
+        // Mutate both `[state]` and `[sql]` so both feed threads upgrade `Weak<ReadSetCache>`.
+        let m = sim
+            .send(
+                "POST",
+                "/mutate",
+                &[],
+                Some(json!({
+                    "request_id": 1001,
+                    "account": 101,
+                    "balance": 500,
+                    "note_id": 1,
+                    "body": "hello"
+                })),
+            )
+            .await;
+        assert_eq!(
+            m.status.as_u16(),
+            201,
+            "body={}",
+            String::from_utf8_lossy(&m.body)
+        );
+
+        // Wait until surgical invalidation has delivered the updated snapshot.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let r1 = sim.send("GET", "/snapshot/101", &[], None).await;
+            assert_eq!(r1.status.as_u16(), 200);
+            let b1 = parse_json(&r1.body);
+            if b1["account"]["balance"] == 500
+                && b1["notes"].as_array().is_some_and(|rows| rows.len() == 1)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "change-feed threads failed to invalidate ReadSetCache: {b1}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Wait briefly if a feed thread is mid-event before checking steady-state count.
+        let settle_deadline = Instant::now() + Duration::from_millis(500);
+        while Arc::strong_count(&sim.engine.cache) != 1 && Instant::now() < settle_deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            Arc::strong_count(&sim.engine.cache),
+            1,
+            "change-feed threads must release temporary Weak::upgrade() handles after invalidating"
+        );
+
+        let cache_weak = Arc::downgrade(&sim.engine.cache);
+        let sys_weak = Arc::downgrade(&sim.engine.system_db);
+        drop(sim);
+
+        assert_eq!(
+            cache_weak.strong_count(),
+            0,
+            "ReadSetCache must drop synchronously after live change-feed activity"
+        );
+        assert_eq!(
+            sys_weak.strong_count(),
+            0,
+            "SystemDb must drop synchronously after live change-feed activity"
+        );
+    }
+}
