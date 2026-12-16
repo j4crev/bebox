@@ -6,6 +6,7 @@
 //! `u64` seed and controllable virtual clock with zero real sockets or files.
 
 pub mod cluster;
+pub mod runner;
 pub mod sim_dir;
 
 use std::collections::BTreeMap;
@@ -25,6 +26,10 @@ use bebox_runtime::{
 use bytes::Bytes;
 pub use cluster::{SimCluster, SimNode};
 pub use rodedb::SimDir as SqlSimDir;
+pub use runner::{
+    TestCaseResult, TestFileInput, TestRunOptions, TestSuiteReport, discover_test_files,
+    run_project_tests, run_test_files,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use sim_dir::SimDir;
