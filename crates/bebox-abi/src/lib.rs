@@ -560,6 +560,38 @@ pub trait BoxHost: Send + Sync {
         Err("no [blobs] buckets configured in bebox.toml".to_string())
     }
 
+    /// Sends a WebSocket frame (`text` or `binary` base64) to `conn_id` (or the current WS connection when `None`).
+    fn ws_send(
+        &self,
+        _conn_id: Option<&str>,
+        _data: &Value,
+        _is_binary: bool,
+    ) -> Result<bool, String> {
+        Err("WebSockets are not supported by this host".to_string())
+    }
+    /// Broadcasts a WebSocket frame to every connection joined to `room`, returning recipient count.
+    fn ws_broadcast(
+        &self,
+        _room: &str,
+        _data: &Value,
+        _is_binary: bool,
+        _exclude_self: bool,
+    ) -> Result<usize, String> {
+        Err("WebSockets are not supported by this host".to_string())
+    }
+    /// Joins the active WebSocket connection to `room`.
+    fn ws_join(&self, _room: &str) -> Result<bool, String> {
+        Err("ws.join may only be called inside a [[ws]] handler".to_string())
+    }
+    /// Removes the active WebSocket connection from `room`.
+    fn ws_leave(&self, _room: &str) -> Result<bool, String> {
+        Err("ws.leave may only be called inside a [[ws]] handler".to_string())
+    }
+    /// Gracefully closes the active WebSocket connection with RFC 6455 close code + reason.
+    fn ws_close(&self, _code: u16, _reason: &str) -> Result<bool, String> {
+        Err("ws.close may only be called inside a [[ws]] handler".to_string())
+    }
+
     fn log(&self, level: &str, message: &str);
     fn read_set(&self) -> ReadSet;
 }
@@ -1087,6 +1119,62 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
             let value = arg.get("value").cloned().unwrap_or(Value::Null);
             host.journal_put(request_id, step_key, &value);
             Ok(Value::Bool(true))
+        }
+        "ws.send" => {
+            let conn_id = arg
+                .get("conn_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let is_binary = arg
+                .get("is_binary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let data = arg.get("data").unwrap_or(&Value::Null);
+            Ok(Value::Bool(host.ws_send(conn_id, data, is_binary)?))
+        }
+        "ws.broadcast" => {
+            let room = arg
+                .get("room")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "ws.broadcast requires string `room`".to_string())?;
+            let is_binary = arg
+                .get("is_binary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let exclude_self = arg
+                .get("exclude_self")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let data = arg.get("data").unwrap_or(&Value::Null);
+            Ok(Value::from(host.ws_broadcast(
+                room,
+                data,
+                is_binary,
+                exclude_self,
+            )?))
+        }
+        "ws.join" => {
+            let room = arg
+                .get("room")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "ws.join requires string `room`".to_string())?;
+            Ok(Value::Bool(host.ws_join(room)?))
+        }
+        "ws.leave" => {
+            let room = arg
+                .get("room")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "ws.leave requires string `room`".to_string())?;
+            Ok(Value::Bool(host.ws_leave(room)?))
+        }
+        "ws.close" => {
+            let code = arg
+                .get("code")
+                .and_then(Value::as_u64)
+                .unwrap_or(1000)
+                .min(u16::MAX as u64) as u16;
+            let reason = arg.get("reason").and_then(Value::as_str).unwrap_or("");
+            Ok(Value::Bool(host.ws_close(code, reason)?))
         }
         "log" => {
             let level = arg.get("level").and_then(Value::as_str).unwrap_or("info");

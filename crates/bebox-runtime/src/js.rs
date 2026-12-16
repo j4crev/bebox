@@ -1724,6 +1724,40 @@ fn build_bootstrap_script() -> String {
     return makeResult();
   }}
 
+  function normalizeWsPayload(data) {{
+    if (data instanceof Uint8Array || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {{
+      return {{ is_binary: true, data: bytesToBase64(toUint8Array(data)) }};
+    }}
+    return {{ is_binary: false, data: data === undefined ? null : data }};
+  }}
+
+  const wsApi = {{
+    send: (data) => {{
+      const p = normalizeWsPayload(data);
+      return Boolean(hostCall("ws.send", {{ conn_id: null, data: p.data, is_binary: p.is_binary }}));
+    }},
+    sendTo: (connId, data) => {{
+      const p = normalizeWsPayload(data);
+      return Boolean(hostCall("ws.send", {{ conn_id: String(connId), data: p.data, is_binary: p.is_binary }}));
+    }},
+    broadcast: (room, data, opts) => {{
+      const o = opts || {{}};
+      const p = normalizeWsPayload(data);
+      return Number(hostCall("ws.broadcast", {{
+        room: String(room),
+        data: p.data,
+        is_binary: p.is_binary,
+        exclude_self: Boolean(o.excludeSelf || o.exclude_self),
+      }}));
+    }},
+    join: (room) => Boolean(hostCall("ws.join", {{ room: String(room) }})),
+    leave: (room) => Boolean(hostCall("ws.leave", {{ room: String(room) }})),
+    close: (code = 1000, reason = "") => Boolean(hostCall("ws.close", {{
+      code: Math.max(1000, Math.floor(Number(code || 1000))),
+      reason: String(reason || ""),
+    }})),
+  }};
+
   const callFn = (name, args) => hostCall("call", {{ name, args: args || {{}} }});
   const multiCommitFn = (stateCommand, requestId, stateArgs, sql, sqlParams) =>
     hostCall("multi_commit", {{
@@ -1823,6 +1857,7 @@ fn build_bootstrap_script() -> String {
         state: stateApi,
         sql: sqlApi,
         blobs: blobsApi,
+        ws: wsApi,
         jobs: jobsApi,
         workflows: workflowsApi,
         workflow: workflowApi,
@@ -1859,6 +1894,7 @@ fn build_bootstrap_script() -> String {
     Object.freeze(stateApi);
     Object.freeze(sqlApi);
     Object.freeze(blobsApi);
+    Object.freeze(wsApi);
     Object.freeze(Object.prototype);
     Object.freeze(Array.prototype);
     Object.freeze(Function.prototype);

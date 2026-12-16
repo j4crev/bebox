@@ -12,6 +12,7 @@ pub mod backup;
 pub mod branch;
 #[cfg(feature = "cluster")]
 pub mod cluster;
+pub mod compression;
 pub mod dev;
 pub mod engine;
 pub mod js;
@@ -29,6 +30,7 @@ pub mod tls;
 pub mod ts;
 pub mod wasm;
 pub mod worker;
+pub mod ws;
 
 #[cfg(feature = "tls")]
 pub use acme::{
@@ -84,3 +86,4 @@ pub use static_files::{StaticAssetSource, serve_static_asset};
 pub use tls::{AcmeChallengeStore, DynamicCertResolver, TlsRuntime};
 pub use wasm::{WasmHandlerConfig, WasmHandlerRuntime};
 pub use worker::WorkerRuntime;
+pub use ws::{BeboxWsHub, WsOutboundCommand, WsPermit};
