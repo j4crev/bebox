@@ -1,5 +1,7 @@
 //! The `bebox` CLI and single-binary HTTP/HTTPS/HTTP3/SSE/Raft runtime.
 
+mod scaffold;
+
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
@@ -19,7 +21,7 @@ use bebox_runtime::{
     derive_encryption_key, load_backup_manifest, open_and_serve, parse_pitr_timestamp_ms,
     restore_to_fs,
 };
-use bebox_sim::SimBox;
+use bebox_sim::{SimBox, TestRunOptions, run_project_tests};
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full};
@@ -43,6 +45,31 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Scaffold a new `bebox` project with TypeScript SDK types and runnable simulation tests.
+    Init {
+        /// Target directory (defaults to `-C` / current directory).
+        path: Option<PathBuf>,
+        /// Application name (defaults to target directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Starter template: `fullstack` (SQL + cache + jobs + tests) or `minimal`.
+        #[arg(long, default_value = "fullstack")]
+        template: String,
+        /// Overwrite an existing `bebox.toml` in the target directory.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Run deterministic TypeScript/JS tests (`*.test.ts`) against in-process `bebox-sim`.
+    Test {
+        /// Optional test files or directories (defaults to `tests/*.test.ts` and `*.test.ts`).
+        paths: Vec<PathBuf>,
+        /// Deterministic simulation seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Only run tests whose name contains this substring.
+        #[arg(long, short = 'k')]
+        filter: Option<String>,
+    },
     /// Validate `bebox.toml` (routes, auth, schemas, admin, cluster, and embedded dimedb schema).
     Check {
         /// Validate symbolically without requiring runtime `{env.VAR}` secrets to be set (for CI).
@@ -405,6 +432,92 @@ async fn main() -> ExitCode {
     let source = FsSource::new(&cli.dir);
 
     match cli.command {
+        Command::Init {
+            path,
+            name,
+            template,
+            force,
+        } => {
+            let tmpl = match scaffold::InitTemplate::parse(&template) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let target_dir = match path {
+                Some(p) if p.is_absolute() => p,
+                Some(p) => cli.dir.join(p),
+                None => cli.dir.clone(),
+            };
+            match scaffold::init_project(&target_dir, name.as_deref(), tmpl, force) {
+                Ok(rep) => {
+                    println!(
+                        "Initialized bebox project `{}` ({:?}) in `{}`:",
+                        rep.app_name,
+                        rep.template,
+                        rep.target_dir.display()
+                    );
+                    for f in &rep.files_written {
+                        println!("  + {f}");
+                    }
+                    println!("\nNext steps:\n  bebox test\n  bebox dev");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Test {
+            paths,
+            seed,
+            filter,
+        } => {
+            let opts = TestRunOptions {
+                seed,
+                filter,
+                config_file: cli.config.clone(),
+            };
+            let dir = cli.dir.clone();
+            let res = tokio::task::spawn_blocking(move || run_project_tests(&dir, &paths, &opts))
+                .await
+                .unwrap_or_else(|e| Err(format!("test runner panicked: {e}")));
+            match res {
+                Ok(report) => {
+                    for tc in &report.results {
+                        if tc.passed {
+                            println!("  PASS  {} :: {} ({}ms)", tc.file, tc.name, tc.duration_ms);
+                        } else {
+                            eprintln!("  FAIL  {} :: {} ({}ms)", tc.file, tc.name, tc.duration_ms);
+                            if let Some(ref err) = tc.error {
+                                for line in err.lines() {
+                                    eprintln!("        {line}");
+                                }
+                            }
+                        }
+                    }
+                    println!(
+                        "\n{} passed, {} failed ({} files, seed={}, {}ms)",
+                        report.passed_count(),
+                        report.failed_count(),
+                        report.files_run,
+                        seed,
+                        report.total_duration_ms
+                    );
+                    if report.failed_count() == 0 && !report.results.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Check { symbolic } => match if symbolic {
             compile_project_symbolic(&source, &cli.config)
         } else {

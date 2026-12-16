@@ -15,6 +15,7 @@ dimedb = { workspace = true }
 dimedb-consensus = { workspace = true }
 http = { workspace = true }
 rodedb = { workspace = true }
+rquickjs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
