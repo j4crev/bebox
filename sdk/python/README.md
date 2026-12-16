@@ -23,3 +23,12 @@ def get_account(req: bebox.HandlerRequest, ctx: bebox.BeboxContext) -> bebox.Han
 if __name__ == "__main__":
     bebox.serve_worker()
 ```
+
+## Capabilities
+
+- `req.raw_body_bytes()` / `req.raw_body_text()` and `bebox.bytes_response(status, data)` for binary payloads
+- `ctx.state` / `ctx.sql` / `ctx.multi_commit(...)` — embedded `dimedb` and `rodedb`
+- `ctx.blobs` — `[blobs.<name>]` object storage (`put`, `get`, `head`, `delete`, `list`, `presign_get`, `presign_put`)
+- `ctx.ws` — native `[[ws]]` WebSocket rooms and messaging (`send`, `send_to`, `broadcast`, `join`, `leave`, `close`)
+- `ctx.jobs` / `ctx.workflows` / `ctx.journal(...)` — durable queues and workflows
+- `ctx.fetch(...)` / `ctx.fetch_all(...)` — declared outbound HTTP and concurrent fan-out

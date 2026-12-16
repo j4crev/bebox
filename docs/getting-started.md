@@ -17,7 +17,17 @@ This guide walks you from zero to a running, polyglot, cluster-ready `bebox` bac
 
 ## 2. Create Your First Project
 
-Create a directory with a `bebox.toml` and a TypeScript handler:
+The fastest way to bootstrap a new project (with `bebox.toml`, handlers, SQL schema, TypeScript SDK types, and a runnable simulation test suite) is `bebox init`:
+
+```bash
+bebox init my-app                       # fullstack starter (SQL + cache + jobs + tests)
+# Or: bebox init my-app --template minimal
+cd my-app
+bebox test                              # runs tests/*.test.ts in-memory via bebox-sim!
+bebox dev                               # starts live-reload dev server
+```
+
+Or create a `[state]` wallet project manually with a `bebox.toml` and a TypeScript handler:
 
 ```bash
 mkdir my-app && mkdir my-app/handlers
@@ -400,9 +410,35 @@ export function orderApprovalFlow(req, ctx) {
 
 ---
 
-## 6. Deterministic Testing (`bebox sim`)
+## 6. Deterministic Testing (`bebox test` & `bebox sim`)
 
-**Why simulate?** Bugs involving retries, race conditions, scheduled jobs, leader failover, or power-loss crashes are notoriously hard to reproduce against live servers and real wall clocks. `bebox sim` swaps the network, disk, and clock for deterministic in-memory equivalents driven by a single `--seed`—so you can test your entire backend (router, auth, `dimedb`, `rodedb`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP) fast on any laptop or CI runner, and replay any failure bit-for-bit:
+**Why simulate?** Bugs involving retries, race conditions, scheduled jobs, leader failover, or power-loss crashes are notoriously hard to reproduce against live servers and real wall clocks. `bebox` swaps the network, disk, blobs, and clock for deterministic in-memory equivalents driven by a single `--seed`—so you can test your entire backend (router, auth, `dimedb`, `rodedb`, `[blobs]`, `SystemDb`, Wasm/Go/JS handlers, and mocked outbound HTTP) fast on any laptop or CI runner, and replay any failure bit-for-bit.
+
+### Writing TypeScript/JS Tests (`bebox test`)
+
+Write `tests/*.test.ts` files importing `@bebox/test` (scaffolded automatically by `bebox init`) and run them with zero Node/Bun install:
+
+```ts
+import { test, assertEqual } from "@bebox/test";
+
+test("creates and reads an item deterministically", (sim) => {
+  const created = sim.post("/items", { title: "Ship v1" });
+  assertEqual(created.status, 201);
+
+  sim.advanceMs(5_000);
+  sim.drainScheduler(); // executes due [[job]], [[cron]], and [[workflow]] turns!
+
+  const fetched = sim.get("/items/" + created.json().id);
+  assertEqual(fetched.status, 200);
+});
+```
+
+```bash
+bebox test                              # discovers tests/**/*.test.{ts,js} and *.test.{ts,js}
+bebox test --seed 1337 -k "creates"     # replay a specific seed or filter by test name
+```
+
+### Ad-Hoc CLI & Rust Simulation (`bebox sim` / `bebox-sim`)
 
 ```bash
 cd examples/polyglot-wallet
@@ -411,6 +447,60 @@ bebox sim --seed 42 --req "GET /health"
 ```
 
 In Rust tests, use `bebox_sim::SimBox` (including `SimBox::tick()` / `advance_and_drain(ms)` for deterministic crons, retries, and workflow sleeps, plus persistent `rodedb::SimDir::crash_snapshot` torn-write testing via `SimBox::start_with_state`) and `bebox_sim::SimCluster` to reproduce crashes, network partitions, and deploys bit-for-bit from a single seed.
+
+---
+
+## 6.5 File Uploads (`[blobs]`), `req.formData()`, & Native WebSockets (`[[ws]]`)
+
+### Object Storage & Binary-Safe Multipart Uploads
+
+Declare buckets under `[blobs.<name>]`—they automatically store files on local disk in dev, use AWS S3 / Cloudflare R2 / MinIO in production, run in memory under `bebox test` / `bebox-sim`, and isolate mutations in CoW branches:
+
+```toml
+[blobs.uploads]
+dir              = "data/uploads"       # local disk in dev (or set bucket/endpoint/keys for S3/R2)
+max_object_bytes = 10485760             # 10 MiB per object
+```
+
+```ts
+export function uploadAvatar(req, ctx) {
+  const form = req.formData();          // binary-safe multipart/form-data & form-urlencoded
+  const file = form.getFile("avatar");
+  if (!file) return { status: 400, json: { error: "missing avatar" } };
+
+  ctx.blobs.put("uploads", `avatars/${file.filename}`, file.bytes, { contentType: file.contentType });
+  const signed = ctx.blobs.presignGet("uploads", `avatars/${file.filename}`, 300);
+  return { status: 201, json: { size: file.size, url: signed.url } };
+}
+```
+
+### Native WebSockets (`[[ws]]`) & Room Pub/Sub
+
+Declare `[[ws]]` endpoints with the same `auth`, `require`, `ip`, `cors`, and `rate_limit` policies as HTTP routes (enforced by `unsworn-core` before upgrading to RFC 6455):
+
+```toml
+[[ws]]
+path    = "/ws/rooms/{room}"
+auth    = "api_key"
+handler = "handlers/chat.ts"
+```
+
+```ts
+export function onConnect(req, ctx) {
+  ctx.ws.join(req.params.room);
+  return { json: { type: "welcome", connId: req.context.conn_id } };
+}
+
+export function onMessage(req, ctx) {
+  ctx.ws.broadcast(req.params.room, { type: "chat", body: req.body }, { excludeSelf: true });
+}
+
+export function onClose(req, ctx) {
+  ctx.ws.broadcast(req.params.room, { type: "left", connId: req.context.conn_id });
+}
+```
+
+Regular HTTP routes and background jobs can also push to connected sockets at any time using `ctx.ws.broadcast(room, payload)` or `ctx.ws.sendTo(connId, payload)`.
 
 ---
 
