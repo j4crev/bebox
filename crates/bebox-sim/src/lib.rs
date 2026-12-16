@@ -126,6 +126,7 @@ impl MockOutbound {
                         "method": req.method,
                         "path": req.path,
                     }),
+                    body_base64: None,
                 })
             })),
             raw_http_mocks: Mutex::new(Vec::new()),

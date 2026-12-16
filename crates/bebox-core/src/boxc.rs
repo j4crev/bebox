@@ -31,6 +31,125 @@ pub struct BuildOptimizers<'a> {
     pub precompile_wasm: Option<WasmPrecompiler<'a>>,
 }
 
+/// Default upstream Git repository used by `boxc` when building outside a local
+/// `bebox` source checkout (e.g. `install.sh`, `cargo install --git`, or Docker).
+pub const DEFAULT_BEBOX_GIT_URL: &str = "https://github.com/j4crev/bebox.git";
+
+/// Default pinned Git tag matching the running `bebox` version (`vX.Y.Z`).
+pub const DEFAULT_BEBOX_GIT_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+/// Where `boxc`-generated standalone crates resolve `bebox-abi`, `bebox-core`, and `bebox-runtime`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeboxDepSource {
+    /// Local `bebox` workspace checkout containing `crates/bebox-{abi,core,runtime}`.
+    Workspace(PathBuf),
+    /// Remote Git repository (pinned by tag, rev, or branch).
+    Git {
+        url: String,
+        tag: Option<String>,
+        rev: Option<String>,
+        branch: Option<String>,
+    },
+    /// Published crates.io version.
+    CratesIo { version: String },
+}
+
+impl BeboxDepSource {
+    /// Default remote dependency source for standalone `bebox` installs outside a workspace.
+    ///
+    /// Respects optional `BEBOX_CRATES_IO=1`, `BEBOX_GIT_URL`, `BEBOX_GIT_REV`, `BEBOX_GIT_TAG`,
+    /// and `BEBOX_GIT_BRANCH` environment overrides; defaults to pinned tag `v<CARGO_PKG_VERSION>`
+    /// at [`DEFAULT_BEBOX_GIT_URL`].
+    pub fn default_remote() -> Self {
+        if std::env::var("BEBOX_CRATES_IO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        {
+            return Self::CratesIo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+        }
+        let url = std::env::var("BEBOX_GIT_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_BEBOX_GIT_URL.to_string());
+        if let Ok(rev) = std::env::var("BEBOX_GIT_REV")
+            && !rev.trim().is_empty()
+        {
+            return Self::Git {
+                url,
+                tag: None,
+                rev: Some(rev.trim().to_string()),
+                branch: None,
+            };
+        }
+        if let Ok(branch) = std::env::var("BEBOX_GIT_BRANCH")
+            && !branch.trim().is_empty()
+        {
+            return Self::Git {
+                url,
+                tag: None,
+                rev: None,
+                branch: Some(branch.trim().to_string()),
+            };
+        }
+        let tag = std::env::var("BEBOX_GIT_TAG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_BEBOX_GIT_TAG.to_string());
+        Self::Git {
+            url,
+            tag: Some(tag),
+            rev: None,
+            branch: None,
+        }
+    }
+
+    /// Formats a Cargo.toml dependency entry for one `bebox-*` crate.
+    fn format_dep(&self, crate_name: &str, extra: Option<&str>) -> String {
+        let mut fields = Vec::new();
+        match self {
+            Self::Workspace(root) => {
+                let ws = root.canonicalize().unwrap_or_else(|_| root.clone());
+                let ws_str = ws.to_string_lossy().replace('\\', "/");
+                fields.push(format!("path = \"{ws_str}/crates/{crate_name}\""));
+            }
+            Self::Git {
+                url,
+                tag,
+                rev,
+                branch,
+            } => {
+                fields.push(format!("git = \"{url}\""));
+                if let Some(r) = rev {
+                    fields.push(format!("rev = \"{r}\""));
+                } else if let Some(b) = branch {
+                    fields.push(format!("branch = \"{b}\""));
+                } else if let Some(t) = tag {
+                    fields.push(format!("tag = \"{t}\""));
+                }
+            }
+            Self::CratesIo { version } => {
+                fields.push(format!("version = \"{version}\""));
+            }
+        }
+        if let Some(ex) = extra {
+            fields.push(ex.to_string());
+        }
+        format!("{crate_name} = {{ {} }}", fields.join(", "))
+    }
+}
+
+/// Returns `true` iff `dir` is a valid local `bebox` source workspace containing
+/// `crates/bebox-abi`, `crates/bebox-core`, and `crates/bebox-runtime`.
+pub fn is_valid_bebox_workspace(dir: &Path) -> bool {
+    dir.join("crates/bebox-abi/Cargo.toml").is_file()
+        && dir.join("crates/bebox-core/Cargo.toml").is_file()
+        && dir.join("crates/bebox-runtime/Cargo.toml").is_file()
+}
+
 /// Metadata about a synthesized standalone native build project.
 #[derive(Debug, Clone)]
 pub struct GeneratedNativeBuild {
@@ -47,11 +166,30 @@ pub struct GeneratedNativeBuild {
 }
 
 /// Generates a slim, self-contained Rust crate at `build_dir` for `bebox build --target native`.
+///
+/// If `bebox_workspace_root` is a valid local `bebox` workspace checkout on disk, uses local
+/// `path` dependencies; otherwise automatically falls back to [`BeboxDepSource::default_remote`].
 pub fn generate_native_crate(
     source: &dyn ProjectSource,
     config_file: &str,
     build_dir: &Path,
     bebox_workspace_root: &Path,
+    optimizers: BuildOptimizers<'_>,
+) -> Result<GeneratedNativeBuild, String> {
+    let dep_source = if is_valid_bebox_workspace(bebox_workspace_root) {
+        BeboxDepSource::Workspace(bebox_workspace_root.to_path_buf())
+    } else {
+        BeboxDepSource::default_remote()
+    };
+    generate_native_crate_with_source(source, config_file, build_dir, &dep_source, optimizers)
+}
+
+/// Generates a slim, self-contained Rust crate at `build_dir` using an explicit [`BeboxDepSource`].
+pub fn generate_native_crate_with_source(
+    source: &dyn ProjectSource,
+    config_file: &str,
+    build_dir: &Path,
+    dep_source: &BeboxDepSource,
     optimizers: BuildOptimizers<'_>,
 ) -> Result<GeneratedNativeBuild, String> {
     let compiled = compile_project_symbolic(source, config_file)?;
@@ -225,10 +363,6 @@ pub fn generate_native_crate(
     }
 
     let bin_name = sanitize_bin_name(&compiled.app.name);
-    let ws = bebox_workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| bebox_workspace_root.to_path_buf());
-    let ws_str = ws.to_string_lossy().replace('\\', "/");
 
     let feature_list = enabled_features
         .iter()
@@ -394,6 +528,20 @@ pub fn generate_native_crate(
         String::new()
     };
 
+    let dep_abi = dep_source.format_dep("bebox-abi", None);
+    let dep_core = dep_source.format_dep(
+        "bebox-core",
+        Some(&format!(
+            "default-features = false, features = [{core_feature_list}]"
+        )),
+    );
+    let dep_runtime = dep_source.format_dep(
+        "bebox-runtime",
+        Some(&format!(
+            "default-features = false, features = [{feature_list}]"
+        )),
+    );
+
     let cargo_toml = format!(
         r#"[package]
 name = "{bin_name}"
@@ -407,9 +555,9 @@ name = "{bin_name}"
 path = "src/main.rs"
 
 [dependencies]
-bebox-abi = {{ path = "{ws_str}/crates/bebox-abi" }}
-bebox-core = {{ path = "{ws_str}/crates/bebox-core", default-features = false, features = [{core_feature_list}] }}
-bebox-runtime = {{ path = "{ws_str}/crates/bebox-runtime", default-features = false, features = [{feature_list}] }}
+{dep_abi}
+{dep_core}
+{dep_runtime}
 bytes = "1.12.1"
 http = "1.5.0"
 tokio = {{ version = "1.54.1", features = ["full"] }}
@@ -608,5 +756,68 @@ handler = "handlers/ping.js#ping"
         assert!(!cargo_toml.contains("\"state\""));
         assert!(!cargo_toml.contains("dimedb-wasm"));
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn standalone_native_build_outside_workspace_emits_remote_deps() {
+        let toml = r#"
+[app]
+name = "standalone-demo"
+version = 1
+
+[[route]]
+path = "/hi"
+method = "GET"
+handler = "handlers/hi.rs#hi"
+"#;
+        let src = MemorySource::default()
+            .with_text("bebox.toml", toml)
+            .with_text(
+                "handlers/hi.rs",
+                "use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};\n\
+                 pub fn hi(_req: &HandlerRequest, _host: &dyn BoxHost) -> Result<HandlerResponse, String> {\n\
+                     Ok(HandlerResponse::text(200, \"hi\"))\n\
+                 }\n",
+            );
+        let out_dir =
+            std::env::temp_dir().join(format!("bebox-boxc-remote-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir);
+
+        // Non-existent workspace path -> falls back to pinned Git tag instead of broken `path = ...`.
+        let fake_ws = Path::new("/nonexistent/ci/runner/bebox");
+        let res = generate_native_crate(
+            &src,
+            "bebox.toml",
+            &out_dir,
+            fake_ws,
+            BuildOptimizers::default(),
+        )
+        .expect("generate_native_crate fallback");
+        let cargo_toml = std::fs::read_to_string(res.crate_dir.join("Cargo.toml")).unwrap();
+        assert!(!cargo_toml.contains("/nonexistent/ci/runner"));
+        assert!(cargo_toml.contains(DEFAULT_BEBOX_GIT_URL));
+        assert!(cargo_toml.contains(DEFAULT_BEBOX_GIT_TAG));
+
+        // Explicit CratesIo dep source emits versioned deps.
+        let out_dir2 =
+            std::env::temp_dir().join(format!("bebox-boxc-cratesio-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out_dir2);
+        let res2 = generate_native_crate_with_source(
+            &src,
+            "bebox.toml",
+            &out_dir2,
+            &BeboxDepSource::CratesIo {
+                version: "0.8.0".into(),
+            },
+            BuildOptimizers::default(),
+        )
+        .expect("generate_native_crate_with_source crates.io");
+        let cargo_toml2 = std::fs::read_to_string(res2.crate_dir.join("Cargo.toml")).unwrap();
+        let deps_sec = cargo_toml2.split("[dependencies]").nth(1).unwrap();
+        assert!(deps_sec.contains("bebox-runtime = { version = \"0.8.0\""));
+        assert!(!deps_sec.contains("path ="));
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&out_dir2);
     }
 }

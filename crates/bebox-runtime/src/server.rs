@@ -6,11 +6,12 @@
 //! on `cluster` and `tls` so slim binaries only link what the project uses.
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bebox_abi::{Cartridge, CartridgeOp};
 use bebox_core::CompiledBebox;
@@ -22,8 +23,9 @@ use hyper::body::Frame;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use hyper_util::server::graceful::GracefulShutdown;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[cfg(feature = "tls")]
 use crate::acme::{AcmeManager, AcmeRenewalOutcome, spawn_background_acme};
@@ -33,7 +35,7 @@ use crate::branch::{CreateBranchRequest, decode_base64};
 #[cfg(feature = "cluster")]
 use crate::cluster::BeboxClusterNode;
 use crate::dev::DevReloader;
-use crate::engine::{BeboxEngine, SystemClock, SystemRng};
+use crate::engine::{BeboxEngine, LiveHandledResponse, SystemClock, SystemRng};
 use crate::outbound::{HttpsClient, HyperOutbound};
 #[cfg(feature = "tls")]
 use crate::tls::{AcmeChallengeStore, TlsRuntime};
@@ -479,15 +481,64 @@ pub async fn open_and_serve(
     serve_engine(engine, client, cluster, listen_override).await
 }
 
+/// Default OS shutdown signal awaiting either `SIGINT` (Ctrl-C) or Unix `SIGTERM`.
+async fn default_os_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        tracing::info!("received SIGINT");
+                    }
+                    _ = sigterm.recv() => {
+                        tracing::info!("received SIGTERM");
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// Runs the full production HTTP/HTTPS/HTTP3 + SSE + Admin + Raft forwarding server loop
-/// on an already-initialized [`BeboxEngine`].
+/// on an already-initialized [`BeboxEngine`], draining cleanly on `SIGTERM`/`SIGINT`.
 pub async fn serve_engine(
     engine: Arc<BeboxEngine>,
     client: HttpsClient,
     cluster: OptionalCluster,
     listen_override: Option<String>,
 ) -> Result<(), String> {
+    serve_engine_with_shutdown(
+        engine,
+        client,
+        cluster,
+        listen_override,
+        default_os_shutdown_signal(),
+    )
+    .await
+}
+
+/// Runs the full production server loop until `shutdown_signal` completes, then drains
+/// in-flight HTTP requests, background scheduler tasks, buffered backup WALs, and Raft nodes.
+pub async fn serve_engine_with_shutdown<F>(
+    engine: Arc<BeboxEngine>,
+    client: HttpsClient,
+    cluster: OptionalCluster,
+    listen_override: Option<String>,
+    shutdown_signal: F,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let compiled = engine.compiled();
+    let shutdown_timeout = Duration::from_secs(compiled.shutdown_timeout_secs.max(1));
     let addr = resolve_listen_addr(listen_override.as_deref(), &compiled)?;
 
     #[cfg(feature = "tls")]
@@ -594,6 +645,9 @@ pub async fn serve_engine(
 
     let dedicated_admin_listen = compiled.admin.listen.clone();
     let backup = crate::backup::BackupManager::from_engine(Arc::clone(&engine))?;
+    let backup_for_shutdown = backup.clone();
+    #[cfg(feature = "cluster")]
+    let cluster_for_shutdown = cluster.clone();
     let state = Arc::new(ServerState {
         engine: Arc::clone(&engine),
         #[cfg(feature = "cluster")]
@@ -611,8 +665,11 @@ pub async fn serve_engine(
     #[cfg(not(feature = "cluster"))]
     let _ = cluster;
 
+    let graceful = GracefulShutdown::new();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
     // Optional dedicated admin control-plane listener (`[admin].listen`).
-    if let Some(admin_addr_str) = dedicated_admin_listen {
+    let admin_accept_handle = if let Some(admin_addr_str) = dedicated_admin_listen {
         let admin_addr: SocketAddr = admin_addr_str
             .parse()
             .map_err(|e| format!("invalid [admin].listen `{admin_addr_str}`: {e}"))?;
@@ -620,25 +677,44 @@ pub async fn serve_engine(
             .await
             .map_err(|e| format!("failed to bind admin socket `{admin_addr}`: {e}"))?;
         let admin_state = Arc::clone(&state);
+        let mut admin_shutdown = shutdown_rx.clone();
+        let admin_drain_timeout = shutdown_timeout;
         tracing::info!(listen = %admin_addr, "bebox dedicated admin listener started");
-        tokio::spawn(async move {
-            while let Ok((stream, peer)) = admin_listener.accept().await {
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let st = Arc::clone(&admin_state);
-                let peer_ip = peer.ip();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
-                        let st = Arc::clone(&st);
-                        async move { Ok::<_, Infallible>(serve_admin(st, req, peer_ip, true).await) }
-                    });
-                    let _ = ConnBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
-                });
+        Some(tokio::spawn(async move {
+            let admin_graceful = GracefulShutdown::new();
+            loop {
+                tokio::select! {
+                    res = admin_listener.accept() => {
+                        let Ok((stream, peer)) = res else {
+                            break;
+                        };
+                        let _ = stream.set_nodelay(true);
+                        let io = TokioIo::new(stream);
+                        let st = Arc::clone(&admin_state);
+                        let peer_ip = peer.ip();
+                        let conn_watcher = admin_graceful.watcher();
+                        tokio::spawn(async move {
+                            let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                                let st = Arc::clone(&st);
+                                async move { Ok::<_, Infallible>(serve_admin(st, req, peer_ip, true).await) }
+                            });
+                            let builder = ConnBuilder::new(TokioExecutor::new());
+                            let conn = builder.serve_connection(io, svc);
+                            let _ = conn_watcher.watch(conn).await;
+                        });
+                    }
+                    _ = admin_shutdown.changed() => {
+                        if *admin_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
-        });
-    }
+            let _ = tokio::time::timeout(admin_drain_timeout, admin_graceful.shutdown()).await;
+        }))
+    } else {
+        None
+    };
 
     let listener = TcpListener::bind(addr)
         .await
@@ -646,7 +722,7 @@ pub async fn serve_engine(
 
     // Start native ACME v2 HTTP-01 automatic issuance & renewal loop if configured.
     #[cfg(feature = "tls")]
-    let _acme_handle = match (&acme_manager, &tls_setup) {
+    let acme_handle = match (&acme_manager, &tls_setup) {
         (Some(mgr), Some((_, tcfg, _))) if mgr.acme_enabled() => {
             if http_companion_addr.is_none() {
                 tracing::warn!(
@@ -668,16 +744,24 @@ pub async fn serve_engine(
         _ => None,
     };
 
-    // Start the leader-guarded background scheduler for `[[job]]`, `[[cron]]`, and `[[workflow]]`.
-    let _scheduler_handle = crate::scheduler::spawn_background_scheduler(
+    // Start the leader-guarded concurrent background scheduler for `[[job]]`, `[[cron]]`, and `[[workflow]]`.
+    let scheduler_handle = crate::scheduler::spawn_background_scheduler_with_shutdown(
         Arc::clone(&engine),
         Duration::from_millis(50),
+        shutdown_rx.clone(),
     );
 
     // Start the leader-guarded continuous S3/R2 WAL & snapshot backup streamer when `[backup]` is enabled.
-    let _backup_handle = backup.map(|mgr| {
+    let backup_handle = backup.map(|mgr| {
         tracing::info!(prefix = %mgr.prefix(), "continuous backup streaming enabled");
         crate::backup::spawn_background_backup(mgr, Duration::from_secs(1))
+    });
+
+    // Spawn shutdown trigger task forwarding `shutdown_signal` into the broadcast channel.
+    let shutdown_tx_task = shutdown_tx.clone();
+    let shutdown_listener = tokio::spawn(async move {
+        shutdown_signal.await;
+        let _ = shutdown_tx_task.send(true);
     });
 
     #[cfg(feature = "tls")]
@@ -708,13 +792,21 @@ pub async fn serve_engine(
     );
 
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("accept failed: {e}"))?;
+        let (stream, peer) = tokio::select! {
+            res = listener.accept() => {
+                res.map_err(|e| format!("accept failed: {e}"))?
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+        };
         let _ = stream.set_nodelay(true);
         let st = Arc::clone(&state);
         let peer_ip = peer.ip();
+        let watcher = graceful.watcher();
 
         #[cfg(feature = "tls")]
         {
@@ -727,9 +819,9 @@ pub async fn serve_engine(
                             let st = Arc::clone(&st);
                             async move { Ok::<_, Infallible>(serve_one(st, req, peer_ip, true).await) }
                         });
-                        let _ = ConnBuilder::new(TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
+                        let builder = ConnBuilder::new(TokioExecutor::new());
+                        let conn = builder.serve_connection(io, svc);
+                        let _ = watcher.watch(conn).await;
                     }
                 } else {
                     let io = TokioIo::new(stream);
@@ -737,9 +829,9 @@ pub async fn serve_engine(
                         let st = Arc::clone(&st);
                         async move { Ok::<_, Infallible>(serve_one(st, req, peer_ip, false).await) }
                     });
-                    let _ = ConnBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
+                    let builder = ConnBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(io, svc);
+                    let _ = watcher.watch(conn).await;
                 }
             });
         }
@@ -752,15 +844,141 @@ pub async fn serve_engine(
                     let st = Arc::clone(&st);
                     async move { Ok::<_, Infallible>(serve_one(st, req, peer_ip, false).await) }
                 });
-                let _ = ConnBuilder::new(TokioExecutor::new())
-                    .serve_connection(io, svc)
-                    .await;
+                let builder = ConnBuilder::new(TokioExecutor::new());
+                let conn = builder.serve_connection(io, svc);
+                let _ = watcher.watch(conn).await;
             });
         }
+    }
+
+    // Graceful shutdown phase: stop listeners, drain active connections & scheduler,
+    // flush pending PITR WALs, and cleanly close Raft nodes.
+    tracing::info!(
+        timeout_secs = shutdown_timeout.as_secs(),
+        "graceful shutdown initiated; draining in-flight requests and background work"
+    );
+    let _ = shutdown_tx.send(true);
+    shutdown_listener.abort();
+    drop(listener);
+    if let Some(h) = admin_accept_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    #[cfg(feature = "tls")]
+    {
+        if let Some(h) = _http_companion_handle {
+            drop(h);
+        }
+        if let Some(h) = acme_handle {
+            drop(h);
+        }
+        if let Some(ep) = _h3_endpoint {
+            ep.close(0u32.into(), b"shutdown");
+        }
+    }
+    if let Some(h) = backup_handle {
+        h.abort();
+    }
+
+    if tokio::time::timeout(shutdown_timeout, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = shutdown_timeout.as_secs(),
+            "graceful HTTP drain timed out; closing remaining connections"
+        );
+    }
+
+    if tokio::time::timeout(shutdown_timeout, scheduler_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            timeout_secs = shutdown_timeout.as_secs(),
+            "background scheduler drain timed out"
+        );
+    }
+
+    if let Some(ref mgr) = backup_for_shutdown {
+        let mgr_flush = Arc::clone(mgr);
+        match tokio::task::spawn_blocking(move || mgr_flush.flush_wal_now()).await {
+            Ok(Ok(n)) if n > 0 => {
+                tracing::info!(
+                    wal_segments = n,
+                    "flushed pending backup WAL segments on shutdown"
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "failed to flush pending backup WAL on shutdown");
+            }
+            _ => {}
+        }
+    }
+
+    drop(state);
+    #[cfg(feature = "cluster")]
+    if let Some(c) = cluster_for_shutdown {
+        c.stop_alignment();
+        if let Ok(inner) = Arc::try_unwrap(c) {
+            let _ = tokio::task::spawn_blocking(move || inner.close()).await;
+        }
+    }
+
+    tracing::info!("bebox graceful shutdown complete");
+    Ok(())
+}
+
+struct InFlightGuard {
+    engine: Arc<BeboxEngine>,
+}
+
+impl InFlightGuard {
+    fn new(engine: Arc<BeboxEngine>) -> Self {
+        engine.metrics.inc_in_flight();
+        Self { engine }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.engine.metrics.dec_in_flight();
     }
 }
 
 async fn serve_one(
+    state: Arc<ServerState>,
+    req: http::Request<hyper::body::Incoming>,
+    peer_ip: IpAddr,
+    is_tls: bool,
+) -> http::Response<BoxBody> {
+    let req_start = Instant::now();
+    let _in_flight = InFlightGuard::new(Arc::clone(&state.engine));
+    let method_str = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp = serve_one_inner(Arc::clone(&state), req, peer_ip, is_tls).await;
+    let status = resp.status().as_u16();
+    let latency_us = req_start.elapsed().as_micros() as u64;
+    state.engine.metrics.record_http_request(status, latency_us);
+    tracing::info!(
+        target: "bebox::access",
+        method = %method_str,
+        path = %path,
+        status,
+        latency_ms = (latency_us as f64) / 1000.0,
+        peer_ip = %peer_ip,
+        cartridge_version = state.engine.active_version(),
+        traceparent = traceparent.as_deref().unwrap_or(""),
+        "http request"
+    );
+    resp
+}
+
+async fn serve_one_inner(
     state: Arc<ServerState>,
     req: http::Request<hyper::body::Incoming>,
     peer_ip: IpAddr,
@@ -970,8 +1188,25 @@ async fn serve_one(
                 && let Some(cluster) = &state.cluster
                 && cluster.forward_to_leader()
             {
+                // If dual-Raft groups are transiently split after failover, nudge leadership
+                // co-location and wait briefly for convergence so neither `SystemDb` nor
+                // `[state]`/`[sql]` writes fail with `NotLeader`.
+                if cluster.is_split_leader() {
+                    cluster.align_leadership_once();
+                    for _ in 0..20 {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        if !cluster.is_split_leader() {
+                            break;
+                        }
+                        cluster.align_leadership_once();
+                    }
+                }
                 let target_leader = if cluster.state_role().is_some() {
-                    cluster.state_leader_url()
+                    if !cluster.is_split_leader() {
+                        cluster.leader_url()
+                    } else {
+                        cluster.state_leader_url().or_else(|| cluster.leader_url())
+                    }
                 } else {
                     cluster.leader_url()
                 };
@@ -1035,33 +1270,65 @@ async fn serve_one(
             );
         }
         let req_bytes = http::Request::from_parts(parts, collected);
-        state
-            .engine
-            .handle_request_on_branch(branch, req_bytes, effective_peer_ip, is_tls)
-            .await
+        LiveHandledResponse::Buffered(
+            state
+                .engine
+                .handle_request_on_branch(branch, req_bytes, effective_peer_ip, is_tls)
+                .await,
+        )
     } else {
         let req_bytes = http::Request::from_parts(parts, collected);
         state
             .engine
-            .handle_request_with_tls(req_bytes, effective_peer_ip, is_tls)
+            .handle_request_live(req_bytes, effective_peer_ip, is_tls)
             .await
     };
 
-    let mut builder = http::Response::builder().status(handled.status);
-    let mut has_hsts = false;
-    for (k, v) in &handled.headers {
-        if k.as_str().eq_ignore_ascii_case("strict-transport-security") {
-            has_hsts = true;
+    match handled {
+        LiveHandledResponse::Stream(live) => {
+            let mut builder = http::Response::builder().status(live.status);
+            let mut has_hsts = false;
+            for (k, v) in &live.headers {
+                if k.as_str().eq_ignore_ascii_case("strict-transport-security") {
+                    has_hsts = true;
+                }
+                builder = builder.header(k, v);
+            }
+            if is_tls && state.hsts_enabled && !has_hsts {
+                builder = builder.header("strict-transport-security", "max-age=31536000");
+            }
+            if is_tls && let Some(ref alt) = state.h3_alt_svc {
+                builder = builder.header("alt-svc", alt);
+            }
+            builder
+                .body(StreamBody::new(ChannelStream(live.rx)).boxed())
+                .unwrap()
         }
-        builder = builder.header(k, v);
+        LiveHandledResponse::Buffered(handled) => {
+            let mut builder = http::Response::builder().status(handled.status);
+            let mut has_hsts = false;
+            for (k, v) in &handled.headers {
+                if k.as_str().eq_ignore_ascii_case("strict-transport-security") {
+                    has_hsts = true;
+                }
+                builder = builder.header(k, v);
+            }
+            if is_tls && state.hsts_enabled && !has_hsts {
+                builder = builder.header("strict-transport-security", "max-age=31536000");
+            }
+            if is_tls && let Some(ref alt) = state.h3_alt_svc {
+                builder = builder.header("alt-svc", alt);
+            }
+            if let Some((path, start, len)) = handled.disk_stream {
+                let rx = spawn_disk_file_stream(path, start, len);
+                builder
+                    .body(StreamBody::new(ChannelStream(rx)).boxed())
+                    .unwrap()
+            } else {
+                builder.body(full_body(handled.body)).unwrap()
+            }
+        }
     }
-    if is_tls && state.hsts_enabled && !has_hsts {
-        builder = builder.header("strict-transport-security", "max-age=31536000");
-    }
-    if is_tls && let Some(ref alt) = state.h3_alt_svc {
-        builder = builder.header("alt-svc", alt);
-    }
-    builder.body(full_body(handled.body)).unwrap()
 }
 
 pub(crate) fn public_health_payload() -> serde_json::Value {
@@ -1145,6 +1412,31 @@ async fn serve_admin(
             .get("x-bebox-allow-looser")
             .and_then(|v| v.to_str().ok())
             == Some("true");
+
+    if path == "/_bebox/metrics" && method == http::Method::GET {
+        let backup_status = state.backup.as_ref().map(|m| m.status());
+        #[cfg(feature = "cluster")]
+        let cluster_status = state.cluster.as_ref().map(|c| {
+            (
+                c.node_id(),
+                state.engine.is_cluster_leader(),
+                c.is_split_leader(),
+            )
+        });
+        #[cfg(not(feature = "cluster"))]
+        let cluster_status = None;
+        let body = state
+            .engine
+            .render_prometheus_metrics(backup_status.as_ref(), cluster_status);
+        return http::Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                http::header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )
+            .body(full_body(Bytes::from(body)))
+            .unwrap();
+    }
 
     if path == "/_bebox/status" && method == http::Method::GET {
         #[cfg(feature = "cluster")]
@@ -2343,6 +2635,54 @@ fn serve_sse(
     build_sse_response_builder(preflight_headers)
         .body(StreamBody::new(stream).boxed())
         .unwrap()
+}
+
+struct ChannelStream(mpsc::Receiver<Bytes>);
+
+impl futures_core::Stream for ChannelStream {
+    type Item = Result<Frame<Bytes>, Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0
+            .poll_recv(cx)
+            .map(|opt| opt.map(|b| Ok(Frame::data(b))))
+    }
+}
+
+/// Streams a byte range from a disk-backed static file in 64 KiB chunks asynchronously.
+pub(crate) fn spawn_disk_file_stream(
+    path: std::path::PathBuf,
+    start: u64,
+    len: u64,
+) -> mpsc::Receiver<Bytes> {
+    let (tx, rx) = mpsc::channel::<Bytes>(16);
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+        let Ok(mut file) = tokio::fs::File::open(&path).await else {
+            return;
+        };
+        if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return;
+        }
+        let mut remaining = len;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match file.read(&mut buf[..want]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    remaining -= n as u64;
+                    if tx.send(Bytes::copy_from_slice(&buf[..n])).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    rx
 }
 
 struct ReceiverStream(

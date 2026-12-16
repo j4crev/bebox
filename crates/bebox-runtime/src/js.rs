@@ -2,8 +2,11 @@
 //! QuickJS-NG (`rquickjs`).
 //!
 //! Feature-gated:
-//! - `js`: embeds QuickJS-NG (~1 MB).
-//! - `ts-compiler`: embeds pure-Rust `oxc` to transpile `.ts`/`.mts` on load.
+//! - `js`: embeds QuickJS-NG (~1 MB) with native ES module resolution, `async`/`await`
+//!   Promise draining, and standard Web globals (`URL`, `URLSearchParams`, `TextEncoder`,
+//!   `TextDecoder`, `atob`/`btoa`, `structuredClone`, `console`, `crypto`/`crypto.subtle`).
+//! - `ts-compiler`: embeds pure-Rust `oxc` to transpile `.ts`/`.mts` on load with
+//!   generated-line → original `.ts` source line maps for error traces.
 //!   Slim `boxc` binaries disable `ts-compiler` and embed pre-transpiled JS
 //!   prefixed with [`PRECOMPILED_JS_HEADER`].
 //!
@@ -21,16 +24,24 @@ use std::sync::{Mutex, RwLock};
 #[cfg(feature = "js")]
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "js")]
-use bebox_abi::dispatch_host_op;
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 #[cfg(feature = "js")]
-use rquickjs::{Context, Function, Runtime};
+use bebox_abi::{decode_base64, dispatch_host_op, encode_base64};
+#[cfg(feature = "js")]
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+#[cfg(feature = "js")]
+use rquickjs::module::Declared;
+#[cfg(feature = "js")]
+use rquickjs::promise::MaybePromise;
+#[cfg(feature = "js")]
+use rquickjs::{
+    Context, Ctx, Error as JsError, Function, Module, Object, Runtime, Value as JsValue,
+};
 #[cfg(feature = "js")]
 use serde_json::{Value, json};
 
 #[cfg(feature = "ts-compiler")]
-use crate::ts::transpile_ts;
+use crate::ts::transpile_ts_with_map;
 
 /// Marker placed at the top of `.ts` modules pre-transpiled by `boxc` at build time
 /// so slim production binaries can run them with zero `oxc` dependency.
@@ -71,9 +82,17 @@ struct PooledIsolate {
 
 #[cfg(feature = "js")]
 struct LoadedJsModule {
-    init_script: String,
+    js_source: String,
+    /// Raw JSON text for `.json` files (used by `BeboxModuleResolver` to parse `package.json`).
+    raw_json: Option<String>,
+    /// Optional 1-based source line map: `line_map[dst_line_0based] == orig_ts_line_1based`.
+    line_map: Vec<u32>,
+    is_cjs_fallback: bool,
     pool: Mutex<Vec<PooledIsolate>>,
 }
+
+#[cfg(feature = "js")]
+type ModuleRegistry = Arc<RwLock<HashMap<String, Arc<LoadedJsModule>>>>;
 
 /// Guard that unconditionally detaches the per-request [`BoxHost`] and clears
 /// the CPU interrupt deadline before a QuickJS isolate returns to the pool.
@@ -90,6 +109,73 @@ impl Drop for HostSlotGuard<'_> {
         if let Ok(mut g) = self.slot.lock() {
             *g = None;
         }
+    }
+}
+
+#[cfg(feature = "js")]
+struct BeboxModuleResolver {
+    registry: ModuleRegistry,
+}
+
+#[cfg(feature = "js")]
+impl Resolver for BeboxModuleResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        let map = self.registry.read().unwrap();
+        match bebox_core::resolve_js_module_specifier(
+            base,
+            name,
+            |cand| map.contains_key(cand),
+            |cand| {
+                map.get(cand)
+                    .map(|m| m.raw_json.clone().unwrap_or_else(|| m.js_source.clone()))
+            },
+        ) {
+            Ok(Some(resolved)) => Ok(resolved),
+            Ok(None) => Err(JsError::new_resolving_message(
+                base,
+                name,
+                "empty module specifier",
+            )),
+            Err(msg) => Err(JsError::new_resolving_message(base, name, msg)),
+        }
+    }
+}
+
+#[cfg(feature = "js")]
+struct BeboxModuleLoader {
+    registry: ModuleRegistry,
+}
+
+#[cfg(feature = "js")]
+impl Loader for BeboxModuleLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, Declared>> {
+        if name == "@bebox/sdk" {
+            let sdk_src =
+                "export const defineHandler = (fn) => fn;\nexport default { defineHandler };\n";
+            return Module::declare(ctx.clone(), "@bebox/sdk", sdk_src);
+        }
+        let source = {
+            let map = self.registry.read().unwrap();
+            map.get(name).map(|m| m.js_source.clone())
+        };
+        let Some(code) = source else {
+            return Err(JsError::new_loading_message(
+                name,
+                format!("module `{name}` is not registered in this Cartridge"),
+            ));
+        };
+        Module::declare(ctx.clone(), name, code)
     }
 }
 
@@ -119,7 +205,7 @@ pub struct JsHandlerRuntime {
     #[cfg(feature = "js")]
     config: JsHandlerConfig,
     #[cfg(feature = "js")]
-    modules: RwLock<HashMap<String, Arc<LoadedJsModule>>>,
+    modules: ModuleRegistry,
 }
 
 impl JsHandlerRuntime {
@@ -128,7 +214,7 @@ impl JsHandlerRuntime {
         {
             Self {
                 config,
-                modules: RwLock::new(HashMap::new()),
+                modules: Arc::new(RwLock::new(HashMap::new())),
             }
         }
         #[cfg(not(feature = "js"))]
@@ -138,36 +224,71 @@ impl JsHandlerRuntime {
         }
     }
 
-    /// Registers a `.js`, `.mjs`, `.ts`, or `.mts` handler file, transpiling
-    /// TypeScript once at load time (or accepting build-time pre-transpiled JS).
+    /// Configured default CPU execution limit for HTTP JS/TS invocations (in milliseconds).
+    pub fn max_exec_ms(&self) -> u64 {
+        #[cfg(feature = "js")]
+        {
+            self.config.max_exec_ms
+        }
+        #[cfg(not(feature = "js"))]
+        {
+            5_000
+        }
+    }
+
+    /// Registers a `.js`, `.mjs`, `.ts`, `.mts`, or `.json` handler/module file,
+    /// transpiling TypeScript once at load time (or accepting build-time pre-transpiled JS).
     pub fn register_source(&self, path: &str, source: String) -> Result<(), String> {
         #[cfg(feature = "js")]
         {
-            let js_source = if source.starts_with(PRECOMPILED_JS_HEADER) {
-                source
-            } else if path.ends_with(".ts") || path.ends_with(".mts") {
+            let norm_path = path
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .replace('\\', "/");
+
+            let (js_source, raw_json, line_map, is_cjs_fallback) = if norm_path.ends_with(".json") {
+                // Validate JSON and expose as default ESM export.
+                let _: Value = serde_json::from_str(&source)
+                    .map_err(|e| format!("invalid JSON module `{norm_path}`: {e}"))?;
+                (
+                    format!("export default {source};\n"),
+                    Some(source),
+                    Vec::new(),
+                    false,
+                )
+            } else if source.starts_with(PRECOMPILED_JS_HEADER) {
+                let is_cjs = detect_cjs_fallback(&source);
+                (source, None, Vec::new(), is_cjs)
+            } else if norm_path.ends_with(".ts") || norm_path.ends_with(".mts") {
                 #[cfg(feature = "ts-compiler")]
                 {
-                    transpile_ts(path, &source)?
+                    let transpiled = transpile_ts_with_map(&norm_path, &source)?;
+                    let is_cjs = detect_cjs_fallback(&transpiled.code);
+                    (transpiled.code, None, transpiled.line_map, is_cjs)
                 }
                 #[cfg(not(feature = "ts-compiler"))]
                 {
                     return Err(format!(
-                        "TypeScript handler `{path}` was not pre-transpiled, and this slim binary was built without `ts-compiler`"
+                        "TypeScript handler `{norm_path}` was not pre-transpiled, and this slim binary was built without `ts-compiler`"
                     ));
                 }
             } else {
-                source
+                let is_cjs = detect_cjs_fallback(&source);
+                (source, None, Vec::new(), is_cjs)
             };
-            let normalized = normalize_esm_exports(&js_source);
-            let init_script = build_module_init_script(&normalized);
-            self.modules.write().unwrap().insert(
-                path.to_string(),
-                Arc::new(LoadedJsModule {
-                    init_script,
-                    pool: Mutex::new(Vec::new()),
-                }),
-            );
+
+            let loaded = Arc::new(LoadedJsModule {
+                js_source,
+                raw_json,
+                line_map,
+                is_cjs_fallback,
+                pool: Mutex::new(Vec::new()),
+            });
+            let mut map = self.modules.write().unwrap();
+            map.insert(norm_path.clone(), Arc::clone(&loaded));
+            if path != norm_path {
+                map.insert(path.to_string(), loaded);
+            }
             Ok(())
         }
         #[cfg(not(feature = "js"))]
@@ -182,7 +303,12 @@ impl JsHandlerRuntime {
     pub fn has_source(&self, path: &str) -> bool {
         #[cfg(feature = "js")]
         {
-            self.modules.read().unwrap().contains_key(path)
+            let norm = path
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .replace('\\', "/");
+            let map = self.modules.read().unwrap();
+            map.contains_key(path) || map.contains_key(&norm)
         }
         #[cfg(not(feature = "js"))]
         {
@@ -195,12 +321,20 @@ impl JsHandlerRuntime {
     fn create_isolate(
         &self,
         module_path: &str,
-        init_script: &str,
+        loaded: &LoadedJsModule,
         initial_host: Option<Arc<dyn BoxHost>>,
     ) -> Result<PooledIsolate, String> {
         let rt = Runtime::new().map_err(|e| format!("QuickJS runtime init failed: {e}"))?;
         rt.set_memory_limit(self.config.memory_limit_bytes);
         rt.set_max_stack_size(self.config.max_stack_bytes);
+        rt.set_loader(
+            BeboxModuleResolver {
+                registry: Arc::clone(&self.modules),
+            },
+            BeboxModuleLoader {
+                registry: Arc::clone(&self.modules),
+            },
+        );
         let epoch = Instant::now();
         let deadline_ns = Arc::new(AtomicU64::new(0));
         let dl_for_cb = Arc::clone(&deadline_ns);
@@ -219,6 +353,9 @@ impl JsHandlerRuntime {
             .as_nanos() as u64;
         deadline_ns.store(init_deadline.max(1), Ordering::Relaxed);
 
+        let bootstrap = build_bootstrap_script();
+        let registry_ref = Arc::clone(&self.modules);
+
         let init_res = ctx.with(|js| -> Result<(), String> {
             let globals = js.globals();
             let bridge = Function::new(js.clone(), move |op: String, arg_json: String| -> String {
@@ -236,18 +373,93 @@ impl JsHandlerRuntime {
             })
             .map_err(|e| format!("failed to bind __bebox_host_call: {e}"))?;
 
+            let crypto_bridge =
+                Function::new(js.clone(), move |op: String, arg_json: String| -> String {
+                    let arg_val: Value = serde_json::from_str(&arg_json).unwrap_or(Value::Null);
+                    let out = match dispatch_crypto_op(&op, &arg_val) {
+                        Ok(v) => json!({ "ok": v }),
+                        Err(e) => json!({ "err": e }),
+                    };
+                    serde_json::to_string(&out)
+                        .unwrap_or_else(|_| r#"{"err":"crypto serialize failed"}"#.into())
+                })
+                .map_err(|e| format!("failed to bind __bebox_crypto_op: {e}"))?;
+
             globals
                 .set("__bebox_host_call", bridge)
                 .map_err(|e| format!("failed to register host bridge: {e}"))?;
+            globals
+                .set("__bebox_crypto_op", crypto_bridge)
+                .map_err(|e| format!("failed to register crypto bridge: {e}"))?;
 
-            if let Err(e) = js.eval::<(), _>(init_script) {
-                let detail = js
-                    .catch()
-                    .as_exception()
-                    .map(|ex| format!("{ex}"))
-                    .unwrap_or_else(|| e.to_string());
-                return Err(format!("JS module `{module_path}` init failed: {detail}"));
+            if let Err(e) = js.eval::<(), _>(bootstrap) {
+                let detail = format_js_error(&js, e, &registry_ref);
+                return Err(format!("JS bootstrap failed for `{module_path}`: {detail}"));
             }
+
+            let bind_fn: Function = globals
+                .get("__bebox_bind_exports")
+                .map_err(|e| format!("missing `__bebox_bind_exports`: {e}"))?;
+
+            if loaded.is_cjs_fallback {
+                let cjs_wrapper = format!(
+                    "(function(){{\nconst exports = {{}};\nconst module = {{ exports }};\n{}\nreturn module.exports || exports;\n}})()",
+                    loaded.js_source
+                );
+                let ns: JsValue = match js.eval(cjs_wrapper) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let detail = format_js_error(&js, e, &registry_ref);
+                        return Err(format!("JS module `{module_path}` init failed: {detail}"));
+                    }
+                };
+                if let Err(e) = bind_fn.call::<(JsValue,), ()>((ns,)) {
+                    let detail = format_js_error(&js, e, &registry_ref);
+                    return Err(format!("JS module `{module_path}` bind failed: {detail}"));
+                }
+            } else {
+                let declared = match Module::declare(js.clone(), module_path, loaded.js_source.as_bytes()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let detail = format_js_error(&js, e, &registry_ref);
+                        return Err(format!("JS module `{module_path}` compile failed: {detail}"));
+                    }
+                };
+                let (evaluated, eval_promise) = match declared.eval() {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let detail = format_js_error(&js, e, &registry_ref);
+                        return Err(format!("JS module `{module_path}` eval failed: {detail}"));
+                    }
+                };
+                if let Err(e) = eval_promise.finish::<()>() {
+                    let detail = format_js_error(&js, e, &registry_ref);
+                    return Err(format!("JS module `{module_path}` init failed: {detail}"));
+                }
+                let ns: Object = match evaluated.namespace() {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let detail = format_js_error(&js, e, &registry_ref);
+                        return Err(format!(
+                            "JS module `{module_path}` namespace error: {detail}"
+                        ));
+                    }
+                };
+                if let Err(e) = bind_fn.call::<(Object,), ()>((ns,)) {
+                    let detail = format_js_error(&js, e, &registry_ref);
+                    return Err(format!("JS module `{module_path}` bind failed: {detail}"));
+                }
+            }
+
+            let freeze_fn: Function = globals
+                .get("__bebox_freeze_intrinsics")
+                .map_err(|e| format!("missing `__bebox_freeze_intrinsics`: {e}"))?;
+            freeze_fn
+                .call::<(), ()>(())
+                .map_err(|e| format!("failed freezing JS intrinsics: {e}"))?;
+            let _ = globals.remove("__bebox_bind_exports");
+            let _ = globals.remove("__bebox_freeze_intrinsics");
+
             Ok(())
         });
         deadline_ns.store(0, Ordering::Relaxed);
@@ -272,7 +484,7 @@ impl JsHandlerRuntime {
         req: &HandlerRequest,
         host: Arc<dyn BoxHost>,
     ) -> Result<HandlerResponse, String> {
-        self.invoke_with_pool(module_path, handler_name, req, host, None)
+        self.invoke_with_pool_and_timeout(module_path, handler_name, req, host, None, None)
     }
 
     /// Executes `handler_name` inside either the Cartridge's shared warm pool
@@ -286,17 +498,34 @@ impl JsHandlerRuntime {
         host: Arc<dyn BoxHost>,
         branch_pool: Option<(u64, &BranchJsPool)>,
     ) -> Result<HandlerResponse, String> {
+        self.invoke_with_pool_and_timeout(module_path, handler_name, req, host, branch_pool, None)
+    }
+
+    /// Executes `handler_name` with an optional per-invocation execution deadline (`timeout_ms`).
+    pub fn invoke_with_pool_and_timeout(
+        &self,
+        module_path: &str,
+        handler_name: &str,
+        req: &HandlerRequest,
+        host: Arc<dyn BoxHost>,
+        branch_pool: Option<(u64, &BranchJsPool)>,
+        timeout_ms: Option<u64>,
+    ) -> Result<HandlerResponse, String> {
         #[cfg(feature = "js")]
         {
             const MAX_BRANCH_POOLED_ISOLATES: usize = 4;
 
-            let loaded = self
-                .modules
-                .read()
-                .unwrap()
-                .get(module_path)
-                .cloned()
-                .ok_or_else(|| format!("JS/TS handler `{module_path}` not loaded"))?;
+            let norm_path = module_path
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .replace('\\', "/");
+            let loaded = {
+                let map = self.modules.read().unwrap();
+                map.get(module_path)
+                    .or_else(|| map.get(&norm_path))
+                    .cloned()
+            }
+            .ok_or_else(|| format!("JS/TS handler `{module_path}` not loaded"))?;
 
             let req_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
 
@@ -305,7 +534,7 @@ impl JsHandlerRuntime {
                     .pools
                     .lock()
                     .unwrap()
-                    .get_mut(&(ver, module_path.to_string()))
+                    .get_mut(&(ver, norm_path.clone()))
                     .and_then(Vec::pop),
                 None => loaded.pool.lock().unwrap().pop(),
             };
@@ -314,14 +543,16 @@ impl JsHandlerRuntime {
                     *iso.host_slot.lock().unwrap() = Some(host);
                     iso
                 }
-                None => self.create_isolate(module_path, &loaded.init_script, Some(host))?,
+                None => self.create_isolate(&norm_path, &loaded, Some(host))?,
             };
 
+            let effective_ms = timeout_ms.unwrap_or(self.config.max_exec_ms).max(10);
+            let registry_ref = Arc::clone(&self.modules);
             let call_res: Result<String, String> = {
                 let call_dl = isolate
                     .epoch
                     .elapsed()
-                    .saturating_add(Duration::from_millis(self.config.max_exec_ms.max(10)))
+                    .saturating_add(Duration::from_millis(effective_ms))
                     .as_nanos() as u64;
                 isolate.deadline_ns.store(call_dl.max(1), Ordering::Relaxed);
                 let _guard = HostSlotGuard {
@@ -332,14 +563,19 @@ impl JsHandlerRuntime {
                     let dispatch: Function = js.globals().get("__bebox_dispatch").map_err(|e| {
                         format!("missing `__bebox_dispatch` in `{module_path}`: {e}")
                     })?;
-                    match dispatch.call::<(&str, &str), String>((handler_name, &req_json)) {
+                    let raw_val: JsValue = match dispatch.call((handler_name, &req_json)) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let detail = format_js_error(&js, e, &registry_ref);
+                            return Err(format!(
+                                "JS handler `{module_path}#{handler_name}` failed: {detail}"
+                            ));
+                        }
+                    };
+                    match MaybePromise::from_value(raw_val).finish::<String>() {
                         Ok(s) => Ok(s),
                         Err(e) => {
-                            let detail = js
-                                .catch()
-                                .as_exception()
-                                .map(|ex| format!("{ex}"))
-                                .unwrap_or_else(|| e.to_string());
+                            let detail = format_js_error(&js, e, &registry_ref);
                             Err(format!(
                                 "JS handler `{module_path}#{handler_name}` failed: {detail}"
                             ))
@@ -365,7 +601,7 @@ impl JsHandlerRuntime {
                                 .max_pooled_isolates
                                 .min(MAX_BRANCH_POOLED_ISOLATES);
                             let mut pools = bp.pools.lock().unwrap();
-                            let entry = pools.entry((ver, module_path.to_string())).or_default();
+                            let entry = pools.entry((ver, norm_path)).or_default();
                             if entry.len() < cap {
                                 entry.push(isolate);
                             }
@@ -387,7 +623,7 @@ impl JsHandlerRuntime {
         }
         #[cfg(not(feature = "js"))]
         {
-            let _ = (req, host, branch_pool);
+            let _ = (req, host, branch_pool, timeout_ms);
             Err(format!(
                 "cannot invoke `{module_path}#{handler_name}`: binary was built without `js` feature"
             ))
@@ -396,14 +632,206 @@ impl JsHandlerRuntime {
 }
 
 #[cfg(feature = "js")]
-fn build_module_init_script(transformed: &str) -> String {
+fn detect_cjs_fallback(src: &str) -> bool {
+    let has_esm = src.lines().any(|line| {
+        let t = line.trim_start();
+        t.starts_with("export ")
+            || t.starts_with("export{")
+            || t.starts_with("import ")
+            || t.starts_with("import\"")
+            || t.starts_with("import'")
+    });
+    !has_esm && (src.contains("module.exports") || src.contains("exports."))
+}
+
+#[cfg(feature = "js")]
+fn format_js_error(js: &Ctx<'_>, err: JsError, registry: &ModuleRegistry) -> String {
+    let raw = js
+        .catch()
+        .as_exception()
+        .map(|ex| {
+            let msg = ex.message().unwrap_or_default();
+            let stack = ex.stack().unwrap_or_default();
+            if stack.trim().is_empty() {
+                format!("{ex}")
+            } else if msg.is_empty() {
+                format!("{ex}\n{stack}")
+            } else {
+                format!("{msg}\n{stack}")
+            }
+        })
+        .unwrap_or_else(|| err.to_string());
+    remap_stack_trace(&raw, registry)
+}
+
+#[cfg(feature = "js")]
+fn remap_stack_trace(trace: &str, registry: &ModuleRegistry) -> String {
+    let map = registry.read().unwrap();
+    let mut out = String::with_capacity(trace.len());
+    for (idx, line) in trace.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if let Some(remapped) = remap_stack_line(line, &map) {
+            out.push_str(&remapped);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "js")]
+fn remap_stack_line(line: &str, map: &HashMap<String, Arc<LoadedJsModule>>) -> Option<String> {
+    // QuickJS stack frames look like: `    at fnName (handlers/foo.ts:12:5)` or `    at handlers/foo.ts:12:5`
+    let open_paren = line.rfind('(');
+    let close_paren = line.rfind(')');
+    let (prefix, loc, suffix) = match (open_paren, close_paren) {
+        (Some(o), Some(c)) if c > o => (&line[..=o], &line[o + 1..c], &line[c..]),
+        _ => {
+            let at_pos = line.find("at ")?;
+            (&line[..at_pos + 3], &line[at_pos + 3..], "")
+        }
+    };
+    let mut parts = loc.rsplitn(3, ':');
+    let last = parts.next()?;
+    let second = parts.next()?;
+    let (file, js_line, col_suffix) = if let Some(file_part) = parts.next() {
+        (file_part, second.parse::<usize>().ok()?, format!(":{last}"))
+    } else {
+        (second, last.parse::<usize>().ok()?, String::new())
+    };
+    let loaded = map.get(file)?;
+    if loaded.line_map.is_empty() || js_line == 0 {
+        return None;
+    }
+    let idx = js_line.saturating_sub(1);
+    let orig_line = loaded
+        .line_map
+        .get(idx)
+        .copied()
+        .filter(|&l| l > 0)
+        .or_else(|| {
+            // Fall back to nearest preceding mapped line.
+            (0..idx)
+                .rev()
+                .find_map(|i| loaded.line_map.get(i).copied().filter(|&l| l > 0))
+        })?;
+    Some(format!("{prefix}{file}:{orig_line}{col_suffix}{suffix}"))
+}
+
+#[cfg(feature = "js")]
+fn dispatch_crypto_op(op: &str, arg: &Value) -> Result<Value, String> {
+    use ring::{digest, hmac};
+    match op {
+        "digest" => {
+            let alg_name = arg
+                .get("alg")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.digest requires string `alg`".to_string())?;
+            let data_b64 = arg
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.digest requires string `data_base64`".to_string())?;
+            let data = decode_base64(data_b64)?;
+            let alg = match alg_name.to_ascii_uppercase().as_str() {
+                "SHA-256" | "SHA256" => &digest::SHA256,
+                "SHA-384" | "SHA384" => &digest::SHA384,
+                "SHA-512" | "SHA512" => &digest::SHA512,
+                other => return Err(format!("unsupported digest algorithm `{other}`")),
+            };
+            let d = digest::digest(alg, &data);
+            Ok(Value::String(encode_base64(d.as_ref())))
+        }
+        "hmac_sign" => {
+            let alg_name = arg
+                .get("alg")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_sign requires string `alg`".to_string())?;
+            let key_b64 = arg
+                .get("key_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_sign requires string `key_base64`".to_string())?;
+            let data_b64 = arg
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_sign requires string `data_base64`".to_string())?;
+            let key_bytes = decode_base64(key_b64)?;
+            let data = decode_base64(data_b64)?;
+            let alg = match alg_name.to_ascii_uppercase().as_str() {
+                "SHA-256" | "SHA256" => hmac::HMAC_SHA256,
+                "SHA-384" | "SHA384" => hmac::HMAC_SHA384,
+                "SHA-512" | "SHA512" => hmac::HMAC_SHA512,
+                other => return Err(format!("unsupported HMAC hash algorithm `{other}`")),
+            };
+            let key = hmac::Key::new(alg, &key_bytes);
+            let tag = hmac::sign(&key, &data);
+            Ok(Value::String(encode_base64(tag.as_ref())))
+        }
+        "hmac_verify" => {
+            let alg_name = arg
+                .get("alg")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_verify requires string `alg`".to_string())?;
+            let key_b64 = arg
+                .get("key_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_verify requires string `key_base64`".to_string())?;
+            let sig_b64 = arg
+                .get("sig_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_verify requires string `sig_base64`".to_string())?;
+            let data_b64 = arg
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "crypto.hmac_verify requires string `data_base64`".to_string())?;
+            let key_bytes = decode_base64(key_b64)?;
+            let sig_bytes = decode_base64(sig_b64)?;
+            let data = decode_base64(data_b64)?;
+            let alg = match alg_name.to_ascii_uppercase().as_str() {
+                "SHA-256" | "SHA256" => hmac::HMAC_SHA256,
+                "SHA-384" | "SHA384" => hmac::HMAC_SHA384,
+                "SHA-512" | "SHA512" => hmac::HMAC_SHA512,
+                other => return Err(format!("unsupported HMAC hash algorithm `{other}`")),
+            };
+            let key = hmac::Key::new(alg, &key_bytes);
+            Ok(Value::Bool(hmac::verify(&key, &data, &sig_bytes).is_ok()))
+        }
+        "timing_safe_equal" => {
+            let a = decode_base64(
+                arg.get("a_base64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "timing_safe_equal requires `a_base64`".to_string())?,
+            )?;
+            let b = decode_base64(
+                arg.get("b_base64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "timing_safe_equal requires `b_base64`".to_string())?,
+            )?;
+            if a.len() != b.len() {
+                return Ok(Value::Bool(false));
+            }
+            let mut diff = 0u8;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                diff |= x ^ y;
+            }
+            Ok(Value::Bool(diff == 0))
+        }
+        other => Err(format!("unknown crypto op `{other}`")),
+    }
+}
+
+#[cfg(feature = "js")]
+fn build_bootstrap_script() -> String {
     let bebox_version_json =
         serde_json::to_string(crate::BEBOX_VERSION).unwrap_or_else(|_| "\"\"".to_string());
     format!(
         r#"
 (function() {{
   const __rawHostCall = globalThis.__bebox_host_call;
+  const __rawCryptoOp = globalThis.__bebox_crypto_op;
   delete globalThis.__bebox_host_call;
+  delete globalThis.__bebox_crypto_op;
   const __beboxVersion = {bebox_version_json};
 
   function hostCall(op, arg) {{
@@ -414,6 +842,422 @@ fn build_module_init_script(transformed: &str) -> String {
     }}
     return parsed ? parsed.ok : null;
   }}
+
+  function cryptoCall(op, arg) {{
+    const raw = __rawCryptoOp(op, JSON.stringify(arg));
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.err !== undefined) {{
+      throw new Error(String(parsed.err));
+    }}
+    return parsed ? parsed.ok : null;
+  }}
+
+  // --- Base64 + UTF-8 helpers ---
+  const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_LOOKUP = new Uint8Array(128).fill(255);
+  for (let i = 0; i < B64_CHARS.length; i++) B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
+  B64_LOOKUP[45] = 62; // '-'
+  B64_LOOKUP[95] = 63; // '_'
+
+  function bytesToBase64(u8) {{
+    let out = "";
+    const len = u8.length;
+    for (let i = 0; i < len; i += 3) {{
+      const b0 = u8[i];
+      const b1 = i + 1 < len ? u8[i + 1] : 0;
+      const b2 = i + 2 < len ? u8[i + 2] : 0;
+      const n = (b0 << 16) | (b1 << 8) | b2;
+      out += B64_CHARS[(n >> 18) & 63];
+      out += B64_CHARS[(n >> 12) & 63];
+      out += i + 1 < len ? B64_CHARS[(n >> 6) & 63] : "=";
+      out += i + 2 < len ? B64_CHARS[n & 63] : "=";
+    }}
+    return out;
+  }}
+
+  function base64ToBytes(str) {{
+    const s = String(str);
+    const out = [];
+    let buf = 0;
+    let bits = 0;
+    for (let i = 0; i < s.length; i++) {{
+      const c = s.charCodeAt(i);
+      if (c === 61) break; // '='
+      if (c === 32 || c === 10 || c === 13 || c === 9) continue;
+      const v = c < 128 ? B64_LOOKUP[c] : 255;
+      if (v === 255) throw new Error("Invalid base64 character");
+      buf = (buf << 6) | v;
+      bits += 6;
+      if (bits >= 8) {{
+        bits -= 8;
+        out.push((buf >> bits) & 255);
+        buf &= (1 << bits) - 1;
+      }}
+    }}
+    return new Uint8Array(out);
+  }}
+
+  function toUint8Array(input) {{
+    if (input instanceof Uint8Array) return input;
+    if (ArrayBuffer.isView(input)) {{
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }}
+    if (input instanceof ArrayBuffer) return new Uint8Array(input);
+    if (typeof input === "string") return new TextEncoder().encode(input);
+    throw new TypeError("expected Uint8Array, ArrayBuffer, or string");
+  }}
+
+  // --- Standard Web Globals ---
+  class TextEncoder {{
+    constructor() {{ this.encoding = "utf-8"; }}
+    encode(str = "") {{
+      const s = String(str);
+      const out = [];
+      for (let i = 0; i < s.length; i++) {{
+        let cp = s.charCodeAt(i);
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.length) {{
+          const next = s.charCodeAt(i + 1);
+          if (next >= 0xDC00 && next <= 0xDFFF) {{
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (next - 0xDC00);
+            i++;
+          }}
+        }}
+        if (cp < 0x80) {{
+          out.push(cp);
+        }} else if (cp < 0x800) {{
+          out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+        }} else if (cp < 0x10000) {{
+          out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+        }} else {{
+          out.push(
+            0xF0 | (cp >> 18),
+            0x80 | ((cp >> 12) & 0x3F),
+            0x80 | ((cp >> 6) & 0x3F),
+            0x80 | (cp & 0x3F)
+          );
+        }}
+      }}
+      return new Uint8Array(out);
+    }}
+  }}
+
+  class TextDecoder {{
+    constructor(label = "utf-8") {{ this.encoding = String(label).toLowerCase(); }}
+    decode(input) {{
+      if (input === undefined || input === null) return "";
+      const bytes = toUint8Array(input);
+      let out = "";
+      let i = 0;
+      while (i < bytes.length) {{
+        const b0 = bytes[i++];
+        if (b0 < 0x80) {{
+          out += String.fromCharCode(b0);
+        }} else if ((b0 & 0xE0) === 0xC0 && i < bytes.length) {{
+          const b1 = bytes[i++];
+          out += String.fromCharCode(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+        }} else if ((b0 & 0xF0) === 0xE0 && i + 1 < bytes.length) {{
+          const b1 = bytes[i++];
+          const b2 = bytes[i++];
+          out += String.fromCharCode(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
+        }} else if ((b0 & 0xF8) === 0xF0 && i + 2 < bytes.length) {{
+          const b1 = bytes[i++];
+          const b2 = bytes[i++];
+          const b3 = bytes[i++];
+          let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+          cp -= 0x10000;
+          out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+        }} else {{
+          out += "\uFFFD";
+        }}
+      }}
+      return out;
+    }}
+  }}
+
+  function btoa(str) {{
+    const s = String(str);
+    const bytes = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) {{
+      const c = s.charCodeAt(i);
+      if (c > 255) throw new Error("btoa: character out of Latin1 range");
+      bytes[i] = c;
+    }}
+    return bytesToBase64(bytes);
+  }}
+
+  function atob(str) {{
+    const bytes = base64ToBytes(str);
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return out;
+  }}
+
+  class URLSearchParams {{
+    constructor(init = "") {{
+      this._entries = [];
+      if (typeof init === "string") {{
+        const s = init.startsWith("?") ? init.slice(1) : init;
+        if (s.length > 0) {{
+          for (const part of s.split("&")) {{
+            if (!part) continue;
+            const eq = part.indexOf("=");
+            const rawK = eq >= 0 ? part.slice(0, eq) : part;
+            const rawV = eq >= 0 ? part.slice(eq + 1) : "";
+            this._entries.push([
+              decodeURIComponent(rawK.replace(/\+/g, " ")),
+              decodeURIComponent(rawV.replace(/\+/g, " ")),
+            ]);
+          }}
+        }}
+      }} else if (Array.isArray(init)) {{
+        for (const pair of init) {{
+          this._entries.push([String(pair[0]), String(pair[1])]);
+        }}
+      }} else if (init && typeof init === "object") {{
+        for (const [k, v] of Object.entries(init)) {{
+          this._entries.push([String(k), String(v)]);
+        }}
+      }}
+    }}
+    append(k, v) {{ this._entries.push([String(k), String(v)]); }}
+    delete(k) {{
+      const key = String(k);
+      this._entries = this._entries.filter(([ek]) => ek !== key);
+    }}
+    get(k) {{
+      const key = String(k);
+      for (const [ek, ev] of this._entries) if (ek === key) return ev;
+      return null;
+    }}
+    getAll(k) {{
+      const key = String(k);
+      return this._entries.filter(([ek]) => ek === key).map(([, ev]) => ev);
+    }}
+    has(k) {{
+      const key = String(k);
+      return this._entries.some(([ek]) => ek === key);
+    }}
+    set(k, v) {{
+      const key = String(k);
+      const val = String(v);
+      let replaced = false;
+      const next = [];
+      for (const pair of this._entries) {{
+        if (pair[0] === key) {{
+          if (!replaced) {{
+            next.push([key, val]);
+            replaced = true;
+          }}
+        }} else {{
+          next.push(pair);
+        }}
+      }}
+      if (!replaced) next.push([key, val]);
+      this._entries = next;
+    }}
+    keys() {{ return this._entries.map(([k]) => k)[Symbol.iterator](); }}
+    values() {{ return this._entries.map(([, v]) => v)[Symbol.iterator](); }}
+    entries() {{ return this._entries.map(([k, v]) => [k, v])[Symbol.iterator](); }}
+    forEach(cb, thisArg) {{
+      for (const [k, v] of this._entries) cb.call(thisArg, v, k, this);
+    }}
+    [Symbol.iterator]() {{ return this.entries(); }}
+    toString() {{
+      return this._entries
+        .map(([k, v]) => encodeURIComponent(k).replace(/%20/g, "+") + "=" + encodeURIComponent(v).replace(/%20/g, "+"))
+        .join("&");
+    }}
+  }}
+
+  class URL {{
+    constructor(input, base) {{
+      let raw = String(input);
+      if (base !== undefined) {{
+        const b = base instanceof URL ? base : new URL(String(base));
+        if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {{
+          if (raw.startsWith("//")) {{
+            raw = b.protocol + raw;
+          }} else if (raw.startsWith("/")) {{
+            raw = b.origin + raw;
+          }} else {{
+            const dir = b.pathname.slice(0, b.pathname.lastIndexOf("/") + 1);
+            raw = b.origin + dir + raw;
+          }}
+        }}
+      }}
+      const m = /^([a-zA-Z][a-zA-Z0-9+.-]*:)\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/.exec(raw);
+      if (!m) throw new TypeError("Invalid URL: " + input);
+      this.protocol = m[1].toLowerCase();
+      const authority = m[2];
+      let hostPort = authority;
+      this.username = "";
+      this.password = "";
+      const at = authority.lastIndexOf("@");
+      if (at >= 0) {{
+        const creds = authority.slice(0, at);
+        hostPort = authority.slice(at + 1);
+        const col = creds.indexOf(":");
+        if (col >= 0) {{
+          this.username = creds.slice(0, col);
+          this.password = creds.slice(col + 1);
+        }} else {{
+          this.username = creds;
+        }}
+      }}
+      const colon = hostPort.startsWith("[") ? hostPort.indexOf("]:") : hostPort.lastIndexOf(":");
+      if (colon >= 0) {{
+        const idx = hostPort.startsWith("[") ? colon + 1 : colon;
+        this.hostname = hostPort.slice(0, idx).toLowerCase();
+        this.port = hostPort.slice(idx + 1);
+      }} else {{
+        this.hostname = hostPort.toLowerCase();
+        this.port = "";
+      }}
+      this.host = this.port ? this.hostname + ":" + this.port : this.hostname;
+      this.origin = this.protocol + "//" + this.host;
+      this.pathname = m[3] || "/";
+      this.searchParams = new URLSearchParams(m[4] || "");
+      this.hash = m[5] || "";
+    }}
+    get search() {{
+      const s = this.searchParams.toString();
+      return s ? "?" + s : "";
+    }}
+    set search(v) {{
+      this.searchParams = new URLSearchParams(String(v));
+    }}
+    get href() {{
+      return this.origin + this.pathname + this.search + this.hash;
+    }}
+    toString() {{ return this.href; }}
+    toJSON() {{ return this.href; }}
+  }}
+
+  function structuredClone(val) {{
+    if (val === null || typeof val !== "object") return val;
+    if (val instanceof Date) return new Date(val.getTime());
+    if (val instanceof Uint8Array) return new Uint8Array(val);
+    if (Array.isArray(val)) return val.map(structuredClone);
+    const out = {{}};
+    for (const k of Object.keys(val)) out[k] = structuredClone(val[k]);
+    return out;
+  }}
+
+  function fillRandomBytes(u8) {{
+    let offset = 0;
+    while (offset < u8.length) {{
+      const r = hostCall("rand_u64", {{}});
+      let hi = Math.floor(r / 4294967296);
+      let lo = r >>> 0;
+      for (let j = 0; j < 4 && offset < u8.length; j++) {{
+        u8[offset++] = (lo >>> (j * 8)) & 255;
+      }}
+      for (let j = 0; j < 4 && offset < u8.length; j++) {{
+        u8[offset++] = (hi >>> (j * 8)) & 255;
+      }}
+    }}
+    return u8;
+  }}
+
+  const subtleCrypto = Object.freeze({{
+    async digest(algorithm, data) {{
+      const alg = typeof algorithm === "string" ? algorithm : algorithm && algorithm.name;
+      const b64 = cryptoCall("digest", {{ alg: String(alg), data_base64: bytesToBase64(toUint8Array(data)) }});
+      return base64ToBytes(b64).buffer;
+    }},
+    async importKey(format, keyData, algorithm, extractable, usages) {{
+      if (format !== "raw") throw new Error("crypto.subtle.importKey only supports `raw` format");
+      const name = typeof algorithm === "string" ? algorithm : algorithm && algorithm.name;
+      const hash = algorithm && algorithm.hash
+        ? (typeof algorithm.hash === "string" ? algorithm.hash : algorithm.hash.name)
+        : "SHA-256";
+      return Object.freeze({{
+        type: "secret",
+        extractable: Boolean(extractable),
+        algorithm: Object.freeze({{ name: String(name || "HMAC"), hash: Object.freeze({{ name: String(hash) }}) }}),
+        usages: Object.freeze(Array.isArray(usages) ? usages.slice() : []),
+        _raw_base64: bytesToBase64(toUint8Array(keyData)),
+      }});
+    }},
+    async sign(algorithm, key, data) {{
+      const algName = (key && key.algorithm && key.algorithm.hash && key.algorithm.hash.name)
+        || (algorithm && algorithm.hash && (typeof algorithm.hash === "string" ? algorithm.hash : algorithm.hash.name))
+        || "SHA-256";
+      const b64 = cryptoCall("hmac_sign", {{
+        alg: String(algName),
+        key_base64: key._raw_base64,
+        data_base64: bytesToBase64(toUint8Array(data)),
+      }});
+      return base64ToBytes(b64).buffer;
+    }},
+    async verify(algorithm, key, signature, data) {{
+      const algName = (key && key.algorithm && key.algorithm.hash && key.algorithm.hash.name)
+        || (algorithm && algorithm.hash && (typeof algorithm.hash === "string" ? algorithm.hash : algorithm.hash.name))
+        || "SHA-256";
+      return Boolean(cryptoCall("hmac_verify", {{
+        alg: String(algName),
+        key_base64: key._raw_base64,
+        sig_base64: bytesToBase64(toUint8Array(signature)),
+        data_base64: bytesToBase64(toUint8Array(data)),
+      }}));
+    }},
+  }});
+
+  const cryptoObj = Object.freeze({{
+    subtle: subtleCrypto,
+    getRandomValues(typedArray) {{
+      if (!ArrayBuffer.isView(typedArray)) throw new TypeError("expected TypedArray");
+      const view = new Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength);
+      fillRandomBytes(view);
+      return typedArray;
+    }},
+    randomUUID() {{
+      const b = fillRandomBytes(new Uint8Array(16));
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const hex = [];
+      for (let i = 0; i < 16; i++) hex.push(b[i].toString(16).padStart(2, "0"));
+      return (
+        hex.slice(0, 4).join("") + "-" +
+        hex.slice(4, 6).join("") + "-" +
+        hex.slice(6, 8).join("") + "-" +
+        hex.slice(8, 10).join("") + "-" +
+        hex.slice(10, 16).join("")
+      );
+    }},
+    timingSafeEqual(a, b) {{
+      return Boolean(cryptoCall("timing_safe_equal", {{
+        a_base64: bytesToBase64(toUint8Array(a)),
+        b_base64: bytesToBase64(toUint8Array(b)),
+      }}));
+    }},
+  }});
+
+  function fmtConsoleArgs(args) {{
+    return args.map((a) => {{
+      if (typeof a === "string") return a;
+      try {{ return JSON.stringify(a); }} catch (_) {{ return String(a); }}
+    }}).join(" ");
+  }}
+
+  const consoleObj = Object.freeze({{
+    log: (...args) => hostCall("log", {{ level: "info", message: fmtConsoleArgs(args) }}),
+    info: (...args) => hostCall("log", {{ level: "info", message: fmtConsoleArgs(args) }}),
+    warn: (...args) => hostCall("log", {{ level: "warn", message: fmtConsoleArgs(args) }}),
+    error: (...args) => hostCall("log", {{ level: "error", message: fmtConsoleArgs(args) }}),
+    debug: (...args) => hostCall("log", {{ level: "debug", message: fmtConsoleArgs(args) }}),
+  }});
+
+  globalThis.TextEncoder = TextEncoder;
+  globalThis.TextDecoder = TextDecoder;
+  globalThis.btoa = btoa;
+  globalThis.atob = atob;
+  globalThis.URL = URL;
+  globalThis.URLSearchParams = URLSearchParams;
+  globalThis.structuredClone = structuredClone;
+  globalThis.crypto = cryptoObj;
+  globalThis.console = consoleObj;
+  globalThis.defineHandler = (fn) => fn;
 
   Date.now = function() {{ return hostCall("now_ms", {{}}); }};
   Math.random = function() {{
@@ -528,16 +1372,132 @@ fn build_module_init_script(transformed: &str) -> String {
       }});
     }},
   }};
-  const fetchFn = (service, method, path, opts) => {{
-    const o = opts || {{}};
-    return hostCall("fetch", {{
-      service,
-      method,
-      path,
+
+  function normalizeOutboundReq(service, method, path, opts) {{
+    let svc = service;
+    let meth = method;
+    let p = path;
+    let o = opts || {{}};
+    if (service && typeof service === "object") {{
+      svc = service.service;
+      meth = service.method || "GET";
+      p = service.path || "/";
+      o = service;
+    }}
+    const req = {{
+      service: String(svc || ""),
+      method: String(meth || "GET"),
+      path: String(p || "/"),
       headers: o.headers || {{}},
-      body: o.body !== undefined ? o.body : null,
-    }});
+      body: null,
+    }};
+    if (o.bytes !== undefined && o.bytes !== null) {{
+      req.body_base64 = bytesToBase64(toUint8Array(o.bytes));
+    }} else if (o.body_base64 !== undefined && o.body_base64 !== null) {{
+      req.body_base64 = String(o.body_base64);
+    }} else if (o.bodyText !== undefined && o.bodyText !== null) {{
+      req.body_text = String(o.bodyText);
+    }} else if (o.body_text !== undefined && o.body_text !== null) {{
+      req.body_text = String(o.body_text);
+    }} else if (o.body !== undefined) {{
+      if (o.body instanceof Uint8Array || o.body instanceof ArrayBuffer || ArrayBuffer.isView(o.body)) {{
+        req.body_base64 = bytesToBase64(toUint8Array(o.body));
+      }} else {{
+        req.body = o.body;
+      }}
+    }}
+    return req;
+  }}
+
+  function wrapOutboundResp(resp) {{
+    if (resp && resp.body_base64) {{
+      Object.defineProperty(resp, "bytes", {{
+        get() {{ return base64ToBytes(resp.body_base64); }},
+        enumerable: true,
+        configurable: true,
+      }});
+    }}
+    return resp;
+  }}
+
+  const fetchFn = (service, method, path, opts) => {{
+    return wrapOutboundResp(hostCall("fetch", normalizeOutboundReq(service, method, path, opts)));
   }};
+  const fetchAllFn = (requests) => {{
+    const norm = (Array.isArray(requests) ? requests : []).map((r) =>
+      normalizeOutboundReq(r.service, r.method, r.path, r)
+    );
+    return hostCall("fetch_all", {{ requests: norm }}).map(wrapOutboundResp);
+  }};
+  const fetchStreamFn = (service, method, path, opts, onChunk) => {{
+    const meta = hostCall("fetch.stream.open", normalizeOutboundReq(service, method, path, opts));
+    const streamId = meta.stream_id;
+    const decoder = new TextDecoder();
+    const handle = {{
+      status: meta.status,
+      headers: meta.headers || {{}},
+      read(maxBytes = 65536) {{
+        const res = hostCall("fetch.stream.read", {{ stream_id: streamId, max_bytes: maxBytes }});
+        if (!res || res.done) return null;
+        return base64ToBytes(res.chunk_base64);
+      }},
+      readText(maxBytes = 65536) {{
+        const chunk = this.read(maxBytes);
+        return chunk === null ? null : decoder.decode(chunk);
+      }},
+      close() {{ hostCall("fetch.stream.close", {{ stream_id: streamId }}); }},
+      [Symbol.iterator]() {{
+        return {{
+          next() {{
+            const chunk = handle.read();
+            if (chunk === null) {{
+              handle.close();
+              return {{ done: true, value: undefined }};
+            }}
+            return {{ done: false, value: chunk }};
+          }},
+        }};
+      }},
+    }};
+    if (typeof onChunk === "function") {{
+      try {{
+        while (true) {{
+          const chunk = handle.read();
+          if (chunk === null) break;
+          onChunk(chunk, decoder.decode(chunk));
+        }}
+      }} finally {{
+        handle.close();
+      }}
+      return {{ status: handle.status, headers: handle.headers }};
+    }}
+    return handle;
+  }};
+
+  const streamApi = Object.freeze({{
+    start: (status = 200, headers = {{}}) => hostCall("stream.start", {{ status, headers }}),
+    sse: (headers = {{}}) => hostCall("stream.start", {{
+      status: 200,
+      headers: Object.assign({{
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+      }}, headers || {{}}),
+    }}),
+    write: (chunk) => {{
+      if (chunk instanceof Uint8Array || chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk)) {{
+        return hostCall("stream.write", {{ chunk_base64: bytesToBase64(toUint8Array(chunk)) }});
+      }}
+      return hostCall("stream.write", {{ chunk: String(chunk) }});
+    }},
+    event: (eventName, data) => {{
+      const payload = typeof data === "string" ? data : JSON.stringify(data);
+      const prefix = eventName ? ("event: " + String(eventName) + "\n") : "";
+      const body = payload.split("\n").map((l) => "data: " + l).join("\n");
+      return hostCall("stream.write", {{ chunk: prefix + body + "\n\n" }});
+    }},
+    close: () => hostCall("stream.close", {{}}),
+  }});
+
   const callFn = (name, args) => hostCall("call", {{ name, args: args || {{}} }});
   const multiCommitFn = (stateCommand, requestId, stateArgs, sql, sqlParams) =>
     hostCall("multi_commit", {{
@@ -548,21 +1508,24 @@ fn build_module_init_script(transformed: &str) -> String {
       sql_params: sqlParams || [],
     }});
 
-  const exports = {{}};
-  const module = {{ exports }};
-  const defineHandler = (fn) => fn;
-
-  {transformed}
-
-  const exported = module.exports || exports;
+  let exported = null;
   const resolvedHandlers = Object.create(null);
+
+  globalThis.__bebox_bind_exports = function(ns) {{
+    exported = ns;
+  }};
 
   function resolveExport(name) {{
     let fn = resolvedHandlers[name];
     if (typeof fn === "function") return fn;
-    fn = exported[name];
-    if (typeof fn !== "function" && name === "default") {{
-      fn = typeof exported === "function" ? exported : exported.handler;
+    if (exported && typeof exported === "object") {{
+      fn = exported[name];
+      if (typeof fn !== "function" && name === "default") {{
+        fn = typeof exported.default === "function" ? exported.default : exported.handler;
+      }}
+      if (typeof fn !== "function" && typeof exported.default === "object" && exported.default !== null) {{
+        fn = exported.default[name];
+      }}
     }}
     if (typeof fn !== "function" && typeof exported === "function") {{
       fn = exported;
@@ -573,6 +1536,28 @@ fn build_module_init_script(transformed: &str) -> String {
     return fn;
   }}
 
+  function serializeHandlerOutput(out) {{
+    if (out === undefined || out === null) {{
+      return '{{"status":204}}';
+    }}
+    if (typeof out === "object" && ("status" in out || "json" in out || "text" in out || "bytes" in out || "body_base64" in out)) {{
+      let b64 = null;
+      if (out.bytes !== undefined && out.bytes !== null) {{
+        b64 = bytesToBase64(toUint8Array(out.bytes));
+      }} else if (out.body_base64 !== undefined && out.body_base64 !== null) {{
+        b64 = String(out.body_base64);
+      }}
+      return JSON.stringify({{
+        status: out.status || 200,
+        headers: out.headers || {{}},
+        json: out.json !== undefined ? out.json : null,
+        text: out.text !== undefined ? String(out.text) : null,
+        body_base64: b64,
+      }});
+    }}
+    return JSON.stringify({{ status: 200, headers: {{}}, json: out }});
+  }}
+
   Object.defineProperty(globalThis, "__bebox_dispatch", {{
     value: function(__handlerName, __reqJson) {{
       const fn = resolveExport(__handlerName);
@@ -580,6 +1565,23 @@ fn build_module_init_script(transformed: &str) -> String {
         throw new Error("handler export `" + __handlerName + "` not found in module");
       }}
       const __req = JSON.parse(__reqJson);
+      if (__req.raw_body_base64) {{
+        let cachedRaw = null;
+        Object.defineProperty(__req, "rawBody", {{
+          get() {{
+            if (cachedRaw === null) cachedRaw = base64ToBytes(__req.raw_body_base64);
+            return cachedRaw;
+          }},
+          enumerable: true,
+          configurable: true,
+        }});
+        __req.rawBodyText = function() {{
+          return new TextDecoder().decode(this.rawBody);
+        }};
+      }} else {{
+        __req.rawBody = new Uint8Array(0);
+        __req.rawBodyText = function() {{ return ""; }};
+      }}
       const __ctx = Object.freeze({{
         requestId: __req.request_id,
         version: __beboxVersion,
@@ -594,6 +1596,9 @@ fn build_module_init_script(transformed: &str) -> String {
         workflow: workflowApi,
         multiCommit: multiCommitFn,
         fetch: fetchFn,
+        fetchAll: fetchAllFn,
+        fetchStream: fetchStreamFn,
+        stream: streamApi,
         call: callFn,
         journal: (step, stepFn) => {{
           const stepKey = String(step);
@@ -608,94 +1613,30 @@ fn build_module_init_script(transformed: &str) -> String {
       }});
 
       const out = fn(__req, __ctx);
-      if (out === undefined || out === null) {{
-        return '{{"status":204}}';
+      if (out && typeof out === "object" && typeof out.then === "function") {{
+        return out.then(serializeHandlerOutput);
       }}
-      if (typeof out === "object" && ("status" in out || "json" in out || "text" in out)) {{
-        return JSON.stringify({{
-          status: out.status || 200,
-          headers: out.headers || {{}},
-          json: out.json !== undefined ? out.json : null,
-          text: out.text !== undefined ? String(out.text) : null,
-        }});
-      }}
-      return JSON.stringify({{ status: 200, headers: {{}}, json: out }});
+      return serializeHandlerOutput(out);
     }},
     writable: false,
     configurable: false,
     enumerable: false,
   }});
 
-  Object.freeze(stateApi);
-  Object.freeze(sqlApi);
-  Object.freeze(Object.prototype);
-  Object.freeze(Array.prototype);
-  Object.freeze(Function.prototype);
-  Object.freeze(String.prototype);
-  Object.freeze(RegExp.prototype);
-  Object.freeze(Promise.prototype);
-  Object.freeze(JSON);
-  Object.freeze(Math);
-  Object.freeze(Date);
+  globalThis.__bebox_freeze_intrinsics = function() {{
+    Object.freeze(stateApi);
+    Object.freeze(sqlApi);
+    Object.freeze(Object.prototype);
+    Object.freeze(Array.prototype);
+    Object.freeze(Function.prototype);
+    Object.freeze(String.prototype);
+    Object.freeze(RegExp.prototype);
+    Object.freeze(Promise.prototype);
+    Object.freeze(JSON);
+    Object.freeze(Math);
+    Object.freeze(Date);
+  }};
 }})();
 "#
     )
-}
-
-#[cfg(feature = "js")]
-fn normalize_esm_exports(src: &str) -> String {
-    let mut out = String::with_capacity(src.len() + 128);
-    let mut exported_names: Vec<String> = Vec::new();
-
-    for line in src.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("import ") && trimmed.contains("@bebox/sdk") {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("export function ") {
-            if let Some(name) = rest.split('(').next().map(str::trim)
-                && !name.is_empty()
-            {
-                exported_names.push(name.to_string());
-            }
-            out.push_str("function ");
-            out.push_str(rest);
-            out.push('\n');
-        } else if let Some(rest) = trimmed.strip_prefix("export const ") {
-            if let Some(name) = rest.split('=').next().map(str::trim)
-                && !name.is_empty()
-            {
-                exported_names.push(name.to_string());
-            }
-            out.push_str("const ");
-            out.push_str(rest);
-            out.push('\n');
-        } else if let Some(rest) = trimmed.strip_prefix("export default ") {
-            out.push_str("module.exports.default = ");
-            out.push_str(rest);
-            out.push('\n');
-        } else if let Some(rest) = trimmed.strip_prefix("export {") {
-            if let Some(inner) = rest.split('}').next() {
-                for item in inner.split(',') {
-                    let item = item.trim();
-                    if item.is_empty() {
-                        continue;
-                    }
-                    if let Some((orig, alias)) = item.split_once(" as ") {
-                        out.push_str(&format!("exports.{} = {};\n", alias.trim(), orig.trim()));
-                    } else {
-                        exported_names.push(item.to_string());
-                    }
-                }
-            }
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-
-    for name in exported_names {
-        out.push_str(&format!("exports.{name} = {name};\n"));
-    }
-    out
 }

@@ -809,6 +809,11 @@ pub struct CompiledBebox {
     pub jobs: Vec<JobConfig>,
     pub crons: Vec<CronConfig>,
     pub workflows: Vec<WorkflowConfig>,
+    /// When `true` (`[server].durable_rate_limits = true`), `rate_limit` token buckets
+    /// are persisted durably in `SystemDb`. Defaults to `false` (lock-sharded in-memory).
+    pub durable_rate_limits: bool,
+    /// Graceful HTTP/scheduler drain timeout in seconds (`[server].shutdown_timeout_secs`, default 15).
+    pub shutdown_timeout_secs: u64,
     pub diagnostics: Vec<unsworn_core::Diagnostic>,
 }
 
@@ -1284,6 +1289,15 @@ pub fn pack_cartridge(
         files.insert(normalize_rel(s));
     }
 
+    // Transitively discover local & `node_modules` JS/TS modules imported by handler entrypoints.
+    let js_entries: std::collections::BTreeSet<String> = files
+        .iter()
+        .filter(|f| is_js_or_ts_path(f))
+        .cloned()
+        .collect();
+    let discovered_js = discover_js_module_graph(source, &js_entries)?;
+    files.extend(discovered_js);
+
     let mut modules = BTreeMap::new();
     for f in files {
         let bytes = source
@@ -1302,6 +1316,419 @@ pub fn pack_cartridge(
         lock_toml,
         modules,
     })
+}
+
+/// Returns `true` when `path` is a JavaScript or TypeScript module file.
+pub fn is_js_or_ts_path(path: &str) -> bool {
+    path.ends_with(".js")
+        || path.ends_with(".mjs")
+        || path.ends_with(".ts")
+        || path.ends_with(".mts")
+}
+
+/// Resolves an ESM import/re-export `specifier` imported from `from_file` against `exists_fn`.
+///
+/// Supports:
+/// - Built-in virtual `@bebox/sdk` (returns `Ok(Some("@bebox/sdk"))`)
+/// - Relative `./` and `../` imports with exact extensions, TypeScript `.js`→`.ts` / `.mjs`→`.mts`
+///   remapping, extensionless `.ts`/`.mts`/`.js`/`.mjs`, and directory `index.*` files
+/// - Bare package specifiers resolved via `node_modules/<pkg>/package.json` (`exports`/`module`/`main`)
+pub fn resolve_js_module_specifier<F, R>(
+    from_file: &str,
+    specifier: &str,
+    mut exists_fn: F,
+    mut read_text_fn: R,
+) -> Result<Option<String>, String>
+where
+    F: FnMut(&str) -> bool,
+    R: FnMut(&str) -> Option<String>,
+{
+    let spec = specifier.trim();
+    if spec.is_empty() {
+        return Ok(None);
+    }
+    if spec == "@bebox/sdk" {
+        return Ok(Some("@bebox/sdk".to_string()));
+    }
+    if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
+        let base_norm = normalize_rel(from_file);
+        let base_dir = base_norm.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+        let joined = join_normalized_rel(base_dir, spec).ok_or_else(|| {
+            format!("JS/TS import `{spec}` from `{from_file}` escapes the project directory")
+        })?;
+        for cand in js_resolution_candidates(&joined) {
+            if exists_fn(&cand) {
+                return Ok(Some(cand));
+            }
+        }
+        return Err(format!(
+            "cannot resolve JS/TS import `{spec}` from `{from_file}`"
+        ));
+    }
+
+    // Bare specifier: try `node_modules/<pkg>` when present in the project.
+    let (pkg_name, subpath) = split_npm_specifier(spec);
+    if pkg_name.is_empty() || pkg_name.contains("..") || pkg_name.contains('\\') {
+        return Err(format!(
+            "unsupported JS/TS module specifier `{spec}` imported from `{from_file}`"
+        ));
+    }
+    let pkg_dir = format!("node_modules/{pkg_name}");
+    if let Some(sub) = subpath {
+        let target = join_normalized_rel(&pkg_dir, &sub).ok_or_else(|| {
+            format!("JS/TS import `{spec}` from `{from_file}` escapes `node_modules`")
+        })?;
+        for cand in js_resolution_candidates(&target) {
+            if exists_fn(&cand) {
+                return Ok(Some(cand));
+            }
+        }
+    } else if let Some(pkg_json_str) = read_text_fn(&format!("{pkg_dir}/package.json"))
+        && let Ok(pkg_val) = serde_json::from_str::<serde_json::Value>(&pkg_json_str)
+    {
+        for entry in extract_pkg_json_entries(&pkg_val) {
+            if let Some(target) = join_normalized_rel(&pkg_dir, &entry) {
+                for cand in js_resolution_candidates(&target) {
+                    if exists_fn(&cand) {
+                        return Ok(Some(cand));
+                    }
+                }
+            }
+        }
+    }
+    for cand in js_resolution_candidates(&pkg_dir) {
+        if exists_fn(&cand) {
+            return Ok(Some(cand));
+        }
+    }
+    Err(format!(
+        "cannot resolve JS/TS package `{spec}` imported from `{from_file}` (install it under `node_modules/` or use a relative import)"
+    ))
+}
+
+/// Transitively discovers all JS/TS modules reachable from `entry_files` in `source`.
+pub fn discover_js_module_graph(
+    source: &dyn ProjectSource,
+    entry_files: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<String>, String> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = entry_files
+        .iter()
+        .map(|f| normalize_rel(f))
+        .filter(|f| is_js_or_ts_path(f))
+        .collect();
+
+    while let Some(file) = queue.pop_front() {
+        if !visited.insert(file.clone()) {
+            continue;
+        }
+        let Some(text) = source.read_text(&file) else {
+            continue;
+        };
+        for spec in extract_static_esm_specifiers(&text) {
+            let mut consulted_manifests = Vec::new();
+            let resolved = resolve_js_module_specifier(
+                &file,
+                &spec,
+                |p| source.exists(p),
+                |p| {
+                    let res = source.read_text(p);
+                    if res.is_some() {
+                        consulted_manifests.push(normalize_rel(p));
+                    }
+                    res
+                },
+            )?;
+            for m in consulted_manifests {
+                visited.insert(m);
+            }
+            if let Some(target) = resolved
+                && target != "@bebox/sdk"
+                && !visited.contains(&target)
+            {
+                queue.push_back(target);
+            }
+        }
+    }
+    Ok(visited)
+}
+
+fn join_normalized_rel(base_dir: &str, rel: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    if !base_dir.is_empty() && base_dir != "." {
+        for seg in base_dir.split('/') {
+            if !seg.is_empty() && seg != "." {
+                stack.push(seg);
+            }
+        }
+    }
+    let norm_rel = rel.replace('\\', "/");
+    for seg in norm_rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    Some(stack.join("/"))
+}
+
+fn js_resolution_candidates(path: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(10);
+    if is_js_or_ts_path(path) || path.ends_with(".json") {
+        out.push(path.to_string());
+        // TypeScript ESM convention: `import "./foo.js"` resolves to `foo.ts`.
+        if let Some(stem) = path.strip_suffix(".js") {
+            out.push(format!("{stem}.ts"));
+            out.push(format!("{stem}.mts"));
+        } else if let Some(stem) = path.strip_suffix(".mjs") {
+            out.push(format!("{stem}.mts"));
+            out.push(format!("{stem}.ts"));
+        }
+    } else {
+        for ext in [".ts", ".mts", ".js", ".mjs", ".json"] {
+            out.push(format!("{path}{ext}"));
+        }
+        for idx in ["/index.ts", "/index.mts", "/index.js", "/index.mjs"] {
+            out.push(format!("{path}{idx}"));
+        }
+    }
+    out
+}
+
+fn split_npm_specifier(spec: &str) -> (String, Option<String>) {
+    if spec.starts_with('@') {
+        let mut parts = spec.splitn(3, '/');
+        let scope = parts.next().unwrap_or("");
+        let pkg = parts.next().unwrap_or("");
+        let rest = parts.next().map(str::to_string);
+        if pkg.is_empty() {
+            (String::new(), None)
+        } else {
+            (format!("{scope}/{pkg}"), rest)
+        }
+    } else {
+        match spec.split_once('/') {
+            Some((pkg, rest)) => (pkg.to_string(), Some(rest.to_string())),
+            None => (spec.to_string(), None),
+        }
+    }
+}
+
+fn extract_pkg_json_entries(pkg: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(exp) = pkg.get("exports") {
+        match exp {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Object(map) => {
+                let root = map.get(".").unwrap_or(exp);
+                if let Some(s) = root.as_str() {
+                    out.push(s.to_string());
+                } else if let Some(rmap) = root.as_object() {
+                    for key in ["import", "default", "module", "require"] {
+                        if let Some(v) = rmap.get(key) {
+                            if let Some(s) = v.as_str() {
+                                out.push(s.to_string());
+                            } else if let Some(nested) = v.as_object() {
+                                for nk in ["default", "import"] {
+                                    if let Some(ns) = nested.get(nk).and_then(|x| x.as_str()) {
+                                        out.push(ns.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for key in ["module", "main"] {
+        if let Some(s) = pkg.get(key).and_then(|v| v.as_str()) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+/// Extracts static ESM `import ... from "..."`, `import "..."`, and `export ... from "..."`
+/// module specifiers while skipping comments, strings, template literals, and `import/export type`.
+pub fn extract_static_esm_specifiers(src: &str) -> Vec<String> {
+    #[derive(Debug)]
+    enum Tok {
+        Ident(String),
+        Str(String),
+        Punct(char),
+    }
+
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut toks = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        // Skip whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // String literal
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            let start = i;
+            let mut val = String::new();
+            while i < len && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    val.push(bytes[i + 1] as char);
+                    i += 2;
+                } else {
+                    val.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            let _ = start;
+            if i < len {
+                i += 1;
+            }
+            toks.push(Tok::Str(val));
+            continue;
+        }
+        // Template literal (skip contents)
+        if b == b'`' {
+            i += 1;
+            while i < len && bytes[i] != b'`' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len {
+                i += 1;
+            }
+            toks.push(Tok::Punct('`'));
+            continue;
+        }
+        // Identifier
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            toks.push(Tok::Ident(src[start..i].to_string()));
+            continue;
+        }
+        toks.push(Tok::Punct(b as char));
+        i += 1;
+    }
+
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        match &toks[idx] {
+            Tok::Punct('{') => {
+                depth += 1;
+                idx += 1;
+            }
+            Tok::Punct('}') => {
+                depth = (depth - 1).max(0);
+                idx += 1;
+            }
+            Tok::Ident(kw) if depth == 0 && (kw == "import" || kw == "export") => {
+                let is_import = kw == "import";
+                idx += 1;
+                // Skip `import.meta` or dynamic `import(...)`
+                if matches!(toks.get(idx), Some(Tok::Punct('.')) | Some(Tok::Punct('('))) {
+                    continue;
+                }
+                // Skip TypeScript `import type ...` / `export type ...`
+                if matches!(toks.get(idx), Some(Tok::Ident(t)) if t == "type")
+                    && !matches!(toks.get(idx + 1), Some(Tok::Ident(f)) if f == "from")
+                    && !matches!(toks.get(idx + 1), Some(Tok::Punct(',')))
+                {
+                    // Advance past this declaration (until semicolon or next top-level import/export)
+                    continue;
+                }
+                // Bare side-effect import: `import "./foo.ts"`
+                if is_import && let Some(Tok::Str(s)) = toks.get(idx) {
+                    out.push(s.clone());
+                    idx += 1;
+                    continue;
+                }
+                // Scan forward through `{ ... }` / `* as x` / default binding looking for `from "..."`
+                let mut sub_brace = 0i32;
+                let mut scan = idx;
+                while scan < toks.len() {
+                    match &toks[scan] {
+                        Tok::Punct('{') => sub_brace += 1,
+                        Tok::Punct('}') => {
+                            sub_brace -= 1;
+                            if sub_brace < 0 {
+                                break;
+                            }
+                        }
+                        Tok::Punct(';') if sub_brace == 0 => break,
+                        Tok::Ident(w) if sub_brace == 0 && w == "from" => {
+                            if let Some(Tok::Str(s)) = toks.get(scan + 1) {
+                                out.push(s.clone());
+                                idx = scan + 2;
+                            }
+                            break;
+                        }
+                        Tok::Ident(w)
+                            if sub_brace == 0
+                                && matches!(
+                                    w.as_str(),
+                                    "function"
+                                        | "async"
+                                        | "const"
+                                        | "let"
+                                        | "var"
+                                        | "class"
+                                        | "default"
+                                        | "interface"
+                                        | "enum"
+                                ) =>
+                        {
+                            // Normal `export function/const/...`, not a re-export
+                            break;
+                        }
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Filesystem-backed [`ProjectSource`] rooted at a project directory.
@@ -1499,7 +1926,26 @@ fn compile_project_inner(
     // silently treating them as literal strings.
     validate_bebox_native_env_usage(&table)?;
 
-    // 1. Extract `[app]`
+    // 1. Extract `[app]` and bebox-only `[server]` extensions (`durable_rate_limits`, `shutdown_timeout_secs`)
+    let mut durable_rate_limits = false;
+    let mut shutdown_timeout_secs = 15u64;
+    if let Some(TomlValue::Table(srv)) = table.get_mut("server") {
+        if let Some(v) = srv.remove("durable_rate_limits") {
+            durable_rate_limits = v.as_bool().ok_or_else(|| {
+                "invalid `[server].durable_rate_limits`: expected boolean".to_string()
+            })?;
+        }
+        if let Some(v) = srv.remove("shutdown_timeout_secs") {
+            let secs = v.as_integer().ok_or_else(|| {
+                "invalid `[server].shutdown_timeout_secs`: expected positive integer".to_string()
+            })?;
+            if secs < 1 {
+                return Err("`[server].shutdown_timeout_secs` must be >= 1".to_string());
+            }
+            shutdown_timeout_secs = secs as u64;
+        }
+    }
+
     let app: AppConfig = match table.remove("app") {
         Some(v) => v
             .try_into()
@@ -2419,6 +2865,8 @@ fn compile_project_inner(
         jobs,
         crons,
         workflows,
+        durable_rate_limits,
+        shutdown_timeout_secs,
         diagnostics: compiled.diagnostics,
     })
 }

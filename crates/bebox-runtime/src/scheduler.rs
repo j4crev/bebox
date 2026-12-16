@@ -2,19 +2,31 @@
 //! and `[[workflow]]`.
 //!
 //! Shared identically between:
-//! - Production `bebox serve` / `boxc` binaries (via [`spawn_background_scheduler`])
+//! - Production `bebox serve` / `boxc` binaries (via [`spawn_background_scheduler`] /
+//!   [`spawn_background_scheduler_with_shutdown`], executing claimed jobs, crons,
+//!   and workflows concurrently across bounded per-queue worker tasks)
 //! - Deterministic `bebox-sim` tests (via [`tick_scheduler_once`] & [`drain_scheduler_at_now`])
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bebox_abi::HandlerRequest;
-use bebox_core::{CronMisfire, CronSchedule};
+use bebox_core::config::{CronConfig, JobConfig};
+use bebox_core::{CronMisfire, CronSchedule, JobRow, WorkflowRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
 
-use crate::engine::{BackgroundOutcome, BeboxEngine, WorkflowSuspend, run_blocking_io};
+use crate::engine::{
+    BackgroundOutcome, BeboxEngine, CartridgeSlot, WorkflowSuspend, run_blocking_io,
+};
+
+const DEFAULT_CRON_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_WORKFLOW_TURN_TIMEOUT_MS: u64 = 30_000;
+const MAX_CONCURRENT_WORKFLOWS: usize = 16;
+const MAX_CONCURRENT_CRONS: usize = 16;
 
 /// Summary of work performed during one scheduler tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,31 +62,257 @@ impl SchedulerTickReport {
     }
 }
 
-/// Executes one deterministic scheduler pass on `engine`:
-/// 1. Raft leader guard (`SystemDb::is_leader()` — followers are no-ops so nothing double-fires).
-/// 2. Crash-recovery drain of `[sql]` `__bebox_outbox` into `SystemDb`.
-/// 3. Due `[[cron]]` evaluation (honoring `skip` vs `catch_up` misfire policy).
-/// 4. Claim & execute due (and lease-expired) `[[job]]` records on their pinned `CartridgeSlot`.
-/// 5. Claim & execute due `[[workflow]]` runs on their pinned `CartridgeSlot`.
-pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickReport, String> {
-    let mut report = SchedulerTickReport::default();
+struct DirectCronInvocation {
+    cron: CronConfig,
+    handler_raw: String,
+    scheduled_at_ms: u64,
+    now_ms: u64,
+    next_future: u64,
+    tick_payload: Value,
+}
 
-    // Ephemeral CoW branches are node-local, so every node (leader and followers)
-    // reaps its own expired branches to release `rodedb`/`dimedb` snapshot pins.
-    let _ = engine.reap_expired_branches();
-
-    // Leader-only execution prevents double-firing across multi-node Raft clusters.
-    if !engine.system_db.is_leader() {
-        return Ok(report);
+fn execute_cron_handler(
+    engine: &Arc<BeboxEngine>,
+    slot: &Arc<CartridgeSlot>,
+    inv: DirectCronInvocation,
+) {
+    let DirectCronInvocation {
+        cron,
+        handler_raw,
+        scheduled_at_ms,
+        now_ms,
+        next_future,
+        tick_payload,
+    } = inv;
+    let mut ctx_map = Map::new();
+    ctx_map.insert("cron".into(), Value::String(cron.name.clone()));
+    ctx_map.insert("scheduled_at_ms".into(), Value::from(scheduled_at_ms));
+    ctx_map.insert("fired_at_ms".into(), Value::from(now_ms));
+    let req = HandlerRequest {
+        request_id: format!("cron-{}-{}", cron.name, scheduled_at_ms),
+        method: "CRON".to_string(),
+        path: format!("/_bebox/crons/{}", cron.name),
+        params: Map::new(),
+        query: Map::new(),
+        headers: BTreeMap::new(),
+        body: tick_payload,
+        raw_body_base64: None,
+        auth: Value::Null,
+        context: ctx_map,
+    };
+    if let Err(e) = engine.invoke_background_handler(
+        slot,
+        &handler_raw,
+        &req,
+        None,
+        None,
+        Some(DEFAULT_CRON_TIMEOUT_MS),
+    ) {
+        tracing::warn!(cron = %cron.name, error = %e, "cron handler failed");
+        let _ = run_blocking_io(|| {
+            engine
+                .system_db
+                .advance_cron(&cron.name, now_ms, next_future, false, Some(e))
+        });
     }
+}
 
-    // 1. Drain any committed-but-unflushed `[sql]` transactional outbox rows.
-    report.outbox_drained = engine.drain_sql_outbox().unwrap_or(0);
+enum JobExecResult {
+    Completed,
+    Failed,
+}
 
-    let slot = engine.active_slot();
-    let now_ms = engine.clock.now_ms();
+fn execute_claimed_job(
+    engine: &Arc<BeboxEngine>,
+    fallback_jcfg: &JobConfig,
+    job: JobRow,
+) -> JobExecResult {
+    let exec_slot = engine.slot_for_version(job.cartridge_version);
+    let exec_jcfg = exec_slot
+        .compiled
+        .jobs
+        .iter()
+        .find(|j| j.name == job.queue)
+        .unwrap_or(fallback_jcfg);
+    let payload_val = serde_json::from_slice::<Value>(&job.payload).unwrap_or(Value::Null);
+    let mut ctx_map = Map::new();
+    ctx_map.insert("job_id".into(), Value::String(job.id.clone()));
+    ctx_map.insert("queue".into(), Value::String(job.queue.clone()));
+    ctx_map.insert("attempts".into(), Value::from(job.attempts));
+    ctx_map.insert("max_retries".into(), Value::from(job.max_retries));
 
-    // 2. Evaluate `[[cron]]` schedules.
+    let req = HandlerRequest {
+        request_id: job.id.clone(),
+        method: "JOB".to_string(),
+        path: format!("/_bebox/jobs/{}", job.queue),
+        params: Map::new(),
+        query: Map::new(),
+        headers: BTreeMap::new(),
+        body: payload_val,
+        raw_body_base64: None,
+        auth: Value::Null,
+        context: ctx_map,
+    };
+
+    let outcome = engine.invoke_background_handler(
+        &exec_slot,
+        &exec_jcfg.handler,
+        &req,
+        Some(format!("job:{}", job.id)),
+        None,
+        Some(exec_jcfg.timeout_ms.max(1_000)),
+    );
+    let done_now = engine.clock.now_ms();
+    match outcome {
+        Ok(BackgroundOutcome::Completed(resp)) if resp.status < 400 => {
+            let result_val = resp
+                .json
+                .unwrap_or_else(|| resp.text.map(Value::String).unwrap_or(Value::Null));
+            let _ = run_blocking_io(|| {
+                engine
+                    .system_db
+                    .complete_job(&job.id, done_now, &result_val)
+            });
+            JobExecResult::Completed
+        }
+        Ok(BackgroundOutcome::Completed(resp)) => {
+            let err_msg = resp
+                .text
+                .or_else(|| resp.json.map(|v| v.to_string()))
+                .unwrap_or_else(|| format!("job returned HTTP status {}", resp.status));
+            let _ = run_blocking_io(|| engine.system_db.fail_job(&job.id, done_now, err_msg));
+            JobExecResult::Failed
+        }
+        Ok(BackgroundOutcome::Suspended(_)) => {
+            let _ = run_blocking_io(|| {
+                engine.system_db.fail_job(
+                    &job.id,
+                    done_now,
+                    "workflow suspension primitives cannot be called inside [[job]]",
+                )
+            });
+            JobExecResult::Failed
+        }
+        Err(err) => {
+            let _ = run_blocking_io(|| engine.system_db.fail_job(&job.id, done_now, err));
+            JobExecResult::Failed
+        }
+    }
+}
+
+enum WorkflowExecResult {
+    Completed,
+    Suspended,
+    Failed,
+}
+
+fn execute_claimed_workflow(engine: &Arc<BeboxEngine>, wf: WorkflowRow) -> WorkflowExecResult {
+    let exec_slot = engine.slot_for_version(wf.cartridge_version);
+    let Some(wcfg) = exec_slot
+        .compiled
+        .workflows
+        .iter()
+        .find(|w| w.name == wf.name)
+        .cloned()
+    else {
+        let done_now = engine.clock.now_ms();
+        let _ = run_blocking_io(|| {
+            engine.system_db.fail_workflow(
+                &wf.id,
+                done_now,
+                format!(
+                    "workflow `{}` not found in cartridge v{}",
+                    wf.name, exec_slot.version
+                ),
+            )
+        });
+        return WorkflowExecResult::Failed;
+    };
+
+    let input_val = serde_json::from_slice::<Value>(&wf.input).unwrap_or(Value::Null);
+    let mut ctx_map = Map::new();
+    ctx_map.insert("workflow_id".into(), Value::String(wf.id.clone()));
+    ctx_map.insert("workflow_name".into(), Value::String(wf.name.clone()));
+    ctx_map.insert(
+        "cartridge_version".into(),
+        Value::from(wf.cartridge_version),
+    );
+    ctx_map.insert("attempts".into(), Value::from(wf.attempts));
+
+    let req = HandlerRequest {
+        request_id: wf.id.clone(),
+        method: "WORKFLOW".to_string(),
+        path: format!("/_bebox/workflows/{}", wf.name),
+        params: Map::new(),
+        query: Map::new(),
+        headers: BTreeMap::new(),
+        body: input_val,
+        raw_body_base64: None,
+        auth: Value::Null,
+        context: ctx_map,
+    };
+
+    let outcome = engine.invoke_background_handler(
+        &exec_slot,
+        &wcfg.handler,
+        &req,
+        Some(format!("wf:{}", wf.id)),
+        Some(wf.id.clone()),
+        Some(DEFAULT_WORKFLOW_TURN_TIMEOUT_MS),
+    );
+    let done_now = engine.clock.now_ms();
+    match outcome {
+        Ok(BackgroundOutcome::Suspended(WorkflowSuspend::Sleep { wake_at_ms })) => {
+            let _ = run_blocking_io(|| {
+                engine
+                    .system_db
+                    .suspend_workflow_sleep(&wf.id, done_now, wake_at_ms)
+            });
+            WorkflowExecResult::Suspended
+        }
+        Ok(BackgroundOutcome::Suspended(WorkflowSuspend::WaitEvent { event, deadline_ms })) => {
+            let _ = run_blocking_io(|| {
+                engine
+                    .system_db
+                    .suspend_workflow_wait_event(&wf.id, done_now, &event, deadline_ms)
+            });
+            WorkflowExecResult::Suspended
+        }
+        Ok(BackgroundOutcome::Completed(resp)) if resp.status < 400 => {
+            let out_val = resp
+                .json
+                .unwrap_or_else(|| resp.text.map(Value::String).unwrap_or(Value::Null));
+            let _ = run_blocking_io(|| {
+                engine
+                    .system_db
+                    .complete_workflow(&wf.id, done_now, &out_val)
+            });
+            WorkflowExecResult::Completed
+        }
+        Ok(BackgroundOutcome::Completed(resp)) => {
+            let err_msg = resp
+                .text
+                .or_else(|| resp.json.map(|v| v.to_string()))
+                .unwrap_or_else(|| format!("workflow returned status {}", resp.status));
+            let _ = run_blocking_io(|| engine.system_db.fail_workflow(&wf.id, done_now, err_msg));
+            WorkflowExecResult::Failed
+        }
+        Err(err) => {
+            let _ = run_blocking_io(|| engine.system_db.fail_workflow(&wf.id, done_now, err));
+            WorkflowExecResult::Failed
+        }
+    }
+}
+
+/// Evaluates due `[[cron]]` schedules synchronously for enqueueing jobs/workflows,
+/// returning any direct cron handlers that need execution.
+fn evaluate_due_crons(
+    engine: &Arc<BeboxEngine>,
+    slot: &Arc<CartridgeSlot>,
+    now_ms: u64,
+) -> (usize, Vec<DirectCronInvocation>) {
+    let mut fired = 0usize;
+    let mut direct_handlers = Vec::new();
     for cron in &slot.compiled.crons {
         if !cron.enabled {
             continue;
@@ -85,7 +323,6 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
         let existing = engine.system_db.get_cron_state(&cron.name);
         match existing {
             None => {
-                // First sight of this cron: anchor its next run strictly after `now_ms`.
                 if let Some(next_ms) = sched.next_after(now_ms) {
                     let _ = run_blocking_io(|| {
                         engine
@@ -108,7 +345,6 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
                     continue;
                 }
 
-                // Atomically claim this cron firing before running target so failover cannot duplicate it.
                 let claimed = run_blocking_io(|| {
                     engine
                         .system_db
@@ -118,7 +354,7 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
                 if !claimed {
                     continue;
                 }
-                report.crons_fired += 1;
+                fired += 1;
 
                 let tick_payload = json!({
                     "cron": cron.name,
@@ -129,7 +365,7 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
                 if let Some(ref job_queue) = cron.job {
                     let dedupe = format!("cron:{}:{}", cron.name, state.next_run_ms);
                     if let Err(e) = engine.enqueue_job_for_slot(
-                        &slot,
+                        slot,
                         job_queue,
                         &tick_payload,
                         0,
@@ -140,44 +376,58 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
                 } else if let Some(ref wf_name) = cron.workflow {
                     let run_id = format!("cron_{}_{}", cron.name, state.next_run_ms);
                     if let Err(e) =
-                        engine.start_workflow_for_slot(&slot, wf_name, &tick_payload, Some(&run_id))
+                        engine.start_workflow_for_slot(slot, wf_name, &tick_payload, Some(&run_id))
                     {
                         tracing::warn!(cron = %cron.name, workflow = %wf_name, error = %e, "cron failed to start workflow");
                     }
                 } else if let Some(ref handler_raw) = cron.handler {
-                    let mut ctx_map = Map::new();
-                    ctx_map.insert("cron".into(), Value::String(cron.name.clone()));
-                    ctx_map.insert("scheduled_at_ms".into(), Value::from(state.next_run_ms));
-                    ctx_map.insert("fired_at_ms".into(), Value::from(now_ms));
-                    let req = HandlerRequest {
-                        request_id: format!("cron-{}-{}", cron.name, state.next_run_ms),
-                        method: "CRON".to_string(),
-                        path: format!("/_bebox/crons/{}", cron.name),
-                        params: Map::new(),
-                        query: Map::new(),
-                        headers: BTreeMap::new(),
-                        body: tick_payload,
-                        auth: Value::Null,
-                        context: ctx_map,
-                    };
-                    if let Err(e) =
-                        engine.invoke_background_handler(&slot, handler_raw, &req, None, None)
-                    {
-                        tracing::warn!(cron = %cron.name, error = %e, "cron handler failed");
-                        let _ = run_blocking_io(|| {
-                            engine.system_db.advance_cron(
-                                &cron.name,
-                                now_ms,
-                                next_future,
-                                false,
-                                Some(e),
-                            )
-                        });
-                    }
+                    direct_handlers.push(DirectCronInvocation {
+                        cron: cron.clone(),
+                        handler_raw: handler_raw.clone(),
+                        scheduled_at_ms: state.next_run_ms,
+                        now_ms,
+                        next_future,
+                        tick_payload,
+                    });
                 }
             }
             Some(_) => {}
         }
+    }
+    (fired, direct_handlers)
+}
+
+/// Executes one deterministic scheduler pass on `engine`:
+/// 1. Unified Raft leader guard (`BeboxEngine::is_cluster_leader()` — followers and
+///    split-leader nodes are no-ops so nothing double-fires or hits `NotLeader`).
+/// 2. Crash-recovery drain of `[sql]` `__bebox_outbox` into `SystemDb`.
+/// 3. Due `[[cron]]` evaluation (honoring `skip` vs `catch_up` misfire policy).
+/// 4. Claim & execute due (and lease-expired) `[[job]]` records on their pinned `CartridgeSlot`.
+/// 5. Claim & execute due `[[workflow]]` runs on their pinned `CartridgeSlot`.
+pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickReport, String> {
+    let mut report = SchedulerTickReport::default();
+
+    // Ephemeral CoW branches are node-local, so every node (leader and followers)
+    // reaps its own expired branches to release `rodedb`/`dimedb` snapshot pins.
+    let _ = engine.reap_expired_branches();
+
+    // Unified leader-only execution prevents double-firing AND split-leader `NotLeader`
+    // failures when `[state]`/`[sql]` Raft leadership is still converging onto `SystemDb`'s leader.
+    if !engine.is_cluster_leader() {
+        return Ok(report);
+    }
+
+    // 1. Drain any committed-but-unflushed `[sql]` transactional outbox rows.
+    report.outbox_drained = engine.drain_sql_outbox().unwrap_or(0);
+
+    let slot = engine.active_slot();
+    let now_ms = engine.clock.now_ms();
+
+    // 2. Evaluate `[[cron]]` schedules.
+    let (crons_fired, direct_crons) = evaluate_due_crons(engine, &slot, now_ms);
+    report.crons_fired = crons_fired;
+    for inv in direct_crons {
+        execute_cron_handler(engine, &slot, inv);
     }
 
     // 3. Claim & execute due `[[job]]` entries.
@@ -190,179 +440,26 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
                 .claim_due_jobs(&jcfg.name, now_ms, lease_ms, concurrency, concurrency)
         })?;
         for job in claimed {
-            let exec_slot = engine.slot_for_version(job.cartridge_version);
-            let exec_jcfg = exec_slot
-                .compiled
-                .jobs
-                .iter()
-                .find(|j| j.name == job.queue)
-                .unwrap_or(jcfg);
-            let payload_val = serde_json::from_slice::<Value>(&job.payload).unwrap_or(Value::Null);
-            let mut ctx_map = Map::new();
-            ctx_map.insert("job_id".into(), Value::String(job.id.clone()));
-            ctx_map.insert("queue".into(), Value::String(job.queue.clone()));
-            ctx_map.insert("attempts".into(), Value::from(job.attempts));
-            ctx_map.insert("max_retries".into(), Value::from(job.max_retries));
-
-            let req = HandlerRequest {
-                request_id: job.id.clone(),
-                method: "JOB".to_string(),
-                path: format!("/_bebox/jobs/{}", job.queue),
-                params: Map::new(),
-                query: Map::new(),
-                headers: BTreeMap::new(),
-                body: payload_val,
-                auth: Value::Null,
-                context: ctx_map,
-            };
-
-            let outcome = engine.invoke_background_handler(
-                &exec_slot,
-                &exec_jcfg.handler,
-                &req,
-                Some(format!("job:{}", job.id)),
-                None,
-            );
-            let done_now = engine.clock.now_ms();
-            match outcome {
-                Ok(BackgroundOutcome::Completed(resp)) if resp.status < 400 => {
-                    let result_val = resp
-                        .json
-                        .unwrap_or_else(|| resp.text.map(Value::String).unwrap_or(Value::Null));
-                    let _ = run_blocking_io(|| {
-                        engine
-                            .system_db
-                            .complete_job(&job.id, done_now, &result_val)
-                    });
-                    report.jobs_completed += 1;
-                }
-                Ok(BackgroundOutcome::Completed(resp)) => {
-                    let err_msg = resp
-                        .text
-                        .or_else(|| resp.json.map(|v| v.to_string()))
-                        .unwrap_or_else(|| format!("job returned HTTP status {}", resp.status));
-                    let _ =
-                        run_blocking_io(|| engine.system_db.fail_job(&job.id, done_now, err_msg));
-                    report.jobs_failed += 1;
-                }
-                Ok(BackgroundOutcome::Suspended(_)) => {
-                    let _ = run_blocking_io(|| {
-                        engine.system_db.fail_job(
-                            &job.id,
-                            done_now,
-                            "workflow suspension primitives cannot be called inside [[job]]",
-                        )
-                    });
-                    report.jobs_failed += 1;
-                }
-                Err(err) => {
-                    let _ = run_blocking_io(|| engine.system_db.fail_job(&job.id, done_now, err));
-                    report.jobs_failed += 1;
-                }
+            match execute_claimed_job(engine, jcfg, job) {
+                JobExecResult::Completed => report.jobs_completed += 1,
+                JobExecResult::Failed => report.jobs_failed += 1,
             }
         }
     }
 
     // 4. Claim & execute due `[[workflow]]` runs (version-pinned to their starting Cartridge!).
-    let claimed_wfs = run_blocking_io(|| engine.system_db.claim_due_workflows(now_ms, 30_000, 16))?;
+    let claimed_wfs = run_blocking_io(|| {
+        engine.system_db.claim_due_workflows(
+            now_ms,
+            DEFAULT_WORKFLOW_TURN_TIMEOUT_MS,
+            MAX_CONCURRENT_WORKFLOWS as u32,
+        )
+    })?;
     for wf in claimed_wfs {
-        let exec_slot = engine.slot_for_version(wf.cartridge_version);
-        let Some(wcfg) = exec_slot
-            .compiled
-            .workflows
-            .iter()
-            .find(|w| w.name == wf.name)
-            .cloned()
-        else {
-            let done_now = engine.clock.now_ms();
-            let _ = run_blocking_io(|| {
-                engine.system_db.fail_workflow(
-                    &wf.id,
-                    done_now,
-                    format!(
-                        "workflow `{}` not found in cartridge v{}",
-                        wf.name, exec_slot.version
-                    ),
-                )
-            });
-            report.workflows_failed += 1;
-            continue;
-        };
-
-        let input_val = serde_json::from_slice::<Value>(&wf.input).unwrap_or(Value::Null);
-        let mut ctx_map = Map::new();
-        ctx_map.insert("workflow_id".into(), Value::String(wf.id.clone()));
-        ctx_map.insert("workflow_name".into(), Value::String(wf.name.clone()));
-        ctx_map.insert(
-            "cartridge_version".into(),
-            Value::from(wf.cartridge_version),
-        );
-        ctx_map.insert("attempts".into(), Value::from(wf.attempts));
-
-        let req = HandlerRequest {
-            request_id: wf.id.clone(),
-            method: "WORKFLOW".to_string(),
-            path: format!("/_bebox/workflows/{}", wf.name),
-            params: Map::new(),
-            query: Map::new(),
-            headers: BTreeMap::new(),
-            body: input_val,
-            auth: Value::Null,
-            context: ctx_map,
-        };
-
-        let outcome = engine.invoke_background_handler(
-            &exec_slot,
-            &wcfg.handler,
-            &req,
-            Some(format!("wf:{}", wf.id)),
-            Some(wf.id.clone()),
-        );
-        let done_now = engine.clock.now_ms();
-        match outcome {
-            Ok(BackgroundOutcome::Suspended(WorkflowSuspend::Sleep { wake_at_ms })) => {
-                let _ = run_blocking_io(|| {
-                    engine
-                        .system_db
-                        .suspend_workflow_sleep(&wf.id, done_now, wake_at_ms)
-                });
-                report.workflows_suspended += 1;
-            }
-            Ok(BackgroundOutcome::Suspended(WorkflowSuspend::WaitEvent { event, deadline_ms })) => {
-                let _ = run_blocking_io(|| {
-                    engine.system_db.suspend_workflow_wait_event(
-                        &wf.id,
-                        done_now,
-                        &event,
-                        deadline_ms,
-                    )
-                });
-                report.workflows_suspended += 1;
-            }
-            Ok(BackgroundOutcome::Completed(resp)) if resp.status < 400 => {
-                let out_val = resp
-                    .json
-                    .unwrap_or_else(|| resp.text.map(Value::String).unwrap_or(Value::Null));
-                let _ = run_blocking_io(|| {
-                    engine
-                        .system_db
-                        .complete_workflow(&wf.id, done_now, &out_val)
-                });
-                report.workflows_completed += 1;
-            }
-            Ok(BackgroundOutcome::Completed(resp)) => {
-                let err_msg = resp
-                    .text
-                    .or_else(|| resp.json.map(|v| v.to_string()))
-                    .unwrap_or_else(|| format!("workflow returned status {}", resp.status));
-                let _ =
-                    run_blocking_io(|| engine.system_db.fail_workflow(&wf.id, done_now, err_msg));
-                report.workflows_failed += 1;
-            }
-            Err(err) => {
-                let _ = run_blocking_io(|| engine.system_db.fail_workflow(&wf.id, done_now, err));
-                report.workflows_failed += 1;
-            }
+        match execute_claimed_workflow(engine, wf) {
+            WorkflowExecResult::Completed => report.workflows_completed += 1,
+            WorkflowExecResult::Suspended => report.workflows_suspended += 1,
+            WorkflowExecResult::Failed => report.workflows_failed += 1,
         }
     }
 
@@ -389,23 +486,187 @@ pub fn drain_scheduler_at_now(
 
 /// Spawns the production background Tokio scheduler loop for `bebox serve` / `boxc`.
 ///
-/// Ticks every `poll_interval` (default 50ms) and only executes when this node is the
-/// `SystemDb` Raft leader (always true in single-node mode).
+/// Ticks every `poll_interval` (default 50ms), respects per-queue concurrency semaphores,
+/// and dispatches claimed jobs, crons, and workflows concurrently across bounded worker
+/// tasks so slow handlers never block other queues, crons, workflows, or branch reaping.
 pub fn spawn_background_scheduler(
     engine: Arc<BeboxEngine>,
     poll_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let (_tx, rx) = watch::channel(false);
+    spawn_background_scheduler_with_shutdown(engine, poll_interval, rx)
+}
+
+/// Spawns the concurrent production background scheduler with graceful shutdown support.
+///
+/// When `shutdown` transitions to `true`, the scheduler stops claiming new work and
+/// awaits completion of all currently executing jobs, crons, and workflow turns.
+pub fn spawn_background_scheduler_with_shutdown(
+    engine: Arc<BeboxEngine>,
+    poll_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let interval = poll_interval.max(Duration::from_millis(10));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        // Per-queue concurrency semaphores (`(configured_concurrency, Semaphore)`).
+        let mut queue_sems: HashMap<String, (usize, Arc<Semaphore>)> = HashMap::new();
+        let wf_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOWS));
+        let cron_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CRONS));
+        let mut inflight: JoinSet<()> = JoinSet::new();
+
         loop {
-            ticker.tick().await;
-            let eng = Arc::clone(&engine);
-            let res = tokio::task::spawn_blocking(move || tick_scheduler_once(&eng)).await;
-            if let Ok(Err(e)) = res {
-                tracing::warn!(error = %e, "background scheduler tick failed");
+            // Reap finished background worker tasks without blocking.
+            while inflight.try_join_next().is_some() {}
+
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = ticker.tick() => {}
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+            if *shutdown.borrow() {
+                break;
+            }
+
+            // Always reap expired local CoW branches (fast, non-blocking).
+            let _ = engine.reap_expired_branches();
+
+            if !engine.is_cluster_leader() {
+                continue;
+            }
+
+            // Claim phase runs briefly on blocking threadpool; handlers execute concurrently below!
+            let slot = engine.active_slot();
+            let now_ms = engine.clock.now_ms();
+
+            // Refresh per-queue semaphores if a Cartridge hot-swap changed job concurrency.
+            for jcfg in &slot.compiled.jobs {
+                let target = jcfg.concurrency.max(1);
+                let replace = queue_sems
+                    .get(&jcfg.name)
+                    .is_none_or(|(prev, _)| *prev != target);
+                if replace {
+                    queue_sems.insert(
+                        jcfg.name.clone(),
+                        (target, Arc::new(Semaphore::new(target))),
+                    );
+                }
+            }
+
+            let mut queue_budgets: Vec<(JobConfig, usize)> = Vec::new();
+            for jcfg in &slot.compiled.jobs {
+                if let Some((_, sem)) = queue_sems.get(&jcfg.name) {
+                    let avail = sem.available_permits();
+                    if avail > 0 {
+                        queue_budgets.push((jcfg.clone(), avail));
+                    }
+                }
+            }
+            let wf_avail = wf_sem.available_permits();
+
+            let eng_claim = Arc::clone(&engine);
+            let slot_claim = Arc::clone(&slot);
+            let claim_res = tokio::task::spawn_blocking(move || {
+                let _ = eng_claim.drain_sql_outbox();
+                let (_, direct_crons) = evaluate_due_crons(&eng_claim, &slot_claim, now_ms);
+
+                let mut claimed_jobs: Vec<(JobConfig, JobRow)> = Vec::new();
+                for (jcfg, avail) in queue_budgets {
+                    let concurrency = jcfg.concurrency.max(1) as u32;
+                    let lease_ms = jcfg.timeout_ms.max(1_000);
+                    let limit = (avail as u32).min(concurrency);
+                    match eng_claim
+                        .system_db
+                        .claim_due_jobs(&jcfg.name, now_ms, lease_ms, limit, concurrency)
+                    {
+                        Ok(jobs) => {
+                            for j in jobs {
+                                claimed_jobs.push((jcfg.clone(), j));
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(queue = %jcfg.name, error = %e, "scheduler claim_due_jobs failed");
+                        }
+                    }
+                }
+
+                let claimed_wfs = if wf_avail > 0 {
+                    match eng_claim.system_db.claim_due_workflows(
+                        now_ms,
+                        DEFAULT_WORKFLOW_TURN_TIMEOUT_MS,
+                        (wf_avail as u32).min(MAX_CONCURRENT_WORKFLOWS as u32),
+                    ) {
+                        Ok(wfs) => wfs,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "scheduler claim_due_workflows failed");
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                (direct_crons, claimed_jobs, claimed_wfs)
+            })
+            .await;
+
+            let Ok((direct_crons, claimed_jobs, claimed_wfs)) = claim_res else {
+                continue;
+            };
+
+            // Dispatch direct cron handlers concurrently.
+            for inv in direct_crons {
+                if let Ok(permit) = Arc::clone(&cron_sem).try_acquire_owned() {
+                    let eng = Arc::clone(&engine);
+                    let sl = Arc::clone(&slot);
+                    inflight.spawn(async move {
+                        let _permit = permit;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            execute_cron_handler(&eng, &sl, inv);
+                        })
+                        .await;
+                    });
+                }
+            }
+
+            // Dispatch claimed jobs concurrently with strict per-queue concurrency permits!
+            for (jcfg, job) in claimed_jobs {
+                let permit = queue_sems
+                    .get(&jcfg.name)
+                    .and_then(|(_, sem)| Arc::clone(sem).try_acquire_owned().ok());
+                let eng = Arc::clone(&engine);
+                inflight.spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = execute_claimed_job(&eng, &jcfg, job);
+                    })
+                    .await;
+                });
+            }
+
+            // Dispatch claimed workflow turns concurrently!
+            for wf in claimed_wfs {
+                let permit = Arc::clone(&wf_sem).try_acquire_owned().ok();
+                let eng = Arc::clone(&engine);
+                inflight.spawn(async move {
+                    let _permit = permit;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = execute_claimed_workflow(&eng, wf);
+                    })
+                    .await;
+                });
             }
         }
+
+        // Graceful shutdown: drain all in-flight worker tasks before returning.
+        while inflight.join_next().await.is_some() {}
     })
 }

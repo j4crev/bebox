@@ -222,6 +222,8 @@ async fn pku_hardware_vault_locks_unlocks_trampoline_and_restores_on_panic() {
                     path: "/events/native-ping".into(),
                     headers: BTreeMap::new(),
                     body: Some(json!({ "from": "tier2-native" })),
+                    body_text: None,
+                    body_base64: None,
                 })
                 .expect("outbound fetch via PKU trampoline");
             let locked_after = pku.is_domain_locked_now();

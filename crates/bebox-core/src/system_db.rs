@@ -43,6 +43,123 @@ pub struct StoredHttpRow {
 
 const MAX_SYSTEM_ROWS: usize = 16_384;
 
+/// Maximum number of terminal (`Done` / `Dead` / `Cancelled`) jobs retained in
+/// `SystemDb` before oldest terminal records (and their `job_dedupe` entries) are
+/// deterministically pruned on terminal transitions.
+pub const MAX_TERMINAL_JOBS: usize = 4_096;
+
+/// Maximum number of terminal (`Completed` / `Failed` / `Cancelled`) workflows
+/// retained in `SystemDb` before oldest terminal records (and their orphaned
+/// `workflow_events` / `journal` entries) are deterministically pruned.
+pub const MAX_TERMINAL_WORKFLOWS: usize = 4_096;
+
+fn is_terminal_job(status: JobStatus) -> bool {
+    matches!(
+        status,
+        JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
+    )
+}
+
+fn is_terminal_workflow(status: WorkflowStatus) -> bool {
+    matches!(
+        status,
+        WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+    )
+}
+
+/// Computes `SystemWrite` deletes to keep terminal jobs bounded at `max_keep`
+/// (counting the job `newly_terminal_id` that is transitioning to a terminal state
+/// in the current command).
+fn append_terminal_job_prunes(
+    state: &SystemState,
+    newly_terminal_id: &str,
+    max_keep: usize,
+    writes: &mut Vec<SystemWrite>,
+) {
+    struct TerminalJob<'a> {
+        updated_at_ms: u64,
+        id: &'a str,
+        dedupe: Option<(&'a str, &'a str)>,
+    }
+    let mut terminal: Vec<TerminalJob<'_>> = state
+        .jobs
+        .iter()
+        .filter(|(k, j)| k.as_str() != newly_terminal_id && is_terminal_job(j.status))
+        .map(|(k, j)| TerminalJob {
+            updated_at_ms: j.updated_at_ms,
+            id: k.as_str(),
+            dedupe: j.dedupe_key.as_deref().map(|dk| (j.queue.as_str(), dk)),
+        })
+        .collect();
+    // Plus 1 for `newly_terminal_id` being written right now.
+    let total = terminal.len().saturating_add(1);
+    if total <= max_keep {
+        return;
+    }
+    let to_evict = total - max_keep;
+    terminal.sort_by(|a, b| {
+        a.updated_at_ms
+            .cmp(&b.updated_at_ms)
+            .then_with(|| a.id.cmp(b.id))
+    });
+    for evict in terminal.into_iter().take(to_evict) {
+        writes.push(SystemWrite::Jobs(Row::Delete(evict.id.to_string())));
+        if let Some((q, dk)) = evict.dedupe {
+            let dkey = encode_composite_key(&[q, dk]);
+            if state
+                .job_dedupe
+                .get(&dkey)
+                .is_some_and(|mapped| mapped.as_str() == evict.id)
+            {
+                writes.push(SystemWrite::JobDedupe(Row::Delete(dkey)));
+            }
+        }
+    }
+}
+
+/// Computes `SystemWrite` deletes to keep terminal workflows bounded at `max_keep`,
+/// cleaning up any orphaned `workflow_events` or workflow `journal` keys.
+fn append_terminal_workflow_prunes(
+    state: &SystemState,
+    newly_terminal_id: &str,
+    max_keep: usize,
+    writes: &mut Vec<SystemWrite>,
+) {
+    let mut terminal: Vec<(u64, &str)> = state
+        .workflows
+        .iter()
+        .filter(|(k, w)| k.as_str() != newly_terminal_id && is_terminal_workflow(w.status))
+        .map(|(k, w)| (w.updated_at_ms, k.as_str()))
+        .collect();
+    let total = terminal.len().saturating_add(1);
+    if total <= max_keep {
+        return;
+    }
+    let to_evict = total - max_keep;
+    terminal.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    let evict_ids: BTreeSet<&str> = terminal
+        .into_iter()
+        .take(to_evict)
+        .map(|(_, id)| id)
+        .collect();
+    for evict_id in &evict_ids {
+        writes.push(SystemWrite::Workflows(Row::Delete((*evict_id).to_string())));
+        let ev_prefix = encode_composite_key(&[evict_id]);
+        for (ek, _) in state.workflow_events.iter() {
+            if ek.starts_with(&ev_prefix) {
+                writes.push(SystemWrite::WorkflowEvents(Row::Delete(ek.clone())));
+            }
+        }
+        let j_scope = format!("wf:{evict_id}");
+        let j_prefix = encode_composite_key(&[&j_scope]);
+        for (jk, _) in state.journal.iter() {
+            if jk.starts_with(&j_prefix) {
+                writes.push(SystemWrite::Journal(Row::Delete(jk.clone())));
+            }
+        }
+    }
+}
+
 /// Default `dimedb` retry window for `SystemDb` (5 minutes).
 ///
 /// `SystemDb` stamps every internal command with a fresh UUIDv7-layout timestamped
@@ -825,10 +942,9 @@ impl Program for SystemProgram {
                 updated.last_error = None;
                 updated.result = Some(result.clone());
                 updated.updated_at_ms = *now_ms;
-                Verdict::Accept(
-                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
-                    SystemReply::Bool(true),
-                )
+                let mut writes = vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))];
+                append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::FailJob { id, now_ms, error } => {
                 let Some(existing) = state.jobs.get(id) else {
@@ -842,7 +958,7 @@ impl Program for SystemProgram {
                 updated.last_error = Some(error.clone());
                 updated.updated_at_ms = *now_ms;
                 // `max_retries` is retries AFTER the initial attempt (total attempts = 1 + max_retries).
-                if updated.attempts <= updated.max_retries {
+                let became_dead = if updated.attempts <= updated.max_retries {
                     let delay = compute_backoff_ms(
                         updated.backoff_ms,
                         updated.max_backoff_ms,
@@ -850,13 +966,16 @@ impl Program for SystemProgram {
                     );
                     updated.status = JobStatus::Pending;
                     updated.run_at_ms = now_ms.saturating_add(delay);
+                    false
                 } else {
                     updated.status = JobStatus::Dead;
+                    true
+                };
+                let mut writes = vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))];
+                if became_dead {
+                    append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
                 }
-                Verdict::Accept(
-                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
-                    SystemReply::Bool(true),
-                )
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::CancelJob { id, now_ms } => {
                 let Some(existing) = state.jobs.get(id) else {
@@ -869,10 +988,9 @@ impl Program for SystemProgram {
                 updated.status = JobStatus::Cancelled;
                 updated.lease_until_ms = 0;
                 updated.updated_at_ms = *now_ms;
-                Verdict::Accept(
-                    vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))],
-                    SystemReply::Bool(true),
-                )
+                let mut writes = vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))];
+                append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::RetryDeadJob { id, now_ms } => {
                 let Some(existing) = state.jobs.get(id) else {
@@ -1075,13 +1193,12 @@ impl Program for SystemProgram {
                 updated.lease_until_ms = 0;
                 updated.last_error = None;
                 updated.updated_at_ms = *now_ms;
-                Verdict::Accept(
-                    vec![
-                        meta_write,
-                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
-                    ],
-                    SystemReply::Bool(true),
-                )
+                let mut writes = vec![
+                    meta_write,
+                    SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                ];
+                append_terminal_workflow_prunes(state, id, MAX_TERMINAL_WORKFLOWS, &mut writes);
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::FailWorkflow { id, now_ms, error } => {
                 let Some(existing) = state.workflows.get(id) else {
@@ -1095,7 +1212,7 @@ impl Program for SystemProgram {
                 updated.lease_until_ms = 0;
                 updated.last_error = Some(error.clone());
                 updated.updated_at_ms = *now_ms;
-                if updated.attempts <= updated.max_retries {
+                let became_failed = if updated.attempts <= updated.max_retries {
                     let delay = compute_backoff_ms(
                         updated.backoff_ms,
                         updated.max_backoff_ms,
@@ -1103,16 +1220,19 @@ impl Program for SystemProgram {
                     );
                     updated.status = WorkflowStatus::Running;
                     updated.wake_at_ms = now_ms.saturating_add(delay);
+                    false
                 } else {
                     updated.status = WorkflowStatus::Failed;
+                    true
+                };
+                let mut writes = vec![
+                    meta_write,
+                    SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                ];
+                if became_failed {
+                    append_terminal_workflow_prunes(state, id, MAX_TERMINAL_WORKFLOWS, &mut writes);
                 }
-                Verdict::Accept(
-                    vec![
-                        meta_write,
-                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
-                    ],
-                    SystemReply::Bool(true),
-                )
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::SignalWorkflow {
                 id,
@@ -1170,13 +1290,12 @@ impl Program for SystemProgram {
                 updated.waiting_event = None;
                 updated.lease_until_ms = 0;
                 updated.updated_at_ms = *now_ms;
-                Verdict::Accept(
-                    vec![
-                        meta_write,
-                        SystemWrite::Workflows(Row::Put(id.clone(), updated)),
-                    ],
-                    SystemReply::Bool(true),
-                )
+                let mut writes = vec![
+                    meta_write,
+                    SystemWrite::Workflows(Row::Put(id.clone(), updated)),
+                ];
+                append_terminal_workflow_prunes(state, id, MAX_TERMINAL_WORKFLOWS, &mut writes);
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::RestoreSnapshot { snap } => {
                 let mut writes = Vec::new();
@@ -2066,6 +2185,36 @@ impl SystemDb {
         out
     }
 
+    /// Returns `(jobs_pending, jobs_running, jobs_dead, workflows_active, workflows_failed)`
+    /// for lightweight Prometheus/status observability.
+    pub fn job_and_workflow_counts(&self) -> (usize, usize, usize, usize, usize) {
+        self.read_state(|s| {
+            let mut j_pending = 0usize;
+            let mut j_running = 0usize;
+            let mut j_dead = 0usize;
+            for (_, j) in s.jobs.iter() {
+                match j.status {
+                    JobStatus::Pending => j_pending += 1,
+                    JobStatus::Running => j_running += 1,
+                    JobStatus::Dead => j_dead += 1,
+                    JobStatus::Done | JobStatus::Cancelled => {}
+                }
+            }
+            let mut w_active = 0usize;
+            let mut w_failed = 0usize;
+            for (_, w) in s.workflows.iter() {
+                match w.status {
+                    WorkflowStatus::Running
+                    | WorkflowStatus::Sleeping
+                    | WorkflowStatus::WaitingEvent => w_active += 1,
+                    WorkflowStatus::Failed => w_failed += 1,
+                    WorkflowStatus::Completed | WorkflowStatus::Cancelled => {}
+                }
+            }
+            (j_pending, j_running, j_dead, w_active, w_failed)
+        })
+    }
+
     /// Returns whether this node is currently the Raft leader for `SystemDb` (always `true` in single-node mode).
     pub fn is_leader(&self) -> bool {
         match &self.backend {
@@ -2323,5 +2472,142 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_jobs_and_workflows_pruning_cleans_dedupe_and_orphaned_events() {
+        let mut state = SystemState::default();
+        // Insert 3 Done jobs with dedupe keys + 1 Pending job.
+        for (idx, ts) in [(1usize, 100u64), (2, 200), (3, 300)] {
+            let id = format!("job-{idx}");
+            let dk = format!("dk-{idx}");
+            let dkey = encode_composite_key(&["emails", &dk]);
+            state.job_dedupe.put(dkey, id.clone());
+            state.jobs.put(
+                id.clone(),
+                JobRow {
+                    id,
+                    queue: "emails".into(),
+                    payload: b"{}".to_vec(),
+                    status: JobStatus::Done,
+                    attempts: 1,
+                    max_retries: 3,
+                    backoff_ms: 100,
+                    max_backoff_ms: 1000,
+                    run_at_ms: 0,
+                    lease_until_ms: 0,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                    dedupe_key: Some(dk),
+                    last_error: None,
+                    result: None,
+                    cartridge_version: 1,
+                },
+            );
+        }
+        state.jobs.put(
+            "job-pending".into(),
+            JobRow {
+                id: "job-pending".into(),
+                queue: "emails".into(),
+                payload: b"{}".to_vec(),
+                status: JobStatus::Pending,
+                attempts: 0,
+                max_retries: 3,
+                backoff_ms: 100,
+                max_backoff_ms: 1000,
+                run_at_ms: 0,
+                lease_until_ms: 0,
+                created_at_ms: 50,
+                updated_at_ms: 50,
+                dedupe_key: Some("dk-pending".into()),
+                last_error: None,
+                result: None,
+                cartridge_version: 1,
+            },
+        );
+
+        // Completing `job-4` with cap=2 should evict oldest 2 terminal jobs (`job-1`, `job-2`)
+        // AND their `job_dedupe` entries, leaving `job-3` and `job-pending` untouched!
+        let mut writes = Vec::new();
+        append_terminal_job_prunes(&state, "job-4", 2, &mut writes);
+        let deleted_jobs: BTreeSet<String> = writes
+            .iter()
+            .filter_map(|w| match w {
+                SystemWrite::Jobs(Row::Delete(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .collect();
+        let deleted_dedupe: BTreeSet<String> = writes
+            .iter()
+            .filter_map(|w| match w {
+                SystemWrite::JobDedupe(Row::Delete(k)) => Some(k.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deleted_jobs,
+            BTreeSet::from(["job-1".to_string(), "job-2".to_string()])
+        );
+        assert_eq!(
+            deleted_dedupe,
+            BTreeSet::from([
+                encode_composite_key(&["emails", "dk-1"]),
+                encode_composite_key(&["emails", "dk-2"]),
+            ])
+        );
+
+        // Workflows: insert 2 Completed workflows with orphaned events & journal keys + 1 Running.
+        for (idx, ts) in [(1usize, 100u64), (2, 200)] {
+            let id = format!("wf-{idx}");
+            state.workflows.put(
+                id.clone(),
+                WorkflowRow {
+                    id: id.clone(),
+                    name: "order".into(),
+                    input: b"{}".to_vec(),
+                    status: WorkflowStatus::Completed,
+                    cartridge_version: 1,
+                    wake_at_ms: 0,
+                    waiting_event: None,
+                    lease_until_ms: 0,
+                    attempts: 1,
+                    max_retries: 3,
+                    backoff_ms: 100,
+                    max_backoff_ms: 1000,
+                    created_at_ms: ts,
+                    updated_at_ms: ts,
+                    last_error: None,
+                    output: None,
+                },
+            );
+            state
+                .workflow_events
+                .put(encode_composite_key(&[&id, "paid"]), b"true".to_vec());
+            state.journal.put(
+                encode_composite_key(&[&format!("wf:{id}"), "step1"]),
+                b"1".to_vec(),
+            );
+        }
+        let mut wf_writes = Vec::new();
+        append_terminal_workflow_prunes(&state, "wf-3", 2, &mut wf_writes);
+        assert!(
+            wf_writes
+                .iter()
+                .any(|w| matches!(w, SystemWrite::Workflows(Row::Delete(k)) if k == "wf-1"))
+        );
+        assert!(wf_writes.iter().any(|w| matches!(
+            w,
+            SystemWrite::WorkflowEvents(Row::Delete(k)) if k == &encode_composite_key(&["wf-1", "paid"])
+        )));
+        assert!(wf_writes.iter().any(|w| matches!(
+            w,
+            SystemWrite::Journal(Row::Delete(k)) if k == &encode_composite_key(&["wf:wf-1", "step1"])
+        )));
+        assert!(
+            !wf_writes
+                .iter()
+                .any(|w| matches!(w, SystemWrite::Workflows(Row::Delete(k)) if k == "wf-2"))
+        );
     }
 }

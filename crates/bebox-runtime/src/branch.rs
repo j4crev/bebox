@@ -230,6 +230,7 @@ impl BranchMockRule {
             status: self.status,
             headers,
             body: self.body.clone(),
+            body_base64: None,
         }
     }
 }

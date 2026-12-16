@@ -752,6 +752,8 @@ export function pay(req, ctx) {
             path: "//evil.example/v1/charges".into(),
             headers: std::collections::BTreeMap::new(),
             body: None,
+            body_text: None,
+            body_base64: None,
         },
     )
     .expect_err("protocol-relative authority redirect must fail");
@@ -767,6 +769,8 @@ export function pay(req, ctx) {
             path: "/v1/../admin".into(),
             headers: std::collections::BTreeMap::new(),
             body: None,
+            body_text: None,
+            body_base64: None,
         },
     )
     .expect_err("dot-dot path traversal must fail");
@@ -879,6 +883,7 @@ export function spin(_ctx) {
         query: Default::default(),
         headers: Default::default(),
         body: Value::Null,
+        raw_body_base64: None,
         auth: Value::Null,
         context: Default::default(),
     };

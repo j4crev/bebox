@@ -517,6 +517,7 @@ export function checkoutFlow(req, ctx) {
             status: 200,
             headers: BTreeMap::new(),
             body: json!({ "tx": "tx_once_only" }),
+            body_base64: None,
         })
     });
     // Use sim.outbound responder directly too.
@@ -525,6 +526,7 @@ export function checkoutFlow(req, ctx) {
             status: 200,
             headers: BTreeMap::new(),
             body: json!({ "tx": "tx_once_only" }),
+            body_base64: None,
         })
     });
 

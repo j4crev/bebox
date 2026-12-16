@@ -367,34 +367,78 @@ impl TlsRuntime {
                                 return;
                             }
                             let full_req = http::Request::from_parts(parts, Bytes::from(body_buf));
-                            let handled = eng_req
-                                .handle_request_with_tls(full_req, peer_ip, true)
-                                .await;
-
-                            let mut rb = http::Response::builder()
-                                .status(handled.status)
-                                .header("x-bebox-protocol", "h3");
-                            let mut has_hsts = false;
-                            for (k, v) in &handled.headers {
-                                if k.as_str().eq_ignore_ascii_case("strict-transport-security") {
-                                    has_hsts = true;
+                            match eng_req.handle_request_live(full_req, peer_ip, true).await {
+                                crate::engine::LiveHandledResponse::Stream(mut live) => {
+                                    let mut rb = http::Response::builder()
+                                        .status(live.status)
+                                        .header("x-bebox-protocol", "h3");
+                                    let mut has_hsts = false;
+                                    for (k, v) in &live.headers {
+                                        if k.as_str()
+                                            .eq_ignore_ascii_case("strict-transport-security")
+                                        {
+                                            has_hsts = true;
+                                        }
+                                        rb = rb.header(k, v);
+                                    }
+                                    if hsts && !has_hsts {
+                                        rb = rb.header(
+                                            "strict-transport-security",
+                                            "max-age=31536000",
+                                        );
+                                    }
+                                    if let Ok(resp) = rb.body(())
+                                        && stream.send_response(resp).await.is_ok()
+                                    {
+                                        while let Some(chunk) = live.rx.recv().await {
+                                            if stream.send_data(chunk).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let _ = stream.finish().await;
+                                    }
                                 }
-                                rb = rb.header(k, v);
-                            }
-                            if hsts && !has_hsts {
-                                rb = rb.header("strict-transport-security", "max-age=31536000");
-                            }
-                            let resp = rb.body(()).unwrap_or_else(|_| {
-                                http::Response::builder()
-                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                    .body(())
-                                    .unwrap()
-                            });
-                            if stream.send_response(resp).await.is_ok() {
-                                if !handled.body.is_empty() {
-                                    let _ = stream.send_data(handled.body).await;
+                                crate::engine::LiveHandledResponse::Buffered(handled) => {
+                                    let mut rb = http::Response::builder()
+                                        .status(handled.status)
+                                        .header("x-bebox-protocol", "h3");
+                                    let mut has_hsts = false;
+                                    for (k, v) in &handled.headers {
+                                        if k.as_str()
+                                            .eq_ignore_ascii_case("strict-transport-security")
+                                        {
+                                            has_hsts = true;
+                                        }
+                                        rb = rb.header(k, v);
+                                    }
+                                    if hsts && !has_hsts {
+                                        rb = rb.header(
+                                            "strict-transport-security",
+                                            "max-age=31536000",
+                                        );
+                                    }
+                                    let resp = rb.body(()).unwrap_or_else(|_| {
+                                        http::Response::builder()
+                                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                            .body(())
+                                            .unwrap()
+                                    });
+                                    if stream.send_response(resp).await.is_ok() {
+                                        if let Some((path, start, len)) = handled.disk_stream {
+                                            let mut rx = crate::server::spawn_disk_file_stream(
+                                                path, start, len,
+                                            );
+                                            while let Some(chunk) = rx.recv().await {
+                                                if stream.send_data(chunk).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        } else if !handled.body.is_empty() {
+                                            let _ = stream.send_data(handled.body).await;
+                                        }
+                                        let _ = stream.finish().await;
+                                    }
                                 }
-                                let _ = stream.finish().await;
                             }
                         });
                     }

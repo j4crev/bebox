@@ -7,7 +7,7 @@
 //! evicts only the cached HTTP responses whose read-set intersects that commit.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -32,6 +32,12 @@ const MAX_SQL_HISTORY: usize = 1024;
 #[derive(Default)]
 struct CacheShard {
     entries: RwLock<HashMap<String, Arc<CachedResponse>>>,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct BucketShard {
+    entries: Mutex<HashMap<String, Bucket>>,
 }
 
 #[derive(Default)]
@@ -71,15 +77,19 @@ fn shard_index(key: &str) -> usize {
 /// concurrent HTTP cache hits scale lock-free across cores without cloning strings
 /// under a global mutex.
 ///
-/// When `system_db` is attached, `rate_limit` token buckets are persisted durably
-/// inside `SystemDb` (zero Redis required, survives process restarts).
+/// Rate-limit token buckets default to 64 cache-line-aligned in-memory shards for
+/// zero-`fsync` hot-path performance, and can optionally be switched to synchronous
+/// durable [`SystemDb`] storage via [`ReadSetCache::set_durable_rate_limits`].
 pub struct ReadSetCache {
     shards: Box<[CacheShard; CACHE_SHARDS]>,
     deps: Mutex<DepState>,
-    buckets: Mutex<HashMap<String, Bucket>>,
+    bucket_shards: Box<[BucketShard; CACHE_SHARDS]>,
     entry_count: AtomicUsize,
     dep_count: AtomicUsize,
+    hits: AtomicU64,
+    misses: AtomicU64,
     invalidations: AtomicU64,
+    durable_rate_limits: AtomicBool,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     system_db: Option<Arc<SystemDb>>,
 }
@@ -89,15 +99,22 @@ impl ReadSetCache {
         std::array::from_fn(|_| CacheShard::default()).into()
     }
 
+    fn make_bucket_shards() -> Box<[BucketShard; CACHE_SHARDS]> {
+        std::array::from_fn(|_| BucketShard::default()).into()
+    }
+
     /// Creates a cache using the system wall clock.
     pub fn new_system() -> Arc<Self> {
         Arc::new(Self {
             shards: Self::make_shards(),
             deps: Mutex::new(DepState::default()),
-            buckets: Mutex::new(HashMap::new()),
+            bucket_shards: Self::make_bucket_shards(),
             entry_count: AtomicUsize::new(0),
             dep_count: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
+            durable_rate_limits: AtomicBool::new(false),
             clock_ms: Arc::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -113,17 +130,22 @@ impl ReadSetCache {
         Arc::new(Self {
             shards: Self::make_shards(),
             deps: Mutex::new(DepState::default()),
-            buckets: Mutex::new(HashMap::new()),
+            bucket_shards: Self::make_bucket_shards(),
             entry_count: AtomicUsize::new(0),
             dep_count: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
+            durable_rate_limits: AtomicBool::new(false),
             clock_ms,
             system_db: None,
         })
     }
 
-    /// Creates a cache driven by `clock_ms` whose rate-limit buckets are backed
-    /// durably by [`SystemDb`] (zero Redis).
+    /// Creates a cache driven by `clock_ms` attached to [`SystemDb`].
+    ///
+    /// Rate-limit token buckets default to fast lock-sharded in-memory accounting;
+    /// call [`Self::set_durable_rate_limits`] to opt into synchronous durable `SystemDb` buckets.
     pub fn new_with_system_db(
         clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
         system_db: Arc<SystemDb>,
@@ -131,13 +153,27 @@ impl ReadSetCache {
         Arc::new(Self {
             shards: Self::make_shards(),
             deps: Mutex::new(DepState::default()),
-            buckets: Mutex::new(HashMap::new()),
+            bucket_shards: Self::make_bucket_shards(),
             entry_count: AtomicUsize::new(0),
             dep_count: AtomicUsize::new(0),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
+            durable_rate_limits: AtomicBool::new(false),
             clock_ms,
             system_db: Some(system_db),
         })
+    }
+
+    /// Toggles whether `rate_limit` token buckets persist synchronously to `SystemDb`
+    /// (`true`) or run on lock-sharded in-memory buckets (`false`, default).
+    pub fn set_durable_rate_limits(&self, durable: bool) {
+        self.durable_rate_limits.store(durable, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn durable_rate_limits(&self) -> bool {
+        self.durable_rate_limits.load(Ordering::Acquire)
     }
 
     /// Creates a per-request store handle that automatically attaches `read_set`
@@ -180,12 +216,20 @@ impl ReadSetCache {
     #[inline]
     pub fn get_entry(&self, key: &str) -> Option<CachedResponse> {
         if self.entry_count.load(Ordering::Acquire) == 0 {
+            self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let arc_val = {
             let guard = self.shards[shard_index(key)].entries.read().unwrap();
-            guard.get(key).cloned()?
+            match guard.get(key).cloned() {
+                Some(v) => v,
+                None => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
         };
+        self.hits.fetch_add(1, Ordering::Relaxed);
         Some((*arc_val).clone())
     }
 
@@ -495,6 +539,14 @@ impl ReadSetCache {
         self.dep_count.load(Ordering::Acquire) > 0
     }
 
+    pub fn hit_count(&self) -> u64 {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    pub fn miss_count(&self) -> u64 {
+        self.misses.load(Ordering::Relaxed)
+    }
+
     pub fn invalidation_count(&self) -> u64 {
         self.invalidations.load(Ordering::Relaxed)
     }
@@ -527,7 +579,9 @@ impl ReadSetCache {
         per: Duration,
     ) -> Result<Option<Duration>, StoreError> {
         let now_ms = (self.clock_ms)();
-        if let Some(sys) = &self.system_db {
+        if self.durable_rate_limits.load(Ordering::Acquire)
+            && let Some(sys) = &self.system_db
+        {
             match sys.take_rate_limit(key, requests, per, now_ms) {
                 Ok(wait) => return Ok(wait),
                 Err(e) if e.contains("not leader") || e.contains("NotLeader") => {
@@ -538,9 +592,18 @@ impl ReadSetCache {
             }
         }
         let now = Duration::from_millis(now_ms);
-        let mut buckets = self.buckets.lock().unwrap();
-        if buckets.len() >= MAX_LOCAL_BUCKETS && !buckets.contains_key(key) {
-            buckets.clear();
+        let shard = &self.bucket_shards[shard_index(key)];
+        let mut buckets = shard.entries.lock().unwrap();
+        let shard_cap = (MAX_LOCAL_BUCKETS / CACHE_SHARDS).max(64);
+        if buckets.len() >= shard_cap && !buckets.contains_key(key) {
+            // Evict oldest bucket in this shard rather than clearing all active buckets.
+            if let Some(oldest_k) = buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last)
+                .map(|(k, _)| k.clone())
+            {
+                buckets.remove(&oldest_k);
+            }
         }
         let prev = buckets.get(key).copied();
         let (next, wait) = take_token(prev, now, requests, per);
