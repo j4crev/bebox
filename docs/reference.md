@@ -27,10 +27,12 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
   - [`[outbound.<name>]`](#outboundname)
   - [`[mcp]` & `[[mcp.tool]]`](#mcp--mcptool)
   - [`[telemetry]`](#telemetry)
-- **Embedded Databases & Realtime**
+- **Embedded Databases, Blobs & Realtime**
   - [`[state]` (`dimedb`)](#state-dimedb)
   - [`[sql]`, `[[sql.mirror]]` & `[sql.queries]` (`rodedb`)](#sql-sqlmirror--sqlqueries-rodedb)
+  - [`[blobs.<name>]`](#blobsname)
   - [`[[stream]]`](#stream)
+  - [`[[ws]]`](#ws)
 - **Background Execution & Workers**
   - [`[[job]]`](#job)
   - [`[[cron]]`](#cron)
@@ -64,6 +66,7 @@ Run `bebox check` to validate your file offline and `bebox plan` to print the me
 | `[cluster]` | `listen`, `state_listen`, `auth_token`, `peers[].addr`, `peers[].state_addr`, `peers[].url` |
 | `[tls]` | `cert`, `key`, `domains`, `acme_email`, `acme_directory`, `cache_dir`, `http_listen` |
 | `[backup]` | `endpoint`, `bucket`, `region`, `prefix`, `access_key_id`, `secret_access_key`, `session_token`, `encryption_key` |
+| `[blobs.<name>]` | `dir`, `bucket`, `endpoint`, `region`, `prefix`, `access_key_id`, `secret_access_key`, `session_token`, `public_url` |
 | `[state]` & `[sql]` | `dir` |
 | `[workers.<name>]` | `url`, `cwd`, `env.*` values |
 | `[server]` *(via `unsworn`)* | `listen`, `admin_listen`, `trusted_proxies` |
@@ -141,7 +144,7 @@ idle_timeout        = "5m"
 | `max_body` | size | `"1MB"` | Default maximum request body size across routes (`413` if exceeded). |
 | `timeout` | duration | `"30s"` | Default per-request handler timeout (`504` if exceeded). |
 | `trailing_slash` | string | `"redirect"` | `"redirect"`, `"strict"`, or `"ignore"`. |
-| `compression` | bool | `true` | Enable response compression (`br`, `zstd`, `gzip`) based on `Accept-Encoding`. |
+| `compression` | bool | `true` | Automatically negotiate and compress eligible buffered HTTP responses (`>= 1 KiB`, compressible text/JSON/JS/CSS/SVG/XML/Wasm MIME types) using `zstd`, `br`, or `gzip` per `Accept-Encoding`, setting `Vary: Accept-Encoding` and weakening strong `ETag` validators to `W/"..."`. |
 | `trusted_proxies` | list / `"all"` | `[]` | CIDRs/IPs whose `X-Forwarded-For` / `Forwarded` headers are trusted for `ip` policies, `rate_limit`, and proxy forwarding. |
 | `response_validation` | string | `"log"` | How `response` schemas on routes/tools are checked: `"off"`, `"log"`, or `"enforce"`. |
 | `shutdown_timeout` | duration | `"10s"` | Grace period for in-flight requests during shutdown. |
@@ -678,6 +681,43 @@ A map of `query_name = "SELECT ... $1 ..."` entries validated offline against yo
 
 ---
 
+## `[blobs.<name>]`
+
+Declares a named object/blob storage bucket accessible to handlers across TypeScript, Rust, and Python via `ctx.blobs` (`put`, `get`, `head`, `delete`, `list`, `presign`, `presignGet`, `presignPut`).
+
+- **Local disk mode** (default when `bucket` is omitted or `endpoint` starts with `file://`): stores objects safely under `dir` (default `data/blobs/<name>`).
+- **S3 / Cloudflare R2 / MinIO / Tigris mode** (when `bucket` is set): uses `bebox`'s pure-Rust AWS SigV4 client and supports query-string SigV4 presigned URLs (`UNSIGNED-PAYLOAD`).
+- **Simulation & CoW branches:** Uses an in-memory `SimObjectStore` under `bebox test` / `bebox-sim`, and isolates branch writes/deletes in a per-branch Copy-on-Write overlay (including nested branch forks and overlay memory budgets).
+
+```toml
+[blobs.uploads]
+dir              = "data/uploads"               # local disk fallback (supports {env.VAR})
+bucket           = "{env.UPLOADS_BUCKET:-}"     # set for S3 / R2 / MinIO
+endpoint         = "{env.S3_ENDPOINT:-}"        # e.g. https://<acct>.r2.cloudflarestorage.com
+region           = "auto"
+prefix           = "prod"
+access_key_id     = "{env.S3_ACCESS_KEY_ID:-}"
+secret_access_key = "{env.S3_SECRET_ACCESS_KEY:-}"
+public_url       = "https://cdn.example.com"    # optional base URL for local/CDN presigning
+max_object_bytes = 67108864                     # 64 MiB default
+```
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `dir` | string | `"data/blobs/<name>"` | Local filesystem directory for disk-backed buckets (supports `{env.VAR}`). |
+| `bucket` | string | none | S3/R2 bucket name; enables the SigV4 S3 backend unless `endpoint` uses `file://` (supports `{env.VAR}`). |
+| `endpoint` | string | `https://s3.<region>.amazonaws.com` | Custom S3-compatible endpoint URL or `file:///path` (supports `{env.VAR}`). |
+| `region` | string | `"auto"` | AWS/S3 signing region (supports `{env.VAR}`). |
+| `prefix` | string | none | Optional key prefix transparently prepended to all keys in this bucket (supports `{env.VAR}`). |
+| `access_key_id` | string | none | S3/R2 access key ID (supports `{env.VAR}`). |
+| `secret_access_key` | string | none | S3/R2 secret access key (supports `{env.VAR}`). |
+| `session_token` | string | none | Optional STS session token (supports `{env.VAR}`). |
+| `force_path_style` | bool | `true` if `endpoint` set, else `false` | Use path-style `<endpoint>/<bucket>/<key>` URLs. |
+| `public_url` | string | none | Optional base URL used when presigning local/CDN buckets (supports `{env.VAR}`). |
+| `max_object_bytes` | integer | `67108864` (64 MiB) | Maximum allowed single object size in bytes. |
+
+---
+
 ## `[[stream]]`
 
 Exposes a zero-infrastructure Server-Sent Events (SSE) `GET` endpoint fed directly by `[state]` (`dimedb`) or `[sql]` (`rodedb`) live change feeds. Streams pass through the same `unsworn` auth, IP, CORS, and rate-limit pipeline as HTTP routes and cannot collide with an existing `GET [[route]]` on the same path or use the reserved `/_bebox` prefix.
@@ -704,6 +744,41 @@ ip          = { allow = ["10.0.0.0/8"] }
 | `require` | table / string | none | Optional `unsworn` `require` policy enforced before opening the stream. |
 | `ip` | table / list | none | Optional IP allow/deny policy enforced before opening the stream. |
 | `max_connections_per_ip` | integer | `32` | Maximum concurrent open SSE connections permitted from a single resolved client IP (clamped to the global cap of `1024`; excess requests receive `429 Too Many Requests`). |
+
+---
+
+## `[[ws]]`
+
+Declares a native RFC 6455 WebSocket endpoint with an in-process room pub/sub hub (`BeboxWsHub`) that survives Cartridge hot-swaps.
+
+Every upgrade handshake first runs through `unsworn-core`'s preflight policy pipeline (`auth`, `require`, `ip`, `cors`, `rate_limit`, credential revocation, and `bebox plan --diff` safety gates) before returning `101 Switching Protocols`. Non-upgrade requests to a `[[ws]]` path receive `426 Upgrade Required`.
+
+```toml
+[[ws]]
+path                   = "/ws/rooms/{room}"
+auth                   = "users"
+handler                = "handlers/chat.ts"     # exports onConnect, onMessage, onClose (or file#fn)
+cors                   = { origins = ["https://app.example.com"] }
+rate_limit             = { requests = 30, per = "1m", key = "ip" }
+max_message_bytes      = 1048576                # 1 MiB default
+max_connections_per_ip = 64
+ping_interval_secs     = 30                     # 0 disables server keepalive pings
+```
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `path` | string | required | Route path supporting `{param}` parameters (cannot collide with a `GET [[route]]` or `[[stream]]`, or use `/_bebox`). |
+| `handler` | string | required | Handler module path (`handlers/chat.ts` exporting optional `onConnect`/`onClose` and `onMessage`, or `file#export` for a single unified handler). |
+| `auth` | string | `[defaults].auth` or sole scheme | Auth scheme name (or `"none"`). Required when multiple `[auth.*]` schemes exist and `[defaults].auth` is unset. |
+| `require` | table / string | none | Optional `unsworn` claim/role policy enforced before upgrading. |
+| `ip` | table / list | none | Optional IP allow/deny policy enforced before upgrading. |
+| `cors` | table / string | none | Optional CORS policy applied to the upgrade handshake. |
+| `rate_limit` | table | none | Optional rate limit applied to upgrade handshakes. |
+| `max_message_bytes` | integer | `1048576` (1 MiB) | Maximum incoming WebSocket frame/message size in bytes. |
+| `max_connections_per_ip` | integer | `64` | Maximum concurrent WebSocket connections per resolved client IP (global cap `8192`). |
+| `ping_interval_secs` | integer | `30` | Keepalive WebSocket Ping interval in seconds (`0` disables server pings). |
+
+Handlers interact with sockets via `ctx.ws` (`send`, `sendTo`, `broadcast`, `join`, `leave`, `close`). `ctx.ws.broadcast(room, data)` and `ctx.ws.sendTo(connId, data)` can also be called from regular HTTP routes and `[[job]]`/`[[workflow]]` handlers.
 
 ---
 
@@ -793,8 +868,8 @@ timeout_ms     = 30000
 Configures Tier 3 supervised out-of-process workers—ideal for Python (PyTorch, NumPy, AI libraries), Node/Bun packages, full `cgo` Go binaries, or legacy HTTP servers.
 
 Operates in two modes:
-1. **Stdio NDJSON RPC pool** (when `url` is omitted): spawns `command` and bridges full `BoxHost` (`state`, `sql`, `fetch`, `journal`, `call`) over stdin/stdout with automatic restart on crash.
-2. **Supervised HTTP backend** (when `url` is set): optionally spawns `command` and forwards matching requests to `url`.
+1. **Stdio NDJSON RPC pool** (when `url` is omitted): spawns `command` in its own process group and bridges full `BoxHost` (`state`, `sql`, `blobs`, `ws`, `jobs`, `workflows`, `fetch`, `fetch_all`, `journal`, `call`) over stdin/stdout with automatic restart on crash and a wall-clock timeout watchdog that cleanly terminates hung subprocess trees.
+2. **Supervised HTTP backend** (when `url` is set): optionally spawns `command` and forwards matching requests to `url` with per-request timeouts.
 
 ```toml
 [workers.python]

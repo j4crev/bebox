@@ -31,12 +31,12 @@ Traditional backends separate the API gateway, application servers, cache, messa
 │                                      ▼                                    │
 ├───────────────────────────────────────────────────────────────────────────┤
 │  AXIS 3: UNIFIED CAPABILITY ABI (`BoxHost` — Sans-I/O Effect Machine)     │
-│    state.* / sql.query / sql.exec / sql.tx.* / multi_commit / fetch /     │
-│    call / now_ms / rand_u64 / journal_get / journal_put / log             │
+│    state.* / sql.* / blobs.* / ws.* / jobs.* / workflows.* / multi_commit │
+│    fetch / fetch_all / stream.* / call / now_ms / rand_u64 / journal / log│
 │    • Exact Read-Set HTTP Cache Invalidation (dimedb + rodedb change feed) │
 │    • Declarative `[[sql.mirror]]` (`from` → `to`) + Backfill              │
-│    • Built-In Durable Execution Journaling & CoW Shadow Overlays          │
-│    • Production Host (tokio/hyper/disk) ◄──swap──► SimHost (u64 seed)     │
+│    • Built-In Durable Execution Journaling & CoW Shadow/Branch Overlays   │
+│    • Production Host (tokio/hyper/disk/S3) ◄─swap─► SimHost (u64 seed)    │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -49,10 +49,10 @@ No single sandbox fits every workload: declarative config serves simple routes w
 | Tier | Runtime | Languages | Isolation | Overhead | Hot-Swappable? | Deterministic? |
 |---|---|---|---|---|---|---|
 | **Tier 0** | Fused Declarative | TOML config (`respond`, `static`, direct `dimedb` commands/reads, `[[stream]]` SSE) | Sealed router | `~0 ns` | Yes | Yes |
-| **Tier 1A** | In-process `wasmtime` (AOT `.cwasm`) | Rust, Go (TinyGo), Zig, C/C++, Python (`componentize-py`), TS (`ComponentizeJS`) | Wasm linear memory + fuel limits | `~0.7 µs` | Yes (Raft Cartridge) | Yes |
-| **Tier 1B** | In-process Embedded JS (`rquickjs` / QuickJS-NG; optional V8) | JavaScript & TypeScript | Isolated JS runtime, controlled globals, interrupt & memory caps | `~1–3 µs` | Yes (Raft Cartridge) | Yes |
-| **Tier 2** | Native Rust Fast-Path (`boxc`, planned) | Rust (`#![forbid(unsafe_code)]`) | Scoped `AbortGuard` in `dimedb` + optional Linux `pkey_mprotect` (PKU) | `~20–50 ns` | Kernel rebuild | With capability lints |
-| **Tier 3** | Out-of-process Unsworn Worker / HTTP proxy (escape hatch) | Full CPython (PyTorch/CUDA), Node/Bun, full Go, existing apps | OS process / Unix socket | `~20–50 µs` | Worker reload | External |
+| **Tier 1A** | In-process `wasmtime` (AOT `.cwasm`) | Rust, Go (TinyGo), Zig, C/C++, Python (`componentize-py`), TS (`ComponentizeJS`) | Wasm linear memory + fuel + wall-clock epoch interruption | `~0.7 µs` | Yes (Raft Cartridge) | Yes |
+| **Tier 1B** | In-process Embedded JS (`rquickjs` / QuickJS-NG; optional V8) | JavaScript & TypeScript | Isolated JS runtime, frozen intrinsics, interrupt & memory caps | `~1–3 µs` | Yes (Raft Cartridge) | Yes |
+| **Tier 2** | Native Rust Fast-Path (`boxc`) | Rust (`#![forbid(unsafe_code)]`) | Scoped `AbortGuard` in `dimedb` + optional Linux `pkey_mprotect` (PKU) | `~20–50 ns` | Kernel rebuild | With capability lints |
+| **Tier 3** | Out-of-process Supervised Worker / HTTP proxy (escape hatch) | Full CPython (PyTorch/CUDA), Node/Bun, full Go, existing apps | Isolated OS process group + wall-clock timeout watchdog | `~20–50 µs` | Worker reload | External |
 
 ---
 
@@ -150,10 +150,12 @@ Every call to `ctx.state.get`/`find` or `ctx.sql.query`/`tx` during a cacheable 
 
 Multi-step handlers (*"reserve in `dimedb` → call external webhook via `ctx.fetch` → finalize in `dimedb`/`rodedb`"*) wrap side effects in `ctx.journal(step_key, fn)`. The host stores completed step results keyed by `(request_id, step_key)`. On retry after a crash or network failure, already-completed steps return their journaled result deterministically without re-firing external side effects. For staged v2 Cartridges, `rodedb` pins a pre-request MVCC CoW overlay shared across `sql.query`, `sql.exec`, and `sql.tx` so shadow traffic can execute full read-modify-write SQL flows without touching live data.
 
-### 4.4 Zero-Infra Reactive `[[stream]]` SSE
-**Why:** Pushing real-time updates to clients normally requires running a separate Redis pub/sub broker or CDC pipeline and keeping auth rules in sync across two systems.
+### 4.4 Zero-Infra Reactive `[[stream]]` SSE, Native `[[ws]]` WebSockets & Automatic Compression
+**Why:** Pushing real-time updates or serving compressed assets normally requires running a separate Redis pub/sub broker, WebSocket gateway, and reverse proxy while keeping auth rules synchronized across systems.
 
-`[[stream]]` routes subscribe directly to `[state]` (`state_table = "..."`) or `[sql]` (`sql_table = "..."`) live change feeds in-process and push column-named JSON row deltas + primary keys to HTTP Server-Sent Events clients (with optional `key_query` filtering and `unsworn-core` auth rules) with zero external pub/sub infrastructure.
+- **`[[stream]]` (SSE):** Subscribes directly to `[state]` (`state_table`) or `[sql]` (`sql_table`) live change feeds in-process and pushes JSON row deltas over Server-Sent Events with `unsworn-core` preflight auth.
+- **`[[ws]]` (Native WebSockets):** Synthesizes a `GET` preflight route (`__bebox_ws.__ws#upgrade`) through `unsworn-core` (so auth, CORS, IP, rate-limit, revocation, and `plan --diff` apply before upgrading), then upgrades over `hyper::upgrade::on` + `tokio-tungstenite` into an in-process `BeboxWsHub` room pub/sub broker that survives Cartridge hot-swaps.
+- **Automatic HTTP Compression (`compression.rs`):** Negotiates `zstd`, `br`, or `gzip` from `Accept-Encoding` on eligible buffered responses (`>= 1 KiB`), appends `Vary: Accept-Encoding`, and weakens strong `ETag` validators per RFC 9110.
 
 ### 4.5 Ephemeral Copy-on-Write Branches & Per-Branch Candidate Cartridges
 **Why:** Running parallel AI agent swarms, speculative dry-runs, or PR previews against live data normally requires provisioning separate database clones and app containers—costing seconds to minutes and gigabytes of RAM per sandbox.
@@ -167,11 +169,12 @@ Because both `dimedb` (`CowBTreeMap::fork_overlay()`) and `rodedb` (`Branch` ove
 ```text
 bebox/
 ├── crates/
-│   ├── bebox-abi/      # BoxHost trait, HandlerRequest/Response, ReadSet, Cartridge format, Wasm ABI constants
-│   ├── bebox-core/     # Unified bebox.toml compiler (→ unsworn-core + dimedb), ReadSetCache, DurableJournal
-│   ├── bebox-runtime/  # Tier 0 fused, Tier 1A Wasmtime, Tier 1B QuickJS-NG, BeboxHost (unsworn_core::pipeline::Host)
-│   ├── bebox-sim/      # SimDir (dimedb::disk::Dir), SimBox, FlightRecorder, deterministic PRNG/clock
-│   └── bebox/          # CLI & Hyper HTTP/SSE server (`serve`, `check`, `plan`, `sim`)
+│   ├── bebox-abi/      # BoxHost trait (state, sql, blobs, ws, jobs, workflows, fetch, stream), Cartridge format, Wasm ABI
+│   ├── bebox-core/     # Modular config/ compiler (schema, source, js_graph, plan), ReadSetCache, DurableJournal, SystemDb, boxc
+│   ├── bebox-runtime/  # Modular engine/ (state, deploy, branches, dispatch, cap_host, pipeline_host), Wasmtime, QuickJS, ws, compression, object_store, server
+│   ├── bebox-sim/      # SimDir, SimBox, SimCluster, deterministic PRNG/clock, and `bebox test` JS/TS runner
+│   └── bebox/          # CLI & single-binary HTTP/HTTPS/HTTP3/SSE/WS server (`init`, `test`, `dev`, `serve`, `check`, `plan`, `sim`, `pack`, `deploy`, `build`, `branch`)
+├── sdk/                # First-party SDKs for TypeScript/JS (`@bebox/sdk`, `@bebox/test`), Rust (`bebox-sdk`), Python (`bebox`), Go, C, Zig
 ├── examples/
 │   └── polyglot-wallet/ # Runnable JS + Rust-Wasm + dimedb + SSE + Read-Set Cache demo
 └── docs/
