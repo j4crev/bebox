@@ -9,7 +9,11 @@ pub mod journal;
 pub mod system_db;
 pub mod tier0;
 
-pub use boxc::{BuildOptimizers, GeneratedNativeBuild, generate_native_crate};
+pub use boxc::{
+    BeboxDepSource, BuildOptimizers, DEFAULT_BEBOX_GIT_TAG, DEFAULT_BEBOX_GIT_URL,
+    GeneratedNativeBuild, generate_native_crate, generate_native_crate_with_source,
+    is_valid_bebox_workspace,
+};
 pub use cron::{CronSchedule, parse_duration_ms};
 pub use image::{
     DEFAULT_BEBOX_IMAGE, GeneratedContainerImage, WorkerTool, generate_container_image,
@@ -25,8 +29,8 @@ pub use config::{
     CompiledBebox, CronConfig, CronMisfire, EnvFile, JobConfig, LETS_ENCRYPT_PRODUCTION_DIRECTORY,
     LETS_ENCRYPT_STAGING_DIRECTORY, SqlConfig, SqlMirrorConfig, StateConfig, StreamRoute,
     TlsConfig, WorkerConfig, WorkflowConfig, check_plan_safety, compile_project,
-    compile_project_symbolic, load_dev_env, pack_cartridge, parse_dotenv, parse_env_expr,
-    resolve_project_path, split_handler_ref,
+    compile_project_symbolic, discover_js_module_graph, load_dev_env, pack_cartridge, parse_dotenv,
+    parse_env_expr, resolve_js_module_specifier, resolve_project_path, split_handler_ref,
 };
 #[cfg(feature = "sql")]
 pub use config::{CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan};

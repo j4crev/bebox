@@ -4,6 +4,7 @@ version = 1
 
 [server]
 listen = "127.0.0.1:8080"
+durable_rate_limits = true
 
 [auth.api_key]
 type = "api_key"

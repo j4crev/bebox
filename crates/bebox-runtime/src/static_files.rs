@@ -15,14 +15,21 @@ use unsworn_core::pipeline::{
 };
 use unsworn_core::project::{Action, Project};
 
-const MAX_STATIC_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const SMALL_FILE_THRESHOLD: u64 = 2 * 1024 * 1024;
+
+/// Response body returned by [`serve_static_asset`], enabling zero-copy streaming of
+/// arbitrarily large disk-backed static files without buffering them into RAM.
+#[derive(Debug, Clone)]
+pub enum StaticStreamBody {
+    Bytes(Bytes),
+    DiskFile { path: PathBuf, start: u64, len: u64 },
+}
 
 enum ResolvedAsset {
     InMemory(Bytes),
     LargeDisk {
         path: PathBuf,
-        len: usize,
+        len: u64,
         etag: String,
     },
 }
@@ -110,14 +117,14 @@ impl StaticAssetSource {
                     return None;
                 }
                 let meta = std::fs::metadata(&canon_target).ok()?;
-                if !meta.is_file() || meta.len() > MAX_STATIC_FILE_BYTES {
+                if !meta.is_file() {
                     return None;
                 }
                 if meta.len() <= SMALL_FILE_THRESHOLD {
                     let bytes = std::fs::read(&canon_target).ok()?;
                     Some(ResolvedAsset::InMemory(Bytes::from(bytes)))
                 } else {
-                    let len = usize::try_from(meta.len()).ok()?;
+                    let len = meta.len();
                     let mtime_ns = meta
                         .modified()
                         .ok()
@@ -149,11 +156,12 @@ fn read_disk_slice(path: &Path, start: usize, len: usize) -> Option<Bytes> {
 }
 
 /// Serves a `StaticRequest` against `assets` with MIME detection, strong SHA-256 `ETag`,
-/// `If-None-Match` (`304`), `Range` (`206`), `HEAD`, directory `index`, and `spa_fallback`.
+/// `If-None-Match` (`304`), `Range` (`206`), `HEAD`, directory `index`, `spa_fallback`,
+/// and chunked streaming for large disk-backed files (`> 2 MiB`).
 pub fn serve_static_asset(
     assets: &StaticAssetSource,
     req: StaticRequest,
-) -> PipelineResponse<Bytes> {
+) -> PipelineResponse<StaticStreamBody> {
     if req.method != "GET" && req.method != "HEAD" {
         return problem_response(
             Problem::new(
@@ -192,7 +200,7 @@ pub fn serve_static_asset(
     };
 
     let (etag, total_len) = match &asset {
-        ResolvedAsset::InMemory(b) => (compute_etag(b), b.len()),
+        ResolvedAsset::InMemory(b) => (compute_etag(b), b.len() as u64),
         ResolvedAsset::LargeDisk { len, etag, .. } => (etag.clone(), *len),
     };
     let content_type = guess_mime(&served_path);
@@ -229,15 +237,27 @@ pub fn serve_static_asset(
                     Body::Empty
                 } else {
                     match &asset {
-                        ResolvedAsset::InMemory(b) => Body::Bytes(b.slice(start..=end)),
+                        ResolvedAsset::InMemory(b) => {
+                            Body::Bytes(b.slice((start as usize)..=(end as usize)))
+                        }
                         ResolvedAsset::LargeDisk { path, .. } => {
-                            let Some(chunk) = read_disk_slice(path, start, slice_len) else {
-                                return problem_response(Problem::new(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "failed reading static asset range",
-                                ));
-                            };
-                            Body::Bytes(chunk)
+                            if slice_len <= SMALL_FILE_THRESHOLD {
+                                let Some(chunk) =
+                                    read_disk_slice(path, start as usize, slice_len as usize)
+                                else {
+                                    return problem_response(Problem::new(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "failed reading static asset range",
+                                    ));
+                                };
+                                Body::Bytes(chunk)
+                            } else {
+                                Body::Host(StaticStreamBody::DiskFile {
+                                    path: path.clone(),
+                                    start,
+                                    len: slice_len,
+                                })
+                            }
                         }
                     }
                 };
@@ -272,22 +292,11 @@ pub fn serve_static_asset(
     } else {
         match asset {
             ResolvedAsset::InMemory(b) => Body::Bytes(b),
-            ResolvedAsset::LargeDisk { path, len, .. } => {
-                const MAX_FULL_GET_BYTES: usize = 64 * 1024 * 1024;
-                if len > MAX_FULL_GET_BYTES {
-                    return problem_response(Problem::new(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "static file exceeds 64 MiB single-GET limit; use HTTP Range requests",
-                    ));
-                }
-                let Some(bytes) = read_disk_slice(&path, 0, len) else {
-                    return problem_response(Problem::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed reading static asset",
-                    ));
-                };
-                Body::Bytes(bytes)
-            }
+            ResolvedAsset::LargeDisk { path, len, .. } => Body::Host(StaticStreamBody::DiskFile {
+                path,
+                start: 0,
+                len,
+            }),
         }
     };
 
@@ -382,7 +391,7 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
 /// Parses a single `bytes=start-end` / `bytes=start-` / `bytes=-suffix` header.
 /// Returns `None` if not a single byte range (so caller serves `200 OK`),
 /// `Some(Ok((start, end)))` for a valid range, or `Some(Err(()))` for unsatisfiable (`416`).
-fn parse_byte_range(raw: &str, total: usize) -> Option<Result<(usize, usize), ()>> {
+fn parse_byte_range(raw: &str, total: u64) -> Option<Result<(u64, u64), ()>> {
     let spec = raw.trim().strip_prefix("bytes=")?;
     if spec.contains(',') {
         return None;
@@ -392,21 +401,21 @@ fn parse_byte_range(raw: &str, total: usize) -> Option<Result<(usize, usize), ()
         return Some(Err(()));
     }
     if left.is_empty() {
-        let suffix: usize = right.parse().ok()?;
+        let suffix: u64 = right.parse().ok()?;
         if suffix == 0 {
             return Some(Err(()));
         }
         let start = total.saturating_sub(suffix);
         Some(Ok((start, total - 1)))
     } else {
-        let start: usize = left.parse().ok()?;
+        let start: u64 = left.parse().ok()?;
         if start >= total {
             return Some(Err(()));
         }
         let end = if right.is_empty() {
             total - 1
         } else {
-            let parsed_end: usize = right.parse().ok()?;
+            let parsed_end: u64 = right.parse().ok()?;
             if parsed_end < start {
                 return Some(Err(()));
             }

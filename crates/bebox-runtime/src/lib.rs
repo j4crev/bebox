@@ -54,7 +54,8 @@ pub use dev::{DevReloader, ReloadOutcome};
 #[cfg(feature = "state")]
 pub use engine::{AppState, FusedStateBackend};
 pub use engine::{
-    BeboxEngine, BoxClock, BoxRng, CartridgeSlot, DeployReceipt, HandledResponse, OutboundExecutor,
+    BeboxEngine, BeboxMetrics, BoxClock, BoxRng, BufferedByteStream, CartridgeSlot, DeployReceipt,
+    HandledResponse, LiveHandledResponse, LiveStreamResponse, OutboundByteStream, OutboundExecutor,
     StateWalFrame, SystemClock, SystemRng,
 };
 pub use js::JsHandlerRuntime;
@@ -66,10 +67,12 @@ pub use object_store::{
 pub use outbound::{HttpsClient, HyperOutbound, build_https_client};
 pub use pku::{PkuStatus, PkuVault};
 pub use scheduler::{
-    SchedulerTickReport, drain_scheduler_at_now, spawn_background_scheduler, tick_scheduler_once,
+    SchedulerTickReport, drain_scheduler_at_now, spawn_background_scheduler,
+    spawn_background_scheduler_with_shutdown, tick_scheduler_once,
 };
 pub use server::{
     HttpCompanionHandle, HttpRedirectConfig, open_and_serve, resolve_listen_addr, serve_engine,
+    serve_engine_with_shutdown,
 };
 #[cfg(feature = "tls")]
 pub use server::{

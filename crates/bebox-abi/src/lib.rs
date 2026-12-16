@@ -167,6 +167,65 @@ impl ReadSet {
     }
 }
 
+/// Encodes raw bytes to standard Base64 (RFC 4648).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let (chunks, rem) = bytes.as_chunks::<3>();
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Decodes standard Base64 (ignoring ASCII whitespace, accepting optional padding).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(format!("invalid base64 character `{}`", b as char)),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 /// Portable request envelope passed into any Tier 1/2 handler.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandlerRequest {
@@ -181,10 +240,24 @@ pub struct HandlerRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Value,
+    /// Exact unmodified raw request bytes encoded as Base64 when a request carries a non-empty
+    /// body (enables webhook HMAC signature verification and binary/multipart upload parsing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_body_base64: Option<String>,
     #[serde(default)]
     pub auth: Value,
     #[serde(default)]
     pub context: Map<String, Value>,
+}
+
+impl HandlerRequest {
+    /// Decodes [`Self::raw_body_base64`] into raw wire bytes when present.
+    pub fn raw_body_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        match self.raw_body_base64.as_deref() {
+            Some(b64) => decode_base64(b64).map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Portable response envelope returned by any Tier 1/2 handler.
@@ -198,6 +271,9 @@ pub struct HandlerResponse {
     pub json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Raw binary response body encoded as Base64 (images, PDFs, protobuf, downloads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
 }
 
 fn default_status() -> u16 {
@@ -211,6 +287,7 @@ impl HandlerResponse {
             headers: BTreeMap::new(),
             json: Some(value),
             text: None,
+            body_base64: None,
         }
     }
 
@@ -220,6 +297,19 @@ impl HandlerResponse {
             headers: BTreeMap::new(),
             json: None,
             text: Some(body.into()),
+            body_base64: None,
+        }
+    }
+
+    pub fn bytes(status: u16, content_type: impl Into<String>, body: &[u8]) -> Self {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), content_type.into());
+        Self {
+            status,
+            headers,
+            json: None,
+            text: None,
+            body_base64: Some(encode_base64(body)),
         }
     }
 }
@@ -237,6 +327,14 @@ pub struct OutboundRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Option<Value>,
+    /// Optional raw UTF-8 body (e.g. `application/x-www-form-urlencoded`, plain text, XML)
+    /// sent verbatim without JSON encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    /// Optional raw binary body encoded as Base64 (e.g. file upload, multipart, protobuf)
+    /// sent verbatim without JSON encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
 }
 
 /// Response returned to a handler from `ctx.fetch`.
@@ -247,6 +345,18 @@ pub struct OutboundResponse {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Value,
+    /// Present when the upstream response carried non-JSON/binary bytes (exact wire bytes in Base64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+/// Metadata returned when opening a streaming outbound response (`ctx.fetchStream`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundStreamMeta {
+    pub stream_id: u64,
+    pub status: u16,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Unified capability host exposed to in-process handlers (Wasm, QuickJS, Native).
@@ -301,6 +411,46 @@ pub trait BoxHost: Send + Sync {
     }
 
     fn fetch(&self, req: OutboundRequest) -> Result<OutboundResponse, String>;
+    /// Executes multiple declared outbound requests concurrently (default: sequential fallback
+    /// for deterministic hosts).
+    fn fetch_all(&self, reqs: Vec<OutboundRequest>) -> Result<Vec<OutboundResponse>, String> {
+        let mut out = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            out.push(self.fetch(req)?);
+        }
+        Ok(out)
+    }
+    /// Opens a streaming outbound HTTP response (e.g. upstream LLM SSE / chunked stream).
+    fn fetch_stream_open(&self, _req: OutboundRequest) -> Result<OutboundStreamMeta, String> {
+        Err("streaming outbound fetch is not supported by this host".to_string())
+    }
+    /// Reads the next chunk from an open outbound stream (`Ok(None)` on EOF).
+    fn fetch_stream_read(
+        &self,
+        _stream_id: u64,
+        _max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Err("streaming outbound fetch is not supported by this host".to_string())
+    }
+    /// Closes an open outbound stream and releases its connection resources.
+    fn fetch_stream_close(&self, _stream_id: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    // --- Handler-driven HTTP / SSE streaming response sink ---
+    /// Begins streaming an HTTP response with `status` and `headers`.
+    fn stream_start(&self, _status: u16, _headers: BTreeMap<String, String>) -> Result<(), String> {
+        Err("streaming responses are not supported by this host".to_string())
+    }
+    /// Writes a chunk of raw bytes to the active streaming HTTP response.
+    fn stream_write(&self, _chunk: &[u8]) -> Result<(), String> {
+        Err("streaming responses are not supported by this host".to_string())
+    }
+    /// Closes the active streaming HTTP response cleanly.
+    fn stream_close(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     fn call_fn(&self, name: &str, args: &Value) -> Result<Value, String>;
 
     fn now_ms(&self) -> u64;
@@ -716,6 +866,71 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
                 .map_err(|e| format!("invalid fetch arg: {e}"))?;
             let resp = host.fetch(req)?;
             serde_json::to_value(resp).map_err(|e| e.to_string())
+        }
+        "fetch_all" => {
+            let reqs_val = arg.get("requests").cloned().unwrap_or_else(|| arg.clone());
+            let reqs: Vec<OutboundRequest> = serde_json::from_value(reqs_val)
+                .map_err(|e| format!("invalid fetch_all arg: {e}"))?;
+            let resps = host.fetch_all(reqs)?;
+            serde_json::to_value(resps).map_err(|e| e.to_string())
+        }
+        "fetch.stream.open" => {
+            let req: OutboundRequest = serde_json::from_value(arg.clone())
+                .map_err(|e| format!("invalid fetch.stream.open arg: {e}"))?;
+            let meta = host.fetch_stream_open(req)?;
+            serde_json::to_value(meta).map_err(|e| e.to_string())
+        }
+        "fetch.stream.read" => {
+            let stream_id = arg
+                .get("stream_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "fetch.stream.read requires integer `stream_id`".to_string())?;
+            let max_bytes = arg
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(64 * 1024) as usize;
+            match host.fetch_stream_read(stream_id, max_bytes)? {
+                Some(bytes) => Ok(serde_json::json!({
+                    "done": false,
+                    "chunk_base64": encode_base64(&bytes),
+                })),
+                None => Ok(serde_json::json!({ "done": true })),
+            }
+        }
+        "fetch.stream.close" => {
+            let stream_id = arg
+                .get("stream_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "fetch.stream.close requires integer `stream_id`".to_string())?;
+            host.fetch_stream_close(stream_id)?;
+            Ok(Value::Bool(true))
+        }
+        "stream.start" => {
+            let status = arg.get("status").and_then(Value::as_u64).unwrap_or(200) as u16;
+            let headers: BTreeMap<String, String> = arg
+                .get("headers")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid stream.start headers: {e}"))?
+                .unwrap_or_default();
+            host.stream_start(status, headers)?;
+            Ok(Value::Bool(true))
+        }
+        "stream.write" => {
+            let bytes = if let Some(b64) = arg.get("chunk_base64").and_then(Value::as_str) {
+                decode_base64(b64)?
+            } else if let Some(text) = arg.get("chunk").and_then(Value::as_str) {
+                text.as_bytes().to_vec()
+            } else {
+                return Err("stream.write requires string `chunk` or `chunk_base64`".to_string());
+            };
+            host.stream_write(&bytes)?;
+            Ok(Value::Bool(true))
+        }
+        "stream.close" => {
+            host.stream_close()?;
+            Ok(Value::Bool(true))
         }
         "call" => {
             let name = arg

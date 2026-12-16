@@ -15,14 +15,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use bebox_abi::{
     BoxHost, Cartridge, CartridgeOp, HandlerRequest, HandlerResponse, OutboundRequest,
-    OutboundResponse, ReadSet, ShadowReport, WORKFLOW_SUSPEND_MARKER,
+    OutboundResponse, OutboundStreamMeta, ReadSet, ShadowReport, WORKFLOW_SUSPEND_MARKER,
+    decode_base64, encode_base64,
 };
 #[cfg(feature = "sql")]
 use bebox_core::config::check_sql_schema_safety;
 use bebox_core::config::{
     AdminConfig, BranchesConfig, CartridgeSource, CompiledBebox, ProjectSource, SqlMirrorConfig,
-    StreamRoute, WorkerConfig, check_plan_safety, compile_project, pack_cartridge,
-    resolve_project_path, split_handler_ref,
+    StreamRoute, WorkerConfig, check_plan_safety, compile_project, discover_js_module_graph,
+    pack_cartridge, resolve_project_path, split_handler_ref,
 };
 use bebox_core::{
     DurableJournal, JobRow, JobStatus, MAX_STORED_CARTRIDGES, ReadSetCache, RequestStore,
@@ -56,7 +57,7 @@ use unsworn_proto::{HeaderValues, Json as ProtoJson};
 use crate::branch::{
     BeboxBranch, BranchManager, BranchOutboundPolicy, BranchOutbox, BranchRecordedJob,
     BranchRecordedOutbound, BranchRecordedWorkflow, BranchStoredResponse, BranchSummary,
-    CreateBranchRequest, OverlayProjectSource, decode_base64,
+    CreateBranchRequest, OverlayProjectSource,
 };
 #[cfg(feature = "state")]
 use crate::branch::{FusedStateBranch, StateBranch};
@@ -66,7 +67,7 @@ use crate::pku::PkuVault;
 use crate::sql_bridge::{
     AppSql, AppTx, OutboxEntry, SqlReplicator, SqlStreamEvent, SqlWalFrame, merge_rode_read_set,
 };
-use crate::static_files::{StaticAssetSource, serve_static_asset};
+use crate::static_files::{StaticAssetSource, StaticStreamBody, serve_static_asset};
 use crate::wasm::{BranchWasmPool, PRECOMPILED_WASM_MAGIC, WasmHandlerConfig, WasmHandlerRuntime};
 use crate::worker::WorkerRuntime;
 
@@ -222,6 +223,36 @@ impl BoxRng for SystemRng {
     }
 }
 
+/// Pull-based byte stream for streaming `[outbound.*]` HTTP responses (`ctx.fetchStream`).
+pub trait OutboundByteStream: Send {
+    fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String>;
+}
+
+/// Simple in-memory byte stream adapter used by mock/deterministic outbound executors.
+pub struct BufferedByteStream {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl BufferedByteStream {
+    pub fn new(data: Vec<u8>) -> Self {
+        Self { data, pos: 0 }
+    }
+}
+
+impl OutboundByteStream for BufferedByteStream {
+    fn next_chunk(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+        if self.pos >= self.data.len() {
+            return Ok(None);
+        }
+        let cap = max_bytes.max(1);
+        let end = (self.pos + cap).min(self.data.len());
+        let chunk = self.data[self.pos..end].to_vec();
+        self.pos = end;
+        Ok(Some(chunk))
+    }
+}
+
 /// Pluggable outbound service executor (real HTTP/HTTPS in prod, deterministic mock in `bebox-sim`).
 pub trait OutboundExecutor: Send + Sync {
     fn execute(
@@ -260,6 +291,57 @@ pub trait OutboundExecutor: Send + Sync {
             }
         }
         self.execute(service_url, injected_headers, &clean_req)
+    }
+
+    /// Executes a batch of outbound requests concurrently where supported (default: sequential).
+    #[allow(clippy::type_complexity)]
+    fn execute_all(
+        &self,
+        items: Vec<(
+            String,
+            BTreeMap<String, String>,
+            OutboundRequest,
+            Duration,
+            usize,
+        )>,
+    ) -> Result<Vec<OutboundResponse>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        for (url, hdrs, req, timeout, max_resp) in items {
+            out.push(self.execute_with_limits(&url, &hdrs, &req, timeout, max_resp)?);
+        }
+        Ok(out)
+    }
+
+    /// Opens a streaming outbound HTTP response returning `(status, headers, byte_stream)`.
+    #[allow(clippy::type_complexity)]
+    fn execute_stream(
+        &self,
+        service_url: &str,
+        injected_headers: &BTreeMap<String, String>,
+        req: &OutboundRequest,
+        timeout: Duration,
+    ) -> Result<(u16, BTreeMap<String, String>, Box<dyn OutboundByteStream>), String> {
+        let resp = self.execute_with_limits(
+            service_url,
+            injected_headers,
+            req,
+            timeout,
+            16 * 1024 * 1024,
+        )?;
+        let bytes = if let Some(ref b64) = resp.body_base64 {
+            decode_base64(b64)?
+        } else if let Some(s) = resp.body.as_str() {
+            s.as_bytes().to_vec()
+        } else if resp.body.is_null() {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&resp.body).map_err(|e| e.to_string())?
+        };
+        Ok((
+            resp.status,
+            resp.headers,
+            Box::new(BufferedByteStream::new(bytes)),
+        ))
     }
 
     /// Executes an outgoing pipeline HTTP/HTTPS fetch (e.g. remote JWKS `[auth.jwt] url = "https://..."`
@@ -514,6 +596,14 @@ impl CartridgeSlot {
             }
         }
 
+        let js_entries: BTreeSet<String> = handler_files
+            .iter()
+            .filter(|f| !workers.handles_file(f) && is_js_or_ts(f))
+            .cloned()
+            .collect();
+        let discovered_js = discover_js_module_graph(source, &js_entries)?;
+        handler_files.extend(discovered_js);
+
         let allow_aot = source.allows_embedded_aot();
         for file in handler_files {
             if workers.handles_file(&file) {
@@ -530,10 +620,10 @@ impl CartridgeSlot {
                 } else {
                     wasm.register_module(&file, &bytes)?;
                 }
-            } else if is_js_or_ts(&file) {
+            } else if is_js_or_ts(&file) || file.ends_with(".json") {
                 let text = source
                     .read_text(&file)
-                    .ok_or_else(|| format!("could not read JS/TS handler `{file}`"))?;
+                    .ok_or_else(|| format!("could not read JS/TS module `{file}`"))?;
                 js.register_source(&file, text)?;
             }
         }
@@ -574,6 +664,7 @@ impl CartridgeSlot {
         allow_workers: bool,
         branch: Option<&BeboxBranch>,
         shadow_blocked_by_state: &AtomicBool,
+        exec_timeout_ms: Option<u64>,
     ) -> Result<HandlerResponse, CallError> {
         let export_name = handler.name.as_deref().unwrap_or("handler");
         if self.workers.handles_file(&handler.file) {
@@ -613,8 +704,14 @@ impl CartridgeSlot {
         } else if is_js_or_ts(&handler.file) {
             let bp = branch.map(|b| (self.version, &b.js_pool));
             run_blocking_io(|| {
-                self.js
-                    .invoke_with_pool(&handler.file, export_name, req, cap_host, bp)
+                self.js.invoke_with_pool_and_timeout(
+                    &handler.file,
+                    export_name,
+                    req,
+                    cap_host,
+                    bp,
+                    exec_timeout_ms,
+                )
             })
             .map_err(CallError::Handler)
         } else {
@@ -688,11 +785,76 @@ pub struct HandledResponse {
     pub status: StatusCode,
     pub headers: http::HeaderMap,
     pub body: Bytes,
+    /// Present for large disk-backed static assets (`> 2 MiB`) streamed directly from disk
+    /// (`(canonical_path, byte_offset, byte_len)`) without buffering into RAM.
+    pub disk_stream: Option<(PathBuf, u64, u64)>,
     pub route: String,
     pub steps: Vec<String>,
     pub read_set: ReadSet,
     pub logs: Vec<(String, String)>,
     pub cartridge_version: u64,
+}
+
+/// Live handler-driven HTTP/SSE streaming response opened via `ctx.stream.start` / `ctx.stream.sse`.
+pub struct LiveStreamResponse {
+    pub status: StatusCode,
+    pub headers: http::HeaderMap,
+    pub rx: tokio::sync::mpsc::Receiver<Bytes>,
+}
+
+/// Outcome of [`BeboxEngine::handle_request_live`]: either a buffered [`HandledResponse`]
+/// or a live [`LiveStreamResponse`] whose handler is still writing chunks asynchronously.
+#[allow(clippy::large_enum_variant)]
+pub enum LiveHandledResponse {
+    Buffered(HandledResponse),
+    Stream(LiveStreamResponse),
+}
+
+#[derive(Default)]
+struct StreamSinkState {
+    started: bool,
+    closed: bool,
+    status: u16,
+    headers: BTreeMap<String, String>,
+    live_head_tx: Option<tokio::sync::oneshot::Sender<LiveStreamResponse>>,
+    live_chunk_tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    buffered: Vec<u8>,
+}
+
+impl StreamSinkState {
+    fn start(&mut self, status: u16, headers: BTreeMap<String, String>) -> Result<(), String> {
+        if self.started {
+            return Err("response stream has already been started".to_string());
+        }
+        self.started = true;
+        self.status = status;
+        self.headers = headers.clone();
+        if let Some(head_tx) = self.live_head_tx.take() {
+            let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(64);
+            self.live_chunk_tx = Some(chunk_tx);
+            let mut hmap = http::HeaderMap::new();
+            for (k, v) in &headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    http::header::HeaderName::from_bytes(k.as_bytes()),
+                    http::HeaderValue::from_str(v),
+                ) {
+                    hmap.insert(hn, hv);
+                }
+            }
+            let st = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+            let _ = head_tx.send(LiveStreamResponse {
+                status: st,
+                headers: hmap,
+                rx: chunk_rx,
+            });
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.live_chunk_tx.take();
+    }
 }
 
 /// Application `[state]` (`dimedb`) storage engine: single-node embedded `DynamicEngine`,
@@ -956,6 +1118,87 @@ impl AppState {
     }
 }
 
+/// Lightweight lock-free atomic Prometheus metrics collector embedded in [`BeboxEngine`].
+pub struct BeboxMetrics {
+    http_2xx: AtomicU64,
+    http_3xx: AtomicU64,
+    http_4xx: AtomicU64,
+    http_5xx: AtomicU64,
+    http_in_flight: AtomicUsize,
+    http_latency_sum_us: AtomicU64,
+    http_latency_count: AtomicU64,
+    /// Cumulative histogram buckets in microseconds:
+    /// `[1ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 5s, +Inf]`.
+    http_latency_buckets: [AtomicU64; 11],
+}
+
+const LATENCY_BUCKET_BOUNDS_US: [u64; 10] = [
+    1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000,
+];
+
+const LATENCY_BUCKET_LABELS: [&str; 10] = [
+    "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "5",
+];
+
+impl Default for BeboxMetrics {
+    fn default() -> Self {
+        Self {
+            http_2xx: AtomicU64::new(0),
+            http_3xx: AtomicU64::new(0),
+            http_4xx: AtomicU64::new(0),
+            http_5xx: AtomicU64::new(0),
+            http_in_flight: AtomicUsize::new(0),
+            http_latency_sum_us: AtomicU64::new(0),
+            http_latency_count: AtomicU64::new(0),
+            http_latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl BeboxMetrics {
+    #[inline]
+    pub fn inc_in_flight(&self) {
+        self.http_in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_in_flight(&self) {
+        self.http_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn in_flight(&self) -> usize {
+        self.http_in_flight.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn record_http_request(&self, status: u16, latency_us: u64) {
+        match status {
+            200..=299 => {
+                self.http_2xx.fetch_add(1, Ordering::Relaxed);
+            }
+            300..=399 => {
+                self.http_3xx.fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.http_4xx.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.http_5xx.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.http_latency_sum_us
+            .fetch_add(latency_us, Ordering::Relaxed);
+        self.http_latency_count.fetch_add(1, Ordering::Relaxed);
+        for (idx, &bound) in LATENCY_BUCKET_BOUNDS_US.iter().enumerate() {
+            if latency_us <= bound {
+                self.http_latency_buckets[idx].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.http_latency_buckets[10].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The unified single-process `bebox` live stateful kernel.
 /// One incremental timestamped `[state]` (`dimedb`) command WAL frame for S3/R2 PITR.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -994,6 +1237,7 @@ pub struct BeboxEngine {
     pub rng: Arc<dyn BoxRng>,
     pub outbound: Arc<dyn OutboundExecutor>,
     pub branches: BranchManager,
+    pub metrics: BeboxMetrics,
     config_file: String,
     base_memory_files: RwLock<BTreeMap<String, Vec<u8>>>,
     shadow_reports: Mutex<Vec<ShadowReport>>,
@@ -1004,6 +1248,8 @@ pub struct BeboxEngine {
     state_wal_buffer: Mutex<Vec<StateWalFrame>>,
     state_wal_history: Mutex<Vec<StateWalFrame>>,
     sql_wal_buffer: Mutex<Vec<SqlWalFrame>>,
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+    last_recorded_sql_wal_seq: AtomicU64,
     req_seq: AtomicU64,
     dev: bool,
 }
@@ -1308,18 +1554,32 @@ impl BeboxEngine {
             if let Some(lock_bytes) = source.read_bytes("bebox.lock") {
                 initial_memory_files.insert("bebox.lock".to_string(), lock_bytes);
             }
+            let mut js_entries = BTreeSet::new();
             for route in &initial_slot.compiled.unsworn_project.routes {
                 if let Action::Handler(h) = &route.action
                     && !h.file.ends_with(".__sse")
                     && !h.file.ends_with(".__br")
                     && let Some(b) = source.read_bytes(&h.file)
                 {
+                    if is_js_or_ts(&h.file) {
+                        js_entries.insert(h.file.clone());
+                    }
                     initial_memory_files.insert(h.file.clone(), b);
                 }
             }
             for func in initial_slot.compiled.unsworn_project.functions.values() {
                 if let Some(b) = source.read_bytes(&func.handler.file) {
+                    if is_js_or_ts(&func.handler.file) {
+                        js_entries.insert(func.handler.file.clone());
+                    }
                     initial_memory_files.insert(func.handler.file.clone(), b);
+                }
+            }
+            if let Ok(discovered) = discover_js_module_graph(source, &js_entries) {
+                for f in discovered {
+                    if let Some(b) = source.read_bytes(&f) {
+                        initial_memory_files.insert(f, b);
+                    }
                 }
             }
             if let Some(ref sql_cfg) = initial_slot.compiled.sql_config
@@ -1349,6 +1609,7 @@ impl BeboxEngine {
             Arc::new(move || clock_for_cache.now_ms()),
             Arc::clone(&system_db),
         );
+        cache.set_durable_rate_limits(initial_slot.compiled.durable_rate_limits);
         let journal = Arc::new(DurableJournal::with_system_db(Arc::clone(&system_db)));
 
         // Wire `[state]` (`dimedb`)'s live change feed (embedded, fused Tier 0, AND clustered Raft followers!)
@@ -1465,6 +1726,7 @@ impl BeboxEngine {
             rng,
             outbound,
             branches: BranchManager::new(),
+            metrics: BeboxMetrics::default(),
             config_file: config_file.to_string(),
             base_memory_files: RwLock::new(initial_memory_files),
             shadow_reports: Mutex::new(Vec::new()),
@@ -1475,6 +1737,7 @@ impl BeboxEngine {
             state_wal_buffer: Mutex::new(Vec::new()),
             state_wal_history: Mutex::new(Vec::new()),
             sql_wal_buffer: Mutex::new(Vec::new()),
+            last_recorded_sql_wal_seq: AtomicU64::new(0),
             req_seq: AtomicU64::new(1),
             dev,
         });
@@ -1494,14 +1757,185 @@ impl BeboxEngine {
             .enable_wal_capture(Arc::new(move || clk.now_ms()));
     }
 
+    /// Renders Prometheus text exposition metrics (`text/plain; version=0.0.4`) for
+    /// `/_bebox/metrics` covering HTTP traffic, latencies, cache efficiency, jobs/workflows,
+    /// active branches/SSE streams, backup freshness, and cluster leadership.
+    pub fn render_prometheus_metrics(
+        &self,
+        backup_status: Option<&crate::backup::BackupStatus>,
+        cluster_status: Option<(u64, bool, bool)>,
+    ) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(2048);
+        let m = &self.metrics;
+        let now_ms = self.clock.now_ms();
+
+        let _ = writeln!(
+            out,
+            "# HELP bebox_http_requests_total Total HTTP requests handled by status class.\n\
+             # TYPE bebox_http_requests_total counter\n\
+             bebox_http_requests_total{{status_class=\"2xx\"}} {}\n\
+             bebox_http_requests_total{{status_class=\"3xx\"}} {}\n\
+             bebox_http_requests_total{{status_class=\"4xx\"}} {}\n\
+             bebox_http_requests_total{{status_class=\"5xx\"}} {}",
+            m.http_2xx.load(Ordering::Relaxed),
+            m.http_3xx.load(Ordering::Relaxed),
+            m.http_4xx.load(Ordering::Relaxed),
+            m.http_5xx.load(Ordering::Relaxed),
+        );
+        let _ = writeln!(
+            out,
+            "# HELP bebox_http_requests_in_flight Current number of in-flight HTTP requests.\n\
+             # TYPE bebox_http_requests_in_flight gauge\n\
+             bebox_http_requests_in_flight {}",
+            m.in_flight()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP bebox_http_request_duration_seconds HTTP request latency histogram.\n\
+             # TYPE bebox_http_request_duration_seconds histogram"
+        );
+        for (idx, label) in LATENCY_BUCKET_LABELS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "bebox_http_request_duration_seconds_bucket{{le=\"{label}\"}} {}",
+                m.http_latency_buckets[idx].load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "bebox_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {}\n\
+             bebox_http_request_duration_seconds_sum {:.6}\n\
+             bebox_http_request_duration_seconds_count {}",
+            m.http_latency_buckets[10].load(Ordering::Relaxed),
+            (m.http_latency_sum_us.load(Ordering::Relaxed) as f64) / 1_000_000.0,
+            m.http_latency_count.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP bebox_cache_hits_total Total ReadSetCache HTTP cache hits.\n\
+             # TYPE bebox_cache_hits_total counter\n\
+             bebox_cache_hits_total {}\n\
+             # HELP bebox_cache_misses_total Total ReadSetCache HTTP cache misses.\n\
+             # TYPE bebox_cache_misses_total counter\n\
+             bebox_cache_misses_total {}\n\
+             # HELP bebox_cache_invalidations_total Total exact ReadSetCache invalidations.\n\
+             # TYPE bebox_cache_invalidations_total counter\n\
+             bebox_cache_invalidations_total {}\n\
+             # HELP bebox_cache_entries Current number of cached HTTP responses.\n\
+             # TYPE bebox_cache_entries gauge\n\
+             bebox_cache_entries {}",
+            self.cache.hit_count(),
+            self.cache.miss_count(),
+            self.cache.invalidation_count(),
+            self.cache.entry_count(),
+        );
+
+        let (j_pending, j_running, j_dead, w_active, w_failed) =
+            self.system_db.job_and_workflow_counts();
+        let _ = writeln!(
+            out,
+            "# HELP bebox_jobs_pending Pending durable jobs.\n\
+             # TYPE bebox_jobs_pending gauge\n\
+             bebox_jobs_pending {j_pending}\n\
+             # HELP bebox_jobs_running Currently running durable jobs.\n\
+             # TYPE bebox_jobs_running gauge\n\
+             bebox_jobs_running {j_running}\n\
+             # HELP bebox_jobs_dead Dead-lettered durable jobs.\n\
+             # TYPE bebox_jobs_dead gauge\n\
+             bebox_jobs_dead {j_dead}\n\
+             # HELP bebox_workflows_active Active or suspended durable workflows.\n\
+             # TYPE bebox_workflows_active gauge\n\
+             bebox_workflows_active {w_active}\n\
+             # HELP bebox_workflows_failed Failed durable workflows.\n\
+             # TYPE bebox_workflows_failed gauge\n\
+             bebox_workflows_failed {w_failed}"
+        );
+
+        let active_sse = self.stream_tracker.lock().map(|t| t.total).unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "# HELP bebox_sse_streams_active Active reactive SSE streams.\n\
+             # TYPE bebox_sse_streams_active gauge\n\
+             bebox_sse_streams_active {active_sse}\n\
+             # HELP bebox_branches_active Active ephemeral CoW branches.\n\
+             # TYPE bebox_branches_active gauge\n\
+             bebox_branches_active {}\n\
+             # HELP bebox_branches_overlay_bytes Total overlay bytes across active branches.\n\
+             # TYPE bebox_branches_overlay_bytes gauge\n\
+             bebox_branches_overlay_bytes {}\n\
+             # HELP bebox_cartridge_active_version Currently active Cartridge generation.\n\
+             # TYPE bebox_cartridge_active_version gauge\n\
+             bebox_cartridge_active_version {}",
+            self.branches.active_count(now_ms),
+            self.branches.total_overlay_bytes(),
+            self.active_version(),
+        );
+
+        if let Some(bs) = backup_status {
+            let _ = writeln!(
+                out,
+                "# HELP bebox_backup_is_leader Whether this node currently streams backups (1 or 0).\n\
+                 # TYPE bebox_backup_is_leader gauge\n\
+                 bebox_backup_is_leader {}\n\
+                 # HELP bebox_backup_snapshots_retained Retained base snapshots in object storage.\n\
+                 # TYPE bebox_backup_snapshots_retained gauge\n\
+                 bebox_backup_snapshots_retained {}\n\
+                 # HELP bebox_backup_last_snapshot_timestamp_ms Timestamp (ms) of latest snapshot.\n\
+                 # TYPE bebox_backup_last_snapshot_timestamp_ms gauge\n\
+                 bebox_backup_last_snapshot_timestamp_ms {}\n\
+                 # HELP bebox_backup_last_wal_timestamp_ms Timestamp (ms) of latest WAL upload.\n\
+                 # TYPE bebox_backup_last_wal_timestamp_ms gauge\n\
+                 bebox_backup_last_wal_timestamp_ms {}",
+                if bs.is_leader { 1 } else { 0 },
+                bs.total_snapshots,
+                bs.last_snapshot_at_ms,
+                bs.last_wal_flush_at_ms,
+            );
+        }
+
+        if let Some((node_id, is_leader, is_split)) = cluster_status {
+            let _ = writeln!(
+                out,
+                "# HELP bebox_cluster_is_leader Whether this node holds unified Raft leadership (1 or 0).\n\
+                 # TYPE bebox_cluster_is_leader gauge\n\
+                 bebox_cluster_is_leader{{node_id=\"{node_id}\"}} {}\n\
+                 # HELP bebox_cluster_split_leader Whether dual-Raft groups momentarily disagree on leader (1 or 0).\n\
+                 # TYPE bebox_cluster_split_leader gauge\n\
+                 bebox_cluster_split_leader{{node_id=\"{node_id}\"}} {}",
+                if is_leader { 1 } else { 0 },
+                if is_split { 1 } else { 0 },
+            );
+        }
+
+        out
+    }
+
     #[inline]
     pub fn backup_wal_capture_enabled(&self) -> bool {
         self.backup_wal_capture.load(Ordering::Acquire)
     }
 
+    /// Returns `true` when this node holds unified cluster leadership across both
+    /// `SystemDb` Raft and (when `[state]` is clustered) the App `[state]`/`[sql]` Raft group.
+    ///
+    /// In single-node (non-clustered) mode this always returns `true`.
+    #[inline]
+    pub fn is_cluster_leader(&self) -> bool {
+        if !self.system_db.is_leader() {
+            return false;
+        }
+        #[cfg(all(feature = "state", feature = "cluster"))]
+        if let Some(AppState::Cluster(ref c)) = self.state {
+            return c.is_leader();
+        }
+        true
+    }
+
     #[cfg(feature = "state")]
     pub(crate) fn record_state_wal(&self, seq: u64, command: &str, request_id: u128, args: &Value) {
-        if !self.backup_wal_capture_enabled() {
+        if !self.backup_wal_capture_enabled() || !self.system_db.is_leader() {
             return;
         }
         let frame = StateWalFrame {
@@ -1511,11 +1945,27 @@ impl BeboxEngine {
             request_id,
             args: args.clone(),
         };
-        self.state_wal_history.lock().unwrap().push(frame.clone());
+        // Only retain in-memory command history when disk-backed `dimedb` directory
+        // snapshots are unavailable (SimDir / cluster cmdlog fallback). Real disk
+        // embedded engines snapshot directly via `backup_state_dir` (`state.dir.bin`),
+        // avoiding unbounded RAM growth in long-running production processes.
+        let need_cmdlog_history = match &self.state {
+            Some(AppState::Embedded(_)) => self.project_root.is_none(),
+            _ => true,
+        };
+        if need_cmdlog_history {
+            self.state_wal_history.lock().unwrap().push(frame.clone());
+        }
         self.state_wal_buffer.lock().unwrap().push(frame);
     }
 
     pub(crate) fn record_sql_wal(&self, seq: u64, frame: Vec<u8>) {
+        // In clustered mode, SQL replication frames are captured deterministically from
+        // the Raft `on_app_blob` apply callback (`record_sql_wal_from_raft`) so split-leader
+        // and failover transitions never drop or duplicate WAL frames.
+        if self.sql_replicator.get().is_some() {
+            return;
+        }
         if !self.backup_wal_capture_enabled() || frame.is_empty() {
             return;
         }
@@ -1524,6 +1974,36 @@ impl BeboxEngine {
             time_ms: self.clock.now_ms(),
             frame,
         });
+    }
+
+    /// Captures a Raft-committed `rodedb` `ReplicationFrame` directly from `on_app_blob`
+    /// on the backup leader (`system_db.is_leader()`), deduplicated by monotonic `raft_index`.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn record_sql_wal_from_raft(&self, raft_index: u64, frame: &[u8]) {
+        if !self.backup_wal_capture_enabled() || frame.is_empty() || !self.system_db.is_leader() {
+            return;
+        }
+        let prev = self
+            .last_recorded_sql_wal_seq
+            .fetch_max(raft_index, Ordering::AcqRel);
+        if raft_index <= prev {
+            return;
+        }
+        self.sql_wal_buffer.lock().unwrap().push(SqlWalFrame {
+            seq: raft_index,
+            time_ms: self.clock.now_ms(),
+            frame: frame.to_vec(),
+        });
+    }
+
+    /// Prunes in-memory `state_wal_history` entries covered by a completed base snapshot
+    /// (`seq <= up_to_seq`), bounding memory in long-running processes.
+    pub fn prune_state_wal_history(&self, up_to_seq: u64) {
+        let mut hist = self.state_wal_history.lock().unwrap();
+        if hist.is_empty() {
+            return;
+        }
+        hist.retain(|f| f.seq > up_to_seq);
     }
 
     pub fn drain_state_wal(&self) -> Vec<StateWalFrame> {
@@ -2001,9 +2481,12 @@ impl BeboxEngine {
                 let protected = self.system_db.protected_cartridge_versions();
                 prune_slots(&mut next_slots, version, cur.shadow_version, &protected);
                 let next = GenerationSnapshot::build(version, cur.shadow_version, next_slots);
+                let durable_rl = next.active_slot.compiled.durable_rate_limits;
                 let loaded_versions = next.slots.keys().copied().collect();
                 let shadow_version = next.shadow_version;
                 self.generations.store(next);
+                self.cache.set_durable_rate_limits(durable_rl);
+                self.cache.clear();
                 Ok(DeployReceipt {
                     active_version: version,
                     shadow_version,
@@ -2066,9 +2549,12 @@ impl BeboxEngine {
                 self.ensure_mirror_running()?;
                 let next =
                     GenerationSnapshot::build(version, cur.shadow_version, cur.slots.clone());
+                let durable_rl = next.active_slot.compiled.durable_rate_limits;
                 let shadow_version = next.shadow_version;
                 let loaded_versions = next.slots.keys().copied().collect();
                 self.generations.store(next);
+                self.cache.set_durable_rate_limits(durable_rl);
+                self.cache.clear();
                 if persist_to_system_db {
                     let _ = self.system_db.set_active_cartridge(version);
                 }
@@ -2592,6 +3078,7 @@ impl BeboxEngine {
                 false,
                 None,
                 Some(Arc::clone(&branch)),
+                None,
             )
             .await;
 
@@ -2738,6 +3225,7 @@ impl BeboxEngine {
                 false,
                 None,
                 None,
+                None,
             )
             .await;
 
@@ -2825,6 +3313,39 @@ impl BeboxEngine {
         self.handle_request_with_tls(req, peer_ip, false).await
     }
 
+    /// Handles one HTTP/HTTPS request, returning immediately with [`LiveHandledResponse::Stream`]
+    /// if the handler starts a live response stream (`ctx.stream.start` / `ctx.stream.sse`) while
+    /// continuing to drive the handler in the background, or [`LiveHandledResponse::Buffered`]
+    /// for standard buffered/static responses.
+    pub async fn handle_request_live(
+        self: &Arc<Self>,
+        req: http::Request<Bytes>,
+        peer_ip: IpAddr,
+        tls: bool,
+    ) -> LiveHandledResponse {
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<LiveStreamResponse>();
+        let eng = Arc::clone(self);
+        let mut handle = tokio::spawn(async move {
+            eng.handle_request_with_tls_inner(req, peer_ip, tls, Some(head_tx))
+                .await
+        });
+        tokio::select! {
+            biased;
+            Ok(live_stream) = head_rx => LiveHandledResponse::Stream(live_stream),
+            res = &mut handle => {
+                match res {
+                    Ok(resp) => LiveHandledResponse::Buffered(resp),
+                    Err(e) => LiveHandledResponse::Buffered(json_handled_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": format!("request task failed: {e}") }),
+                        String::new(),
+                        self.active_version(),
+                    )),
+                }
+            }
+        }
+    }
+
     /// Handles one HTTP/HTTPS request, resolving `[server].trusted_proxies` (`X-Forwarded-For`)
     /// from `peer_ip` and propagating `tls` into proxy forwarding headers.
     pub async fn handle_request_with_tls(
@@ -2832,6 +3353,17 @@ impl BeboxEngine {
         req: http::Request<Bytes>,
         peer_ip: IpAddr,
         tls: bool,
+    ) -> HandledResponse {
+        self.handle_request_with_tls_inner(req, peer_ip, tls, None)
+            .await
+    }
+
+    async fn handle_request_with_tls_inner(
+        self: &Arc<Self>,
+        req: http::Request<Bytes>,
+        peer_ip: IpAddr,
+        tls: bool,
+        live_stream_tx: Option<tokio::sync::oneshot::Sender<LiveStreamResponse>>,
     ) -> HandledResponse {
         let snap = self.generations.load();
         let active_slot = &snap.active_slot;
@@ -2946,6 +3478,7 @@ impl BeboxEngine {
                 false,
                 None,
                 None,
+                live_stream_tx,
             )
             .await;
 
@@ -2968,6 +3501,7 @@ impl BeboxEngine {
                     shadow_id,
                     true,
                     pre_shadow_tx,
+                    None,
                     None,
                 )
                 .await;
@@ -3008,13 +3542,20 @@ impl BeboxEngine {
         shadow_mode: bool,
         pre_shadow_tx: Option<AppTx>,
         branch: Option<Arc<BeboxBranch>>,
+        live_stream_tx: Option<tokio::sync::oneshot::Sender<LiveStreamResponse>>,
     ) -> (HandledResponse, bool, Option<Value>) {
         let shadow_blocked_by_state = Arc::new(AtomicBool::new(false));
+        let raw_body_bytes = req.body().clone();
+        let stream_sink = Arc::new(Mutex::new(StreamSinkState {
+            live_head_tx: live_stream_tx,
+            ..Default::default()
+        }));
         let host = RequestHost {
             engine: Arc::clone(self),
             slot: Arc::clone(slot),
             raw_headers,
             raw_query,
+            raw_body_bytes,
             req_body_hash,
             seq,
             explicit_id,
@@ -3034,9 +3575,12 @@ impl BeboxEngine {
             replayed_idem: Mutex::new(None),
             pending_idem_store: Mutex::new(None),
             captured_auth: Mutex::new(None),
+            stream_sink: Arc::clone(&stream_sink),
         };
 
         let handled = slot.router.handle(&host, req, client_ip).await;
+        // Close any active response stream sink so live clients receive clean EOF.
+        stream_sink.lock().unwrap().close();
         let steps_out = if self.dev {
             std::mem::take(&mut *host.steps.lock().unwrap())
         } else {
@@ -3063,6 +3607,7 @@ impl BeboxEngine {
                     status: StatusCode::from_u16(stored.status).unwrap_or(StatusCode::OK),
                     headers,
                     body: Bytes::from(stored.body),
+                    disk_stream: None,
                     route: handled.route,
                     steps: steps_out,
                     read_set: ReadSet::default(),
@@ -3074,12 +3619,34 @@ impl BeboxEngine {
             );
         }
 
-        let (resp_parts, resp_body) = handled.response.into_parts();
-        let body_out = match resp_body {
-            Body::Empty => Bytes::new(),
-            Body::Bytes(b) => b,
-            Body::Host(b) => b,
+        let (mut resp_parts, resp_body) = handled.response.into_parts();
+        let (mut body_out, disk_stream) = match resp_body {
+            Body::Empty => (Bytes::new(), None),
+            Body::Bytes(b) => (b, None),
+            Body::Host(StaticStreamBody::Bytes(b)) => (b, None),
+            Body::Host(StaticStreamBody::DiskFile { path, start, len }) => {
+                (Bytes::new(), Some((path, start, len)))
+            }
         };
+        // When a handler used `ctx.stream.start` / `ctx.stream.write` in buffered mode (`bebox-sim`),
+        // apply its streamed status, headers, and buffered bytes onto the returned `HandledResponse`.
+        {
+            let mut sink = stream_sink.lock().unwrap();
+            if sink.started && !sink.buffered.is_empty() || sink.started {
+                if let Ok(st) = StatusCode::from_u16(sink.status) {
+                    resp_parts.status = st;
+                }
+                for (k, v) in &sink.headers {
+                    if let (Ok(hn), Ok(hv)) = (
+                        http::header::HeaderName::from_bytes(k.as_bytes()),
+                        http::HeaderValue::from_str(v),
+                    ) {
+                        resp_parts.headers.insert(hn, hv);
+                    }
+                }
+                body_out = Bytes::from(std::mem::take(&mut sink.buffered));
+            }
+        }
         let exec_ver = host.executed_version.load(Ordering::Acquire);
 
         if !shadow_mode && let Some(pending) = host.pending_idem_store.lock().unwrap().take() {
@@ -3132,7 +3699,7 @@ impl BeboxEngine {
                         req_body_hash: pending.req_body_hash,
                     };
                     let sys = Arc::clone(&self.system_db);
-                    let _ = run_blocking_io(move || {
+                    if let Err(e) = run_blocking_io(move || {
                         sys.put_idempotent_scoped(
                             &pending.principal_scope,
                             &pending.method,
@@ -3140,7 +3707,12 @@ impl BeboxEngine {
                             &pending.idem_key,
                             row,
                         )
-                    });
+                    }) {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to persist Idempotency-Key response in SystemDb"
+                        );
+                    }
                 }
             }
         }
@@ -3161,6 +3733,7 @@ impl BeboxEngine {
                 status: resp_parts.status,
                 headers: resp_parts.headers,
                 body: body_out,
+                disk_stream,
                 route: handled.route,
                 steps: steps_out,
                 read_set: read_set_out,
@@ -3340,6 +3913,7 @@ fn json_handled_error(
         status,
         headers,
         body: Bytes::from(body),
+        disk_stream: None,
         route,
         steps: Vec::new(),
         read_set: ReadSet::default(),
@@ -3780,6 +4354,7 @@ impl BeboxEngine {
         req: &HandlerRequest,
         journal_scope: Option<String>,
         workflow_id: Option<String>,
+        exec_timeout_ms: Option<u64>,
     ) -> Result<BackgroundOutcome, String> {
         let (file, export) = split_handler_ref(handler_raw)?;
         let href = HandlerRef {
@@ -3809,6 +4384,10 @@ impl BeboxEngine {
             branch: None,
             workflow_id,
             workflow_suspend: Arc::clone(&workflow_suspend),
+            open_outbound_streams: Mutex::new(BTreeMap::new()),
+            next_outbound_stream_id: AtomicU64::new(1),
+            stream_sink: None,
+            exec_timeout_ms,
         });
 
         let res = slot.dispatch_handler_sync(
@@ -3821,6 +4400,7 @@ impl BeboxEngine {
             true,
             None,
             &shadow_blocked,
+            exec_timeout_ms,
         );
 
         // If `workflow.sleep` or `workflow.waitEvent` recorded a durable suspension, return it
@@ -3856,6 +4436,10 @@ struct RequestCapHost {
     branch: Option<Arc<BeboxBranch>>,
     workflow_id: Option<String>,
     workflow_suspend: Arc<Mutex<Option<WorkflowSuspend>>>,
+    open_outbound_streams: Mutex<BTreeMap<u64, Box<dyn OutboundByteStream>>>,
+    next_outbound_stream_id: AtomicU64,
+    stream_sink: Option<Arc<Mutex<StreamSinkState>>>,
+    exec_timeout_ms: Option<u64>,
 }
 
 impl RequestCapHost {
@@ -4776,6 +5360,201 @@ impl BoxHost for RequestCapHost {
         self.execute_live_outbound(&svc.url, &svc.headers, svc.timeout, svc.max_response, &req)
     }
 
+    fn fetch_all(&self, reqs: Vec<OutboundRequest>) -> Result<Vec<OutboundResponse>, String> {
+        if reqs.len() <= 1 || self.shadow_mode || self.branch.is_some() {
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                out.push(self.fetch(req)?);
+            }
+            return Ok(out);
+        }
+        // Validate all outbound services and allowlists upfront before unlocking PKU.
+        let mut prepared = Vec::with_capacity(reqs.len());
+        self.engine.pku.with_domain_unlocked(|| {
+            let vault = self.engine.pku.read_all_secrets();
+            for req in reqs {
+                let svc = self
+                    .slot
+                    .compiled
+                    .unsworn_project
+                    .outbound
+                    .get(&req.service)
+                    .ok_or_else(|| format!("outbound service `{}` is not declared", req.service))?;
+                let method = req.method.to_ascii_uppercase();
+                svc.allows(&method, &req.path)?;
+                let mut injected = BTreeMap::new();
+                for (k, v) in &svc.headers {
+                    let resolved = vault
+                        .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
+                        .or_else(|| vault.get(&format!("{}:{k}", req.service)))
+                        .cloned()
+                        .unwrap_or_else(|| v.clone());
+                    injected.insert(k.clone(), resolved);
+                }
+                prepared.push((
+                    svc.url.clone(),
+                    injected,
+                    req,
+                    svc.timeout,
+                    usize::try_from(svc.max_response).unwrap_or(16 * 1024 * 1024),
+                ));
+            }
+            self.engine.outbound.execute_all(prepared)
+        })
+    }
+
+    fn fetch_stream_open(&self, req: OutboundRequest) -> Result<OutboundStreamMeta, String> {
+        if self.shadow_mode {
+            return Err("shadow execution may not fire live outbound calls".to_string());
+        }
+        let svc = self
+            .slot
+            .compiled
+            .unsworn_project
+            .outbound
+            .get(&req.service)
+            .ok_or_else(|| format!("outbound service `{}` is not declared", req.service))?;
+        let method = req.method.to_ascii_uppercase();
+        svc.allows(&method, &req.path)?;
+
+        if let Some(ref br) = self.branch {
+            match &br.outbound {
+                BranchOutboundPolicy::Block => {
+                    return Err(format!(
+                        "ephemeral branch `{}` blocked outbound stream `{} {} {}` (outbound policy = block)",
+                        br.id, method, req.service, req.path
+                    ));
+                }
+                BranchOutboundPolicy::Mock(_) => {
+                    let resp = self.fetch(req)?;
+                    let bytes = if let Some(ref b64) = resp.body_base64 {
+                        decode_base64(b64)?
+                    } else if let Some(s) = resp.body.as_str() {
+                        s.as_bytes().to_vec()
+                    } else if resp.body.is_null() {
+                        Vec::new()
+                    } else {
+                        serde_json::to_vec(&resp.body).map_err(|e| e.to_string())?
+                    };
+                    let id = self.next_outbound_stream_id.fetch_add(1, Ordering::Relaxed);
+                    self.open_outbound_streams
+                        .lock()
+                        .unwrap()
+                        .insert(id, Box::new(BufferedByteStream::new(bytes)));
+                    return Ok(OutboundStreamMeta {
+                        stream_id: id,
+                        status: resp.status,
+                        headers: resp.headers,
+                    });
+                }
+                BranchOutboundPolicy::ReadOnly => {
+                    if !matches!(method.as_str(), "GET" | "HEAD") {
+                        return Err(format!(
+                            "ephemeral branch `{}` blocked non-readonly outbound stream `{} {} {}`",
+                            br.id, method, req.service, req.path
+                        ));
+                    }
+                }
+                BranchOutboundPolicy::Live => {}
+            }
+        }
+
+        let (status, headers, stream) = self.engine.pku.with_domain_unlocked(|| {
+            let vault = self.engine.pku.read_all_secrets();
+            let mut injected = BTreeMap::new();
+            for (k, v) in &svc.headers {
+                let resolved = vault
+                    .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
+                    .or_else(|| vault.get(&format!("{}:{k}", req.service)))
+                    .cloned()
+                    .unwrap_or_else(|| v.clone());
+                injected.insert(k.clone(), resolved);
+            }
+            self.engine
+                .outbound
+                .execute_stream(&svc.url, &injected, &req, svc.timeout)
+        })?;
+        let id = self.next_outbound_stream_id.fetch_add(1, Ordering::Relaxed);
+        self.open_outbound_streams
+            .lock()
+            .unwrap()
+            .insert(id, stream);
+        Ok(OutboundStreamMeta {
+            stream_id: id,
+            status,
+            headers,
+        })
+    }
+
+    fn fetch_stream_read(
+        &self,
+        stream_id: u64,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut streams = self.open_outbound_streams.lock().unwrap();
+        let Some(stream) = streams.get_mut(&stream_id) else {
+            return Err(format!("unknown or closed outbound stream `{stream_id}`"));
+        };
+        let chunk = stream.next_chunk(max_bytes)?;
+        if chunk.is_none() {
+            streams.remove(&stream_id);
+        }
+        Ok(chunk)
+    }
+
+    fn fetch_stream_close(&self, stream_id: u64) -> Result<(), String> {
+        self.open_outbound_streams
+            .lock()
+            .unwrap()
+            .remove(&stream_id);
+        Ok(())
+    }
+
+    fn stream_start(&self, status: u16, headers: BTreeMap<String, String>) -> Result<(), String> {
+        let Some(ref sink) = self.stream_sink else {
+            return Err(
+                "streaming responses are only supported inside HTTP route handlers".to_string(),
+            );
+        };
+        sink.lock().unwrap().start(status, headers)
+    }
+
+    fn stream_write(&self, chunk: &[u8]) -> Result<(), String> {
+        let Some(ref sink) = self.stream_sink else {
+            return Err(
+                "streaming responses are only supported inside HTTP route handlers".to_string(),
+            );
+        };
+        let live_tx = {
+            let mut guard = sink.lock().unwrap();
+            if !guard.started {
+                guard.start(200, BTreeMap::new())?;
+            }
+            if guard.closed {
+                return Err("response stream is already closed".to_string());
+            }
+            if let Some(ref tx) = guard.live_chunk_tx {
+                Some(tx.clone())
+            } else {
+                guard.buffered.extend_from_slice(chunk);
+                None
+            }
+        };
+        if let Some(tx) = live_tx {
+            let data = Bytes::copy_from_slice(chunk);
+            run_blocking_io(|| tx.blocking_send(data))
+                .map_err(|_| "client disconnected from response stream".to_string())?;
+        }
+        Ok(())
+    }
+
+    fn stream_close(&self) -> Result<(), String> {
+        if let Some(ref sink) = self.stream_sink {
+            sink.lock().unwrap().close();
+        }
+        Ok(())
+    }
+
     fn call_fn(&self, name: &str, args: &Value) -> Result<Value, String> {
         if self.call_depth >= MAX_CALL_DEPTH {
             return Err(format!(
@@ -4798,6 +5577,7 @@ impl BoxHost for RequestCapHost {
             query: Map::new(),
             headers: BTreeMap::new(),
             body: args.clone(),
+            raw_body_base64: None,
             auth: Value::Null,
             context: Map::new(),
         };
@@ -4822,6 +5602,10 @@ impl BoxHost for RequestCapHost {
             branch: self.branch.clone(),
             workflow_id: self.workflow_id.clone(),
             workflow_suspend: Arc::clone(&self.workflow_suspend),
+            open_outbound_streams: Mutex::new(BTreeMap::new()),
+            next_outbound_stream_id: AtomicU64::new(1),
+            stream_sink: None,
+            exec_timeout_ms: self.exec_timeout_ms,
         });
 
         let resp = self
@@ -4836,6 +5620,7 @@ impl BoxHost for RequestCapHost {
                 allow_workers,
                 self.branch.as_deref(),
                 &self.shadow_blocked_by_state,
+                self.exec_timeout_ms,
             )
             .map_err(|e| e.to_string())?;
         if resp.status >= 400 {
@@ -5216,6 +6001,7 @@ struct RequestHost {
     slot: Arc<CartridgeSlot>,
     raw_headers: http::HeaderMap,
     raw_query: Option<String>,
+    raw_body_bytes: Bytes,
     req_body_hash: Vec<u8>,
     seq: u64,
     explicit_id: Option<String>,
@@ -5236,6 +6022,7 @@ struct RequestHost {
     replayed_idem: Mutex<Option<(StoredHttpRow, u64)>>,
     pending_idem_store: Mutex<Option<PendingIdemStore>>,
     captured_auth: Mutex<Option<Value>>,
+    stream_sink: Arc<Mutex<StreamSinkState>>,
 }
 
 impl RequestHost {
@@ -5265,9 +6052,9 @@ impl RequestHost {
         export: &'a str,
         request_id: String,
         args: Value,
-    ) -> Pin<Box<dyn Future<Output = Reply<Bytes>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Reply<StaticStreamBody>> + Send + 'a>> {
         Box::pin(async move {
-            let json_reply = |status: u16, body: Value| -> Reply<Bytes> {
+            let json_reply = |status: u16, body: Value| -> Reply<StaticStreamBody> {
                 let mut resp = unsworn_proto::Response::new(request_id.clone(), status);
                 resp.json = Some(ProtoJson::Value(body));
                 Reply::Response {
@@ -5802,7 +6589,7 @@ impl ResponseCache for RequestPipelineStore {
 
 impl PipelineHost for RequestHost {
     type RequestBody = Bytes;
-    type ResponseBody = Bytes;
+    type ResponseBody = StaticStreamBody;
     type Store = RequestPipelineStore;
 
     #[inline]
@@ -5865,10 +6652,15 @@ impl PipelineHost for RequestHost {
         body: Self::ResponseBody,
         limit: usize,
     ) -> Result<Bytes, Self::ResponseBody> {
-        if body.len() <= limit {
-            Ok(body)
-        } else {
-            Err(body)
+        match body {
+            StaticStreamBody::Bytes(b) => {
+                if b.len() <= limit {
+                    Ok(b)
+                } else {
+                    Err(StaticStreamBody::Bytes(b))
+                }
+            }
+            other @ StaticStreamBody::DiskFile { .. } => Err(other),
         }
     }
 
@@ -5877,7 +6669,7 @@ impl PipelineHost for RequestHost {
         handler: &HandlerRef,
         request: unsworn_proto::Request,
         body: Body<Self::RequestBody>,
-        _deadline: Deadline,
+        deadline: Deadline,
     ) -> Result<Reply<Self::ResponseBody>, CallError> {
         let auth = request.context.get("auth").cloned().unwrap_or(Value::Null);
 
@@ -6146,6 +6938,12 @@ impl PipelineHost for RequestHost {
         let method_for_idem = request.method.clone();
         let path_for_idem = request.path.clone();
 
+        let raw_body_base64 = if self.raw_body_bytes.is_empty() {
+            None
+        } else {
+            Some(encode_base64(&self.raw_body_bytes))
+        };
+
         let hreq = HandlerRequest {
             request_id: req_id.clone(),
             method: request.method,
@@ -6154,8 +6952,18 @@ impl PipelineHost for RequestHost {
             query: request.query,
             headers: request.headers,
             body: body_val,
+            raw_body_base64,
             auth,
             context: request.context,
+        };
+
+        let route_timeout_ms = {
+            let rem = deadline.0.saturating_sub(self.monotonic());
+            if rem.is_zero() {
+                None
+            } else {
+                Some((rem.as_millis() as u64).clamp(50, 300_000))
+            }
         };
 
         let allow_workers = self.branch.as_ref().is_none_or(|b| b.allow_workers);
@@ -6178,6 +6986,14 @@ impl PipelineHost for RequestHost {
             branch: self.branch.clone(),
             workflow_id: None,
             workflow_suspend: Arc::new(Mutex::new(None)),
+            open_outbound_streams: Mutex::new(BTreeMap::new()),
+            next_outbound_stream_id: AtomicU64::new(1),
+            stream_sink: if is_main_handler && !self.shadow_mode {
+                Some(Arc::clone(&self.stream_sink))
+            } else {
+                None
+            },
+            exec_timeout_ms: route_timeout_ms,
         });
 
         let on_multi_thread = tokio::runtime::Handle::try_current()
@@ -6196,6 +7012,7 @@ impl PipelineHost for RequestHost {
                 allow_workers,
                 self.branch.as_deref(),
                 &self.shadow_blocked_by_state,
+                route_timeout_ms,
             )?
         } else {
             let slot_run = Arc::clone(&exec_slot);
@@ -6215,6 +7032,7 @@ impl PipelineHost for RequestHost {
                     allow_workers,
                     branch_owned.as_deref(),
                     &shadow_blocked,
+                    route_timeout_ms,
                 )
             })
             .await
@@ -6239,18 +7057,35 @@ impl PipelineHost for RequestHost {
         }
 
         let mut proto_resp = unsworn_proto::Response::new(request.id, hresp.status);
+        let mut has_ct = false;
         for (k, v) in hresp.headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                has_ct = true;
+            }
             proto_resp.headers.insert(k, HeaderValues::One(v));
         }
-        if let Some(j) = hresp.json {
+        let resp_body = if let Some(b64) = hresp.body_base64 {
+            let raw = decode_base64(&b64).map_err(CallError::Handler)?;
+            if !has_ct {
+                proto_resp.headers.insert(
+                    "content-type".to_string(),
+                    HeaderValues::One("application/octet-stream".to_string()),
+                );
+            }
+            Body::Bytes(Bytes::from(raw))
+        } else if let Some(j) = hresp.json {
             proto_resp.json = Some(ProtoJson::Value(j));
+            Body::Empty
         } else if let Some(t) = hresp.text {
             proto_resp.text = Some(t);
-        }
+            Body::Empty
+        } else {
+            Body::Empty
+        };
 
         Ok(Reply::Response {
             response: proto_resp,
-            body: Body::Empty,
+            body: resp_body,
         })
     }
 

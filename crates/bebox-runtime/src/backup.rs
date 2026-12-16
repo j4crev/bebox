@@ -287,7 +287,7 @@ impl BackupManager {
         });
         BackupStatus {
             enabled: self.cfg.enabled,
-            is_leader: self.engine.system_db.is_leader(),
+            is_leader: self.engine.is_cluster_leader(),
             prefix: self.prefix.clone(),
             encrypted: self.encryption_key.is_some(),
             active_snap_id: st.manifest.snapshots.last().map(|s| s.snap_id.clone()),
@@ -304,7 +304,7 @@ impl BackupManager {
     /// Runs one deterministic backup tick (leader-only): takes a base snapshot if due,
     /// flushes incremental WAL segments if due, and prunes expired snapshots.
     pub fn tick_once(&self) -> Result<BackupTickReport, String> {
-        if !self.cfg.enabled || !self.engine.system_db.is_leader() {
+        if !self.cfg.enabled || !self.engine.is_cluster_leader() {
             return Ok(BackupTickReport::default());
         }
 
@@ -346,7 +346,7 @@ impl BackupManager {
     /// Takes an immediate consistent multi-engine base snapshot across `SystemDb`, `[state]`,
     /// and `[sql]`, updates `manifest.json`, and prunes snapshots outside `retention_days`.
     pub fn take_snapshot_now(&self) -> Result<(SnapshotMeta, usize), String> {
-        if !self.engine.system_db.is_leader() {
+        if !self.engine.is_cluster_leader() {
             return Err("backup snapshot may only run on the Raft leader".to_string());
         }
 
@@ -394,6 +394,7 @@ impl BackupManager {
                     encode_envelope(&raw, self.encryption_key.as_ref(), self.next_nonce(now_ms))?;
                 self.store
                     .put(&format!("{snap_prefix}/state.dir.bin"), env)?;
+                self.engine.prune_state_wal_history(seq);
                 (Some(seq), Some("dir".to_string()))
             } else {
                 let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -517,7 +518,7 @@ impl BackupManager {
     /// Flushes all pending incremental WAL frames for `SystemDb`, `[state]`, and `[sql]`
     /// onto the active base snapshot. Re-queues frames cleanly on transient S3/R2 errors.
     pub fn flush_wal_now(&self) -> Result<usize, String> {
-        if !self.engine.system_db.is_leader() {
+        if !self.engine.is_cluster_leader() {
             return Ok(0);
         }
         self.sync_manifest_from_store();

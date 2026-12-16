@@ -132,6 +132,7 @@ export function sendEmail(req, ctx) {
                     status: 503,
                     headers: BTreeMap::new(),
                     body: json!({ "error": "temporary outage" }),
+                    body_base64: None,
                 });
             }
         }
@@ -139,6 +140,7 @@ export function sendEmail(req, ctx) {
             status: 200,
             headers: BTreeMap::new(),
             body: json!({ "ok": true }),
+            body_base64: None,
         })
     });
 
@@ -655,6 +657,7 @@ export function approvalFlow(req, ctx) {
             status: 200,
             headers: BTreeMap::new(),
             body: json!({ "txId": "ch_001" }),
+            body_base64: None,
         })
     });
 

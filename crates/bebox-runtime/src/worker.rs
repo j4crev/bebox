@@ -461,6 +461,7 @@ impl SupervisedWorker {
                 headers: out_headers,
                 json: json_val,
                 text: text_val,
+                body_base64: None,
             })
         };
 

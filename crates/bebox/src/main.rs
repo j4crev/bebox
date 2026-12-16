@@ -9,7 +9,10 @@ use bebox_core::config::{
     EnvFile, FsSource, ProjectSource, compile_project, compile_project_symbolic,
     format_plan_warning, load_dev_env, pack_cartridge, render_sql_plan,
 };
-use bebox_core::{BuildOptimizers, generate_container_image, generate_native_crate};
+use bebox_core::{
+    BeboxDepSource, BuildOptimizers, generate_container_image, generate_native_crate_with_source,
+    is_valid_bebox_workspace,
+};
 use bebox_runtime::wasm::{WasmHandlerConfig, precompile_wasm};
 use bebox_runtime::{
     BoxClock, HttpsClient, SystemClock, build_https_client, build_object_store,
@@ -90,6 +93,11 @@ enum Command {
         /// For `--target image`: override the container image supplying the `bebox` binary.
         #[arg(long)]
         from: Option<String>,
+        /// For `--target native`: path to a local `bebox` source workspace checkout
+        /// (also reads `BEBOX_WORKSPACE_ROOT`). When omitted outside a source checkout,
+        /// `boxc` emits version-pinned remote dependencies automatically.
+        #[arg(long, env = "BEBOX_WORKSPACE_ROOT")]
+        bebox_path: Option<PathBuf>,
     },
     /// Pack `bebox.toml`, handlers, and static assets into a portable `.cartridge` bundle.
     Pack {
@@ -627,12 +635,33 @@ async fn main() -> ExitCode {
             release,
             dist,
             from,
+            bebox_path,
         } => match target.as_str() {
             "native" => {
-                let ws_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../..")
-                    .canonicalize()
-                    .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+                let (dep_source, target_dir) = if let Some(explicit) = bebox_path {
+                    if !is_valid_bebox_workspace(&explicit) {
+                        eprintln!(
+                            "error: `--bebox-path` `{}` is not a valid bebox workspace (missing `crates/bebox-runtime/Cargo.toml`)",
+                            explicit.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    let canon = explicit.canonicalize().unwrap_or(explicit);
+                    let tdir = canon.join("target");
+                    (BeboxDepSource::Workspace(canon), tdir)
+                } else {
+                    let compile_ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+                    if is_valid_bebox_workspace(&compile_ws) {
+                        let canon = compile_ws.canonicalize().unwrap_or(compile_ws);
+                        let tdir = canon.join("target");
+                        (BeboxDepSource::Workspace(canon), tdir)
+                    } else {
+                        (
+                            BeboxDepSource::default_remote(),
+                            cli.dir.join(".bebox/target"),
+                        )
+                    }
+                };
                 let build_dir = cli.dir.join(".bebox/native-build");
 
                 let ts_fn = |path: &str, src: &str| bebox_runtime::ts::transpile_ts(path, src);
@@ -642,11 +671,11 @@ async fn main() -> ExitCode {
                     precompile_wasm: Some(&wasm_fn),
                 };
 
-                let generated = match generate_native_crate(
+                let generated = match generate_native_crate_with_source(
                     &source,
                     &cli.config,
                     &build_dir,
-                    &ws_root,
+                    &dep_source,
                     optimizers,
                 ) {
                     Ok(g) => g,
@@ -656,12 +685,11 @@ async fn main() -> ExitCode {
                     }
                 };
 
-                let shared_target = ws_root.join("target");
                 let mut cmd = std::process::Command::new("cargo");
                 cmd.arg("build")
                     .arg("--manifest-path")
                     .arg(generated.crate_dir.join("Cargo.toml"))
-                    .env("CARGO_TARGET_DIR", &shared_target);
+                    .env("CARGO_TARGET_DIR", &target_dir);
                 let profile_dir = if dist {
                     cmd.arg("--profile").arg("dist");
                     "dist"
@@ -682,7 +710,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
 
-                let built_bin = shared_target.join(profile_dir).join(&generated.binary_name);
+                let built_bin = target_dir.join(profile_dir).join(&generated.binary_name);
                 let final_out =
                     out.unwrap_or_else(|| cli.dir.join("dist").join(&generated.binary_name));
                 if let Some(parent) = final_out.parent() {

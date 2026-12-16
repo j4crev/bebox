@@ -26,6 +26,11 @@ export interface HandlerRequest<
   readonly query: TQuery;
   readonly headers: Record<string, string>;
   readonly body: TBody;
+  /** Exact unmodified raw request bytes (for webhook HMAC verification and binary uploads). */
+  readonly rawBody: Uint8Array;
+  /** Exact unmodified raw request body decoded as UTF-8 text. */
+  rawBodyText(): string;
+  readonly raw_body_base64?: string;
   readonly auth: Record<string, any> | null;
   readonly context: Record<string, any>;
 }
@@ -35,12 +40,18 @@ export interface HandlerResponse<TJson = any> {
   headers?: Record<string, string>;
   json?: TJson;
   text?: string;
+  /** Raw binary response body (images, PDFs, protobuf, downloads). */
+  bytes?: Uint8Array | ArrayBuffer;
+  body_base64?: string;
 }
 
 export interface OutboundResponse<TBody = any> {
   status: number;
   headers: Record<string, string>;
   body: TBody;
+  /** Present when the upstream response returned binary bytes. */
+  readonly bytes?: Uint8Array;
+  body_base64?: string;
 }
 
 export interface StateCallResult<TReply = any> {
@@ -80,7 +91,38 @@ export interface StateClient {
 
 export interface FetchOptions {
   headers?: Record<string, string>;
-  body?: JsonValue;
+  body?: JsonValue | Uint8Array | ArrayBuffer;
+  /** Raw UTF-8 body sent verbatim without JSON encoding (e.g. form-urlencoded, XML, plain text). */
+  bodyText?: string;
+  /** Raw binary body sent verbatim without JSON encoding. */
+  bytes?: Uint8Array | ArrayBuffer;
+}
+
+export interface FetchBatchItem extends FetchOptions {
+  service: string;
+  method: string;
+  path: string;
+}
+
+export interface OutboundStreamHandle extends Iterable<Uint8Array> {
+  readonly status: number;
+  readonly headers: Record<string, string>;
+  read(maxBytes?: number): Uint8Array | null;
+  readText(maxBytes?: number): string | null;
+  close(): void;
+}
+
+export interface ResponseStreamClient {
+  /** Begins a live HTTP response stream with status and headers. */
+  start(status?: number, headers?: Record<string, string>): boolean;
+  /** Begins a `text/event-stream` SSE response stream. */
+  sse(headers?: Record<string, string>): boolean;
+  /** Writes a UTF-8 string or raw binary chunk to the active response stream. */
+  write(chunk: string | Uint8Array | ArrayBuffer): boolean;
+  /** Formats and writes one SSE event (`event:` + `data:`) to the active stream. */
+  event(eventName: string | null, data: string | JsonValue): boolean;
+  /** Closes the response stream cleanly. */
+  close(): boolean;
 }
 
 export interface SqlQueryResult<TRow = Record<string, any>> {
@@ -239,6 +281,24 @@ export interface BeboxContext {
     path: string,
     opts?: FetchOptions,
   ): OutboundResponse<TBody>;
+  /** Executes multiple declared `[outbound.<service>]` calls concurrently. */
+  fetchAll<TBody = any>(requests: FetchBatchItem[]): OutboundResponse<TBody>[];
+  /** Opens a streaming `[outbound.<service>]` response (chunk-by-chunk pull or callback). */
+  fetchStream(
+    service: string,
+    method: string,
+    path: string,
+    opts?: FetchOptions,
+  ): OutboundStreamHandle;
+  fetchStream(
+    service: string,
+    method: string,
+    path: string,
+    opts: FetchOptions | undefined,
+    onChunk: (chunk: Uint8Array, text: string) => void,
+  ): { status: number; headers: Record<string, string> };
+  /** Live HTTP / SSE response streaming sink for handlers. */
+  readonly stream: ResponseStreamClient;
   /** Calls a declared `[[function]]` in-process (any language, zero IPC). */
   call<TResult = any>(name: string, args?: Record<string, any>): TResult;
   /**
@@ -255,7 +315,11 @@ export type BeboxHandler<
 > = (
   req: HandlerRequest<TBody, TParams, TQuery>,
   ctx: BeboxContext,
-) => HandlerResponse | JsonValue | void;
+) =>
+  | HandlerResponse
+  | JsonValue
+  | void
+  | Promise<HandlerResponse | JsonValue | void>;
 
 export function defineHandler<
   TBody = Record<string, any>,

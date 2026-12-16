@@ -312,11 +312,15 @@ fn render_dockerfile(
     }
 
     // Optional Stage A: `boxc` static compilation when Tier 2 `.rs` native handlers exist.
+    // Uses `rust:1-bookworm` (with `cargo`/`rustc`) and copies the prebuilt `bebox` binary
+    // from `{bebox_image}` so `docker build` works out of the box without requiring Rust
+    // inside the minimal `debian:bookworm-slim` runtime image.
     if tier2_native_build {
         let _ = write!(
             out,
             "\n# Tier 2 native Rust (`.rs`) handlers detected: compile slim standalone `boxc` binary.\n\
-             FROM {bebox_image} AS boxc-build\n\
+             FROM rust:1-bookworm AS boxc-build\n\
+             COPY --from={bebox_image} /usr/local/bin/bebox /usr/local/bin/bebox\n\
              WORKDIR /src\n\
              COPY . .\n\
              RUN bebox -c {config_file} build --target native --dist -o /out/{bin_name}\n"

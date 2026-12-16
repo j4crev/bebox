@@ -15,9 +15,9 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-#[cfg(feature = "state")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bebox_abi::CartridgeOp;
 use bebox_core::config::{ClusterConfig, ProjectSource};
@@ -114,6 +114,28 @@ impl SqlReplicator for SysClusterSqlReplicator {
     }
 }
 
+struct AlignThreadGuard {
+    stop: Arc<AtomicBool>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AlignThreadGuard {
+    fn stop_and_join(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut h) = self.handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AlignThreadGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
 /// Live multi-host TCP Raft controller managing System/Cartridge Raft, App `[state]` Raft,
 /// and `[sql]` (`rodedb`) Single-Cluster replication for a [`BeboxEngine`].
 pub struct BeboxClusterNode {
@@ -126,6 +148,7 @@ pub struct BeboxClusterNode {
     app_cluster: Option<Arc<DynamicClusterNode>>,
     has_sql: bool,
     last_applied: Arc<Mutex<Vec<DeployReceipt>>>,
+    align_guard: AlignThreadGuard,
 }
 
 impl BeboxClusterNode {
@@ -258,17 +281,21 @@ impl BeboxClusterNode {
                             error = %e,
                             "failed to apply Raft rodedb ReplicationFrame on sys_consensus"
                         );
+                    } else if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
+                        eng.record_sql_wal_from_raft(raft_index, bytes);
                     }
                     return;
                 }
-                if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade)
-                    && let Err(e) = eng.apply_sql_raft_frame(raft_index, bytes)
-                {
-                    tracing::error!(
-                        raft_index,
-                        error = %e,
-                        "failed to apply Raft rodedb ReplicationFrame"
-                    );
+                if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
+                    if let Err(e) = eng.apply_sql_raft_frame(raft_index, bytes) {
+                        tracing::error!(
+                            raft_index,
+                            error = %e,
+                            "failed to apply Raft rodedb ReplicationFrame"
+                        );
+                    } else {
+                        eng.record_sql_wal_from_raft(raft_index, bytes);
+                    }
                 }
                 return;
             }
@@ -325,17 +352,23 @@ impl BeboxClusterNode {
                 {
                     Some(st) => {
                         let st_blob = Arc::clone(st);
+                        let engine_slot_sql_blob = Arc::clone(&engine_slot);
                         let blob_cb: dimedb_consensus::AppBlobHandler =
                             Arc::new(move |raft_index: u64, bytes: &[u8]| {
-                                if BeboxEngine::is_sql_raft_blob(bytes)
-                                    && let Err(e) =
+                                if BeboxEngine::is_sql_raft_blob(bytes) {
+                                    if let Err(e) =
                                         st_blob.apply_replication_frame(raft_index, bytes)
-                                {
-                                    tracing::error!(
-                                        raft_index,
-                                        error = %e,
-                                        "failed to apply Single-Cluster rodedb ReplicationFrame"
-                                    );
+                                    {
+                                        tracing::error!(
+                                            raft_index,
+                                            error = %e,
+                                            "failed to apply Single-Cluster rodedb ReplicationFrame"
+                                        );
+                                    } else if let Some(eng) =
+                                        engine_slot_sql_blob.get().and_then(Weak::upgrade)
+                                    {
+                                        eng.record_sql_wal_from_raft(raft_index, bytes);
+                                    }
                                 }
                             });
                         let st_exp = Arc::clone(st);
@@ -438,6 +471,50 @@ impl BeboxClusterNode {
         let _ = engine_slot.set(Arc::downgrade(&engine));
         engine.branches.set_node_id(cfg.node_id);
 
+        let align_stop = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "state")]
+        let align_handle = if let Some(ref app) = app_cluster {
+            let stop_bg = Arc::clone(&align_stop);
+            let sys_weak = Arc::downgrade(&sys_consensus);
+            let app_weak = Arc::downgrade(app);
+            let my_id = cfg.node_id;
+            std::thread::Builder::new()
+                .name(format!("bebox-leader-align-{my_id}"))
+                .spawn(move || {
+                    let mut last_transfer: Option<Instant> = None;
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let (Some(sys), Some(app)) = (sys_weak.upgrade(), app_weak.upgrade())
+                        else {
+                            break;
+                        };
+                        if sys.is_leader()
+                            && let Some(app_leader) = app.leader_id()
+                            && app_leader != my_id
+                        {
+                            let due = last_transfer
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(150));
+                            if due {
+                                tracing::info!(
+                                    node_id = my_id,
+                                    target = app_leader,
+                                    "co-locating sys_consensus leadership onto app_cluster leader"
+                                );
+                                sys.transfer_leadership(Some(app_leader));
+                                last_transfer = Some(Instant::now());
+                            }
+                        } else {
+                            last_transfer = None;
+                        }
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
+        #[cfg(not(feature = "state"))]
+        let align_handle: Option<std::thread::JoinHandle<()>> = None;
+
         let cluster_node = Arc::new(Self {
             node_id: cfg.node_id,
             forward_to_leader: cfg.forward_to_leader,
@@ -448,6 +525,10 @@ impl BeboxClusterNode {
             app_cluster,
             has_sql,
             last_applied,
+            align_guard: AlignThreadGuard {
+                stop: align_stop,
+                handle: Mutex::new(align_handle),
+            },
         });
         Ok((engine, cluster_node))
     }
@@ -707,13 +788,79 @@ impl BeboxClusterNode {
         }
     }
 
+    /// Returns `true` when both `sys_consensus` and `app_cluster` are active and
+    /// currently led by different nodes (or only one group has an elected leader).
+    pub fn is_split_leader(&self) -> bool {
+        #[cfg(feature = "state")]
+        if let Some(ref app) = self.app_cluster {
+            let sys_l = self.sys_consensus.leader_id();
+            let app_l = app.leader_id();
+            return match (sys_l, app_l) {
+                (Some(s), Some(a)) => s != a,
+                (None, Some(_)) | (Some(_), None) => true,
+                (None, None) => false,
+            };
+        }
+        false
+    }
+
+    /// Triggers a one-shot leadership transfer of `sys_consensus` onto `app_cluster`'s
+    /// leader if this node currently holds `sys_consensus` leadership while another node
+    /// leads `app_cluster`. Anchoring on the data-plane `app_cluster` avoids stepping down
+    /// active `[state]`/`[sql]` writers during alignment. Returns `true` if a transfer was initiated.
+    pub fn align_leadership_once(&self) -> bool {
+        #[cfg(feature = "state")]
+        if let Some(ref app) = self.app_cluster
+            && self.sys_consensus.is_leader()
+            && let Some(app_leader) = app.leader_id()
+            && app_leader != self.node_id
+        {
+            self.sys_consensus.transfer_leadership(Some(app_leader));
+            return true;
+        }
+        false
+    }
+
+    /// Waits up to `timeout` for `sys_consensus` and (when configured) `app_cluster`
+    /// to converge on the same elected leader `NodeId`.
+    pub fn wait_for_aligned_leader(&self, timeout: Duration) -> Option<NodeId> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let sys_l = self.sys_consensus.leader_id();
+            #[cfg(feature = "state")]
+            let app_l = self.app_cluster.as_ref().map(|c| c.leader_id());
+            #[cfg(not(feature = "state"))]
+            let app_l: Option<Option<NodeId>> = None;
+
+            match (sys_l, app_l) {
+                (Some(s), None) => return Some(s),
+                (Some(s), Some(Some(a))) if s == a => return Some(s),
+                _ => {
+                    self.align_leadership_once();
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Returns receipts of all Raft-replicated CartridgeOps applied on this node.
     pub fn applied_receipts(&self) -> Vec<DeployReceipt> {
         self.last_applied.lock().unwrap().clone()
     }
 
-    /// Gracefully stops both the App `[state]`/`[sql]` and System/Cartridge Raft nodes.
+    /// Stops the background leadership-alignment thread immediately (safe to call on `&self`
+    /// during graceful shutdown before releasing the final `Arc<BeboxClusterNode>`).
+    pub fn stop_alignment(&self) {
+        self.align_guard.stop_and_join();
+    }
+
+    /// Gracefully stops the leadership-alignment thread and both the App `[state]`/`[sql]`
+    /// and System/Cartridge Raft nodes.
     pub fn close(self) {
+        self.align_guard.stop_and_join();
         #[cfg(feature = "state")]
         if let Some(app) = self.app_cluster
             && let Ok(inner) = Arc::try_unwrap(app)
