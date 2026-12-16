@@ -1,11 +1,11 @@
 name: Release
 
 # A `v*` tag builds the `bebox` CLI binaries, container image (`ghcr.io`),
-# and (when its version matches the tag) Python package, publishes them to a
-# GitHub Release, and publishes any SDKs updated for that release (Rust
-# `bebox-sdk` on crates.io, Go submodule tag `sdk/go/v*` when `sdk/go/`
-# changed, npm `@bebox/sdk`, PyPI `bebox`). Unchanged SDKs whose version does
-# not match the tag are skipped instead of failing the release.
+# and (when its version is not yet on PyPI) Python package, publishes them to a
+# GitHub Release, and publishes any independently versioned SDK whose manifest
+# version is not yet published on its registry (Rust `bebox-sdk` on crates.io,
+# Go submodule tag `sdk/go/v*` when `sdk/go/` changed, npm `@bebox/sdk`, PyPI
+# `bebox`). Already-published SDK versions are skipped instead of failing.
 # Running it by hand (`workflow_dispatch`) builds, tests, and uploads all
 # artifacts without publishing.
 on:
@@ -168,6 +168,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       should_publish: ${{ steps.version.outputs.should_publish }}
+      pkg_version: ${{ steps.version.outputs.pkg_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -175,19 +176,24 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Check Python SDK version against tag
+      - name: Check whether Python SDK version is already on PyPI
         id: version
         run: |
+          PKG_VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('sdk/python/pyproject.toml', 'rb'))['project']['version'])")"
+          echo "pkg_version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            PKG_VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('sdk/python/pyproject.toml', 'rb'))['project']['version'])")"
-            TAG_VERSION="${GITHUB_REF_NAME#v}"
-            if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
-              echo "sdk/python/pyproject.toml version ($PKG_VERSION) does not match tag ($TAG_VERSION); skipping Python SDK build and publish."
+            STATUS="$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/bebox/${PKG_VERSION}/json")"
+            if [ "$STATUS" = "200" ]; then
+              echo "PyPI already has bebox ${PKG_VERSION}; skipping Python SDK build and publish."
               echo "should_build=false" >> "$GITHUB_OUTPUT"
               echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            else
+            elif [ "$STATUS" = "404" ]; then
+              echo "bebox ${PKG_VERSION} is not yet on PyPI; building and publishing."
               echo "should_build=true" >> "$GITHUB_OUTPUT"
               echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Unexpected HTTP ${STATUS} from PyPI when checking bebox ${PKG_VERSION}" >&2
+              exit 1
             fi
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -353,17 +359,21 @@ jobs:
         with:
           node-version: 24
 
-      - name: Check JS SDK version against tag
+      - name: Check whether JS SDK version is already on npm
         id: version
         working-directory: sdk/js
         run: |
           PKG_VERSION="$(node -p "require('./package.json').version")"
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$PKG_VERSION" != "$TAG_VERSION" ]; then
-            echo "sdk/js/package.json version ($PKG_VERSION) does not match tag ($TAG_VERSION); skipping npm publish."
+          STATUS="$(curl -sS --retry 3 --retry-delay 2 -o /dev/null -w '%{http_code}' "https://registry.npmjs.org/@bebox%2Fsdk/${PKG_VERSION}")"
+          if [ "$STATUS" = "200" ]; then
+            echo "npm already has @bebox/sdk@${PKG_VERSION}; skipping npm publish."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$STATUS" = "404" ]; then
+            echo "@bebox/sdk@${PKG_VERSION} is not yet on npm; publishing."
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected HTTP ${STATUS} from npm when checking @bebox/sdk@${PKG_VERSION}" >&2
+            exit 1
           fi
 
       - name: Verify package contents
@@ -399,13 +409,14 @@ jobs:
           name: python-sdk
           path: dist
 
-      - name: Verify wheel version matches tag
+      - name: Verify wheel version matches package manifest
+        env:
+          PKG_VERSION: ${{ needs.build-python.outputs.pkg_version }}
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
           shopt -s nullglob
-          wheels=(dist/bebox-"${TAG_VERSION}"-*.whl)
+          wheels=(dist/bebox-"${PKG_VERSION}"-*.whl)
           if [ "${#wheels[@]}" -eq 0 ]; then
-            echo "No wheels matching version ${TAG_VERSION} in dist/" >&2
+            echo "No wheels matching version ${PKG_VERSION} in dist/" >&2
             ls -la dist/
             exit 1
           fi
@@ -433,16 +444,20 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Check crate version against tag
+      - name: Check whether crate version is already on crates.io
         id: version
         run: |
           CRATE_VERSION="$(cargo metadata --no-deps --format-version 1 | python3 -c "import sys,json; pkgs={p['name']:p['version'] for p in json.load(sys.stdin)['packages']}; print(pkgs['bebox-sdk'])")"
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          if [ "$CRATE_VERSION" != "$TAG_VERSION" ]; then
-            echo "sdk/rust/Cargo.toml version ($CRATE_VERSION) does not match tag ($TAG_VERSION); skipping crates.io publish."
+          STATUS="$(curl -sS --retry 3 --retry-delay 2 -A "bebox-release-ci (https://github.com/j4crev/bebox)" -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/bebox-sdk/${CRATE_VERSION}")"
+          if [ "$STATUS" = "200" ]; then
+            echo "crates.io already has bebox-sdk ${CRATE_VERSION}; skipping crates.io publish."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
-          else
+          elif [ "$STATUS" = "404" ]; then
+            echo "bebox-sdk ${CRATE_VERSION} is not yet on crates.io; publishing."
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Unexpected HTTP ${STATUS} from crates.io when checking bebox-sdk ${CRATE_VERSION}" >&2
+            exit 1
           fi
 
       - name: Check registry auth mode
