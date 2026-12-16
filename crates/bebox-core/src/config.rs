@@ -783,6 +783,73 @@ impl Default for BranchesConfig {
     }
 }
 
+fn default_blob_region() -> String {
+    "auto".to_string()
+}
+
+fn default_max_blob_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+/// First-class object/blob storage bucket configured under `[blobs.<name>]` in `bebox.toml`.
+///
+/// Supports zero-config local disk storage (`dir`), S3/Cloudflare R2/MinIO (`bucket` + `endpoint`),
+/// and deterministic in-memory `SimObjectStore` in `bebox-sim` / `bebox test`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct BlobBucketConfig {
+    /// Local filesystem directory when storing blobs on disk (default: `data/blobs/<name>`).
+    #[serde(default)]
+    pub dir: Option<String>,
+    /// S3/R2 bucket name (enables SigV4 S3 backend unless `endpoint` starts with `file://`).
+    #[serde(default)]
+    pub bucket: Option<String>,
+    /// Optional custom S3/R2 endpoint (`https://<acct>.r2.cloudflarestorage.com` or `file:///path`).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// S3 region (defaults to `"auto"` for R2).
+    #[serde(default = "default_blob_region")]
+    pub region: String,
+    /// Optional key prefix applied to all objects in this bucket.
+    #[serde(default)]
+    pub prefix: Option<String>,
+    /// AWS/R2 Access Key ID (supports `{env.VAR}`).
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    /// AWS/R2 Secret Access Key (supports `{env.VAR}`).
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    /// Optional STS session token (supports `{env.VAR}`).
+    #[serde(default)]
+    pub session_token: Option<String>,
+    /// Force path-style addressing (`https://endpoint/bucket/key`).
+    #[serde(default)]
+    pub force_path_style: Option<bool>,
+    /// Optional public base URL used when presigning local/CDN buckets.
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Maximum single object size in bytes (default: 64 MiB).
+    #[serde(default = "default_max_blob_bytes")]
+    pub max_object_bytes: usize,
+}
+
+impl Default for BlobBucketConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            bucket: None,
+            endpoint: None,
+            region: default_blob_region(),
+            prefix: None,
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            force_path_style: None,
+            public_url: None,
+            max_object_bytes: default_max_blob_bytes(),
+        }
+    }
+}
+
 /// Compiled result of a `bebox.toml` project.
 pub struct CompiledBebox {
     pub app: AppConfig,
@@ -793,6 +860,7 @@ pub struct CompiledBebox {
     pub cluster: Option<ClusterConfig>,
     pub tls: Option<TlsConfig>,
     pub backup: Option<BackupConfig>,
+    pub blobs: BTreeMap<String, BlobBucketConfig>,
     pub workers: BTreeMap<String, WorkerConfig>,
     pub state_config: Option<StateConfig>,
     #[cfg(feature = "state")]
@@ -2045,6 +2113,46 @@ fn compile_project_inner(
         None => Vec::new(),
     };
 
+    let mut blobs: BTreeMap<String, BlobBucketConfig> = match table.remove("blobs") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[blobs]` section: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    for (bname, bcfg) in &mut blobs {
+        if bname.trim().is_empty() {
+            return Err("`[blobs.<name>]` bucket name cannot be empty".to_string());
+        }
+        if let Some(ref v) = bcfg.dir {
+            bcfg.dir = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = bcfg.bucket {
+            bcfg.bucket = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = bcfg.endpoint {
+            bcfg.endpoint = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        bcfg.region = resolve_env_template(source, &bcfg.region, symbolic)?;
+        if let Some(ref v) = bcfg.prefix {
+            bcfg.prefix = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = bcfg.access_key_id {
+            bcfg.access_key_id = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = bcfg.secret_access_key {
+            bcfg.secret_access_key = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = bcfg.session_token {
+            bcfg.session_token = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if let Some(ref v) = bcfg.public_url {
+            bcfg.public_url = Some(resolve_env_template(source, v, symbolic)?);
+        }
+        if bcfg.max_object_bytes == 0 {
+            return Err(format!("`[blobs.{bname}].max_object_bytes` must be >= 1"));
+        }
+    }
+
     let mut admin: AdminConfig = match table.remove("admin") {
         Some(v) => v
             .try_into()
@@ -2849,6 +2957,7 @@ fn compile_project_inner(
         cluster,
         tls,
         backup,
+        blobs,
         workers,
         state_config,
         #[cfg(feature = "state")]
@@ -3110,6 +3219,16 @@ fn is_allowed_bebox_env_path(path: &str) -> bool {
             | "backup.encryption_key"
     ) || (path.starts_with("workers.")
         && (path.ends_with(".url") || path.ends_with(".cwd") || path.contains(".env.")))
+        || (path.starts_with("blobs.")
+            && (path.ends_with(".dir")
+                || path.ends_with(".bucket")
+                || path.ends_with(".endpoint")
+                || path.ends_with(".region")
+                || path.ends_with(".prefix")
+                || path.ends_with(".access_key_id")
+                || path.ends_with(".secret_access_key")
+                || path.ends_with(".session_token")
+                || path.ends_with(".public_url")))
 }
 
 fn check_toml_env_recursive(
@@ -3154,7 +3273,7 @@ fn check_toml_env_recursive(
 fn validate_bebox_native_env_usage(table: &toml::Table) -> Result<(), String> {
     const NATIVE_SECTIONS: &[&str] = &[
         "app", "state", "sql", "stream", "job", "cron", "workflow", "admin", "branches", "cluster",
-        "tls", "backup", "workers",
+        "tls", "backup", "blobs", "workers",
     ];
     for &sec in NATIVE_SECTIONS {
         if let Some(val) = table.get(sec) {

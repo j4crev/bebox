@@ -1498,6 +1498,232 @@ fn build_bootstrap_script() -> String {
     close: () => hostCall("stream.close", {{}}),
   }});
 
+  const blobsApi = {{
+    put: (bucket, key, data, opts) => {{
+      const o = typeof opts === "string" ? {{ contentType: opts }} : (opts || {{}});
+      const bytes = toUint8Array(data);
+      const res = hostCall("blobs.put", {{
+        bucket: String(bucket),
+        key: String(key),
+        data_base64: bytesToBase64(bytes),
+        content_type: o.contentType || o.content_type || null,
+      }});
+      if (res && res.content_type !== undefined) res.contentType = res.content_type;
+      return res;
+    }},
+    get: (bucket, key) => {{
+      const res = hostCall("blobs.get", {{ bucket: String(bucket), key: String(key) }});
+      if (!res) return null;
+      let cachedBytes = null;
+      const obj = {{
+        bucket: res.bucket,
+        key: res.key,
+        size: res.size,
+        contentType: res.content_type || "application/octet-stream",
+        content_type: res.content_type || "application/octet-stream",
+        body_base64: res.body_base64,
+        get bytes() {{
+          if (cachedBytes === null) cachedBytes = base64ToBytes(res.body_base64);
+          return cachedBytes;
+        }},
+        text() {{
+          return new TextDecoder().decode(this.bytes);
+        }},
+        json() {{
+          return JSON.parse(this.text());
+        }},
+      }};
+      return obj;
+    }},
+    head: (bucket, key) => {{
+      const res = hostCall("blobs.head", {{ bucket: String(bucket), key: String(key) }});
+      if (res && res.content_type !== undefined) res.contentType = res.content_type;
+      return res;
+    }},
+    delete: (bucket, key) => Boolean(hostCall("blobs.delete", {{ bucket: String(bucket), key: String(key) }})),
+    list: (bucket, prefix = "") => hostCall("blobs.list", {{ bucket: String(bucket), prefix: String(prefix || "") }}),
+    presign: (bucket, method, key, expiresInSecs = 300) => hostCall("blobs.presign", {{
+      bucket: String(bucket),
+      method: String(method || "GET"),
+      key: String(key),
+      expires_in_secs: Math.max(1, Math.floor(Number(expiresInSecs || 300))),
+    }}),
+    presignGet: (bucket, key, expiresInSecs = 300) => hostCall("blobs.presign", {{
+      bucket: String(bucket),
+      method: "GET",
+      key: String(key),
+      expires_in_secs: Math.max(1, Math.floor(Number(expiresInSecs || 300))),
+    }}),
+    presignPut: (bucket, key, expiresInSecs = 300) => hostCall("blobs.presign", {{
+      bucket: String(bucket),
+      method: "PUT",
+      key: String(key),
+      expires_in_secs: Math.max(1, Math.floor(Number(expiresInSecs || 300))),
+    }}),
+  }};
+
+  function indexOfBytes(haystack, needle, fromIndex) {{
+    const hLen = haystack.length;
+    const nLen = needle.length;
+    if (nLen === 0) return fromIndex;
+    outer: for (let i = fromIndex; i <= hLen - nLen; i++) {{
+      for (let j = 0; j < nLen; j++) {{
+        if (haystack[i + j] !== needle[j]) continue outer;
+      }}
+      return i;
+    }}
+    return -1;
+  }}
+
+  function parseHeaderParams(raw) {{
+    const out = {{}};
+    const parts = raw.split(";");
+    for (let i = 1; i < parts.length; i++) {{
+      const p = parts[i].trim();
+      const eq = p.indexOf("=");
+      if (eq <= 0) continue;
+      const k = p.slice(0, eq).trim().toLowerCase();
+      let v = p.slice(eq + 1).trim();
+      if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {{
+        v = v.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+      }}
+      out[k] = v;
+    }}
+    return out;
+  }}
+
+  function parseRequestFormData(reqObj) {{
+    const headers = reqObj.headers || {{}};
+    let contentType = "";
+    for (const k of Object.keys(headers)) {{
+      if (k.toLowerCase() === "content-type") {{
+        contentType = String(headers[k] || "");
+        break;
+      }}
+    }}
+    const lowerCt = contentType.toLowerCase();
+    const fields = {{}};
+    const allEntries = [];
+    const files = [];
+
+    function makeResult() {{
+      return {{
+        fields,
+        files,
+        get(name) {{
+          const key = String(name);
+          for (const [k, v] of allEntries) if (k === key) return v;
+          return null;
+        }},
+        getAll(name) {{
+          const key = String(name);
+          return allEntries.filter(([k]) => k === key).map(([, v]) => v);
+        }},
+        getFile(name) {{
+          const key = String(name);
+          for (const f of files) if (f.name === key) return f;
+          return null;
+        }},
+        entries() {{
+          return allEntries.slice();
+        }},
+      }};
+    }}
+
+    if (lowerCt.includes("application/x-www-form-urlencoded")) {{
+      const params = new URLSearchParams(reqObj.rawBodyText());
+      for (const [k, v] of params.entries()) {{
+        fields[k] = v;
+        allEntries.push([k, v]);
+      }}
+      return makeResult();
+    }}
+
+    if (!lowerCt.includes("multipart/form-data")) {{
+      throw new Error("req.formData() requires Content-Type: multipart/form-data or application/x-www-form-urlencoded");
+    }}
+    const ctParams = parseHeaderParams(contentType);
+    const boundary = ctParams.boundary;
+    if (!boundary) {{
+      throw new Error("multipart/form-data Content-Type missing boundary parameter");
+    }}
+
+    const raw = reqObj.rawBody;
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const delim = enc.encode("--" + boundary);
+    const crlfcrlf = new Uint8Array([13, 10, 13, 10]);
+    const lflf = new Uint8Array([10, 10]);
+
+    let pos = indexOfBytes(raw, delim, 0);
+    if (pos < 0) return makeResult();
+
+    while (pos >= 0) {{
+      pos += delim.length;
+      if (pos + 1 < raw.length && raw[pos] === 45 && raw[pos + 1] === 45) {{
+        break; // closing `--`
+      }}
+      if (pos + 1 < raw.length && raw[pos] === 13 && raw[pos + 1] === 10) {{
+        pos += 2;
+      }} else if (pos < raw.length && raw[pos] === 10) {{
+        pos += 1;
+      }} else {{
+        break;
+      }}
+
+      const nextDelim = indexOfBytes(raw, delim, pos);
+      if (nextDelim < 0) break;
+
+      let partEnd = nextDelim;
+      if (partEnd >= 2 && raw[partEnd - 2] === 13 && raw[partEnd - 1] === 10) {{
+        partEnd -= 2;
+      }} else if (partEnd >= 1 && raw[partEnd - 1] === 10) {{
+        partEnd -= 1;
+      }}
+
+      let headerEnd = indexOfBytes(raw, crlfcrlf, pos);
+      let bodyStart = headerEnd >= 0 ? headerEnd + 4 : -1;
+      if (headerEnd < 0 || headerEnd >= partEnd) {{
+        headerEnd = indexOfBytes(raw, lflf, pos);
+        bodyStart = headerEnd >= 0 ? headerEnd + 2 : -1;
+      }}
+      if (headerEnd >= 0 && bodyStart <= partEnd) {{
+        const headerText = dec.decode(raw.subarray(pos, headerEnd));
+        const partHeaders = {{}};
+        for (const line of headerText.split(/\r?\n/)) {{
+          const colon = line.indexOf(":");
+          if (colon > 0) {{
+            partHeaders[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+          }}
+        }}
+        const disp = partHeaders["content-disposition"] || "";
+        const dispParams = parseHeaderParams(disp);
+        const fieldName = dispParams.name || "";
+        const partBytes = raw.slice(bodyStart, partEnd);
+        if (dispParams.filename !== undefined) {{
+          const fileObj = {{
+            name: fieldName,
+            filename: dispParams.filename,
+            contentType: partHeaders["content-type"] || "application/octet-stream",
+            size: partBytes.length,
+            bytes: partBytes,
+            text() {{ return dec.decode(this.bytes); }},
+            base64() {{ return bytesToBase64(this.bytes); }},
+          }};
+          files.push(fileObj);
+          allEntries.push([fieldName, fileObj]);
+        }} else {{
+          const val = dec.decode(partBytes);
+          fields[fieldName] = val;
+          allEntries.push([fieldName, val]);
+        }}
+      }}
+      pos = nextDelim;
+    }}
+
+    return makeResult();
+  }}
+
   const callFn = (name, args) => hostCall("call", {{ name, args: args || {{}} }});
   const multiCommitFn = (stateCommand, requestId, stateArgs, sql, sqlParams) =>
     hostCall("multi_commit", {{
@@ -1582,6 +1808,11 @@ fn build_bootstrap_script() -> String {
         __req.rawBody = new Uint8Array(0);
         __req.rawBodyText = function() {{ return ""; }};
       }}
+      let cachedFormData = null;
+      __req.formData = function() {{
+        if (cachedFormData === null) cachedFormData = parseRequestFormData(__req);
+        return cachedFormData;
+      }};
       const __ctx = Object.freeze({{
         requestId: __req.request_id,
         version: __beboxVersion,
@@ -1591,6 +1822,7 @@ fn build_bootstrap_script() -> String {
         log: logFn,
         state: stateApi,
         sql: sqlApi,
+        blobs: blobsApi,
         jobs: jobsApi,
         workflows: workflowsApi,
         workflow: workflowApi,
@@ -1626,6 +1858,7 @@ fn build_bootstrap_script() -> String {
   globalThis.__bebox_freeze_intrinsics = function() {{
     Object.freeze(stateApi);
     Object.freeze(sqlApi);
+    Object.freeze(blobsApi);
     Object.freeze(Object.prototype);
     Object.freeze(Array.prototype);
     Object.freeze(Function.prototype);

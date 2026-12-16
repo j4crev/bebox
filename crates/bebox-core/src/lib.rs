@@ -25,12 +25,13 @@ pub use tier0::{can_fuse_tier0_sql, generate_tier0_sql_module};
 
 pub use cache::{ReadSetCache, RequestStore};
 pub use config::{
-    AdminConfig, AppConfig, BackupConfig, CartridgeSource, ClusterConfig, ClusterPeer,
-    CompiledBebox, CronConfig, CronMisfire, EnvFile, JobConfig, LETS_ENCRYPT_PRODUCTION_DIRECTORY,
-    LETS_ENCRYPT_STAGING_DIRECTORY, SqlConfig, SqlMirrorConfig, StateConfig, StreamRoute,
-    TlsConfig, WorkerConfig, WorkflowConfig, check_plan_safety, compile_project,
-    compile_project_symbolic, discover_js_module_graph, load_dev_env, pack_cartridge, parse_dotenv,
-    parse_env_expr, resolve_js_module_specifier, resolve_project_path, split_handler_ref,
+    AdminConfig, AppConfig, BackupConfig, BlobBucketConfig, CartridgeSource, ClusterConfig,
+    ClusterPeer, CompiledBebox, CronConfig, CronMisfire, EnvFile, JobConfig,
+    LETS_ENCRYPT_PRODUCTION_DIRECTORY, LETS_ENCRYPT_STAGING_DIRECTORY, SqlConfig, SqlMirrorConfig,
+    StateConfig, StreamRoute, TlsConfig, WorkerConfig, WorkflowConfig, check_plan_safety,
+    compile_project, compile_project_symbolic, discover_js_module_graph, load_dev_env,
+    pack_cartridge, parse_dotenv, parse_env_expr, resolve_js_module_specifier,
+    resolve_project_path, split_handler_ref,
 };
 #[cfg(feature = "sql")]
 pub use config::{CompiledSqlQuery, check_sql_schema_safety, format_plan_warning, render_sql_plan};
