@@ -136,6 +136,8 @@ pub struct WasmHandlerRuntime {
     #[cfg(feature = "wasm")]
     modules: RwLock<HashMap<String, Arc<LoadedModule>>>,
     #[cfg(feature = "wasm")]
+    epoch_started: AtomicBool,
+    #[cfg(feature = "wasm")]
     epoch_stop: Arc<AtomicBool>,
 }
 
@@ -156,9 +158,27 @@ impl WasmHandlerRuntime {
             let engine =
                 Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
             let linker = Arc::new(build_shared_linker(&engine)?);
-            let epoch_stop = Arc::new(AtomicBool::new(false));
-            let tick_engine = engine.clone();
-            let tick_stop = Arc::clone(&epoch_stop);
+            Ok(Self {
+                engine,
+                linker,
+                config,
+                modules: RwLock::new(HashMap::new()),
+                epoch_started: AtomicBool::new(false),
+                epoch_stop: Arc::new(AtomicBool::new(false)),
+            })
+        }
+        #[cfg(not(feature = "wasm"))]
+        {
+            let _ = config;
+            Ok(Self {})
+        }
+    }
+
+    #[cfg(feature = "wasm")]
+    fn ensure_epoch_ticker_started(&self) {
+        if !self.epoch_started.swap(true, Ordering::AcqRel) {
+            let tick_engine = self.engine.clone();
+            let tick_stop = Arc::clone(&self.epoch_stop);
             let _ = std::thread::Builder::new()
                 .name("bebox-wasm-epoch".to_string())
                 .spawn(move || {
@@ -168,18 +188,6 @@ impl WasmHandlerRuntime {
                         tick_engine.increment_epoch();
                     }
                 });
-            Ok(Self {
-                engine,
-                linker,
-                config,
-                modules: RwLock::new(HashMap::new()),
-                epoch_stop,
-            })
-        }
-        #[cfg(not(feature = "wasm"))]
-        {
-            let _ = config;
-            Ok(Self {})
         }
     }
 
@@ -251,6 +259,7 @@ impl WasmHandlerRuntime {
 
     #[cfg(feature = "wasm")]
     fn insert_compiled_module(&self, path: &str, module: Module) -> Result<(), String> {
+        self.ensure_epoch_ticker_started();
         let instance_pre = self
             .linker
             .instantiate_pre(&module)
