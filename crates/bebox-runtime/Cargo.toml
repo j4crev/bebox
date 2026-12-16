@@ -27,11 +27,14 @@ tls = [
 arc-swap = { workspace = true }
 bebox-abi = { workspace = true }
 bebox-core = { path = "../bebox-core", default-features = false }
+brotli = { version = "8", default-features = false, features = ["std"] }
 bytes = { workspace = true }
 dimedb = { workspace = true }
 dimedb-consensus = { workspace = true, optional = true }
 dimedb-wasm = { workspace = true, optional = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 h3 = { version = "0.0.8", optional = true }
 h3-quinn = { version = "0.0.10", optional = true }
 http = { workspace = true }
@@ -53,8 +56,10 @@ serde_json = { workspace = true }
 sha2 = "0.10"
 tokio = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 tracing = { workspace = true }
 unsworn-core = { workspace = true }
 unsworn-proto = { workspace = true }
 wasmtime = { version = "51.0.0", default-features = false, features = ["runtime"], optional = true }
 webpki-roots = "1"
+zstd = "0.13"

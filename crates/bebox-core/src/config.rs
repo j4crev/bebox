@@ -850,6 +850,77 @@ impl Default for BlobBucketConfig {
     }
 }
 
+fn default_ws_max_message_bytes() -> usize {
+    1024 * 1024
+}
+
+fn default_ws_ping_interval_secs() -> u64 {
+    30
+}
+
+/// First-class `[[ws]]` WebSocket endpoint declared in `bebox.toml`.
+///
+/// Preflight upgrade handshakes pass through the full `unsworn-core` security
+/// pipeline (`auth`, `require`, `ip`, `cors`, `rate_limit`, credential revocation,
+/// and `bebox plan --diff` safety gates) before upgrading to RFC 6455 WebSockets.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WsRoute {
+    /// Route path (supports `{param}` path parameters, e.g. `"/ws/rooms/{room}"`).
+    pub path: String,
+    /// Handler module path (e.g. `"handlers/chat.ts"` exporting `onConnect`/`onMessage`/`onClose`,
+    /// or `"handlers/chat.ts#handle"` for a single unified handler function).
+    pub handler: String,
+    /// Optional `unsworn` auth scheme override (e.g. `"jwt"`, `"api"`, `"none"`).
+    /// Inherits `[defaults].auth` or the sole `[auth.*]` scheme when omitted.
+    #[serde(default)]
+    pub auth: Option<String>,
+    /// Optional `unsworn` claim/role authorization policy (`require = { ... }`).
+    #[serde(default)]
+    pub require: Option<toml::Value>,
+    /// Optional `unsworn` IP policy (`ip = { ... }`).
+    #[serde(default)]
+    pub ip: Option<toml::Value>,
+    /// Optional `unsworn` CORS policy (`cors = ...`).
+    #[serde(default)]
+    pub cors: Option<toml::Value>,
+    /// Optional `unsworn` rate limit policy (`rate_limit = ...`).
+    #[serde(default)]
+    pub rate_limit: Option<toml::Value>,
+    /// Maximum incoming WebSocket message size in bytes (default: 1 MiB).
+    #[serde(default = "default_ws_max_message_bytes")]
+    pub max_message_bytes: usize,
+    /// Maximum concurrent WebSocket connections per client IP (default: 64).
+    #[serde(default)]
+    pub max_connections_per_ip: Option<usize>,
+    /// Keepalive WebSocket ping interval in seconds (`0` disables server pings; default: 30).
+    #[serde(default = "default_ws_ping_interval_secs")]
+    pub ping_interval_secs: u64,
+}
+
+impl WsRoute {
+    /// Matches a concrete HTTP request path against this `[[ws]]` route pattern,
+    /// extracting any `{param}` path parameters.
+    pub fn match_path(&self, req_path: &str) -> Option<BTreeMap<String, String>> {
+        let pat_segs: Vec<&str> = self.path.trim_matches('/').split('/').collect();
+        let req_segs: Vec<&str> = req_path.trim_matches('/').split('/').collect();
+        if pat_segs.len() != req_segs.len() {
+            return None;
+        }
+        let mut params = BTreeMap::new();
+        for (p, r) in pat_segs.iter().zip(req_segs.iter()) {
+            if let Some(name) = p.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                if r.is_empty() {
+                    return None;
+                }
+                params.insert(name.to_string(), (*r).to_string());
+            } else if p != r {
+                return None;
+            }
+        }
+        Some(params)
+    }
+}
+
 /// Compiled result of a `bebox.toml` project.
 pub struct CompiledBebox {
     pub app: AppConfig,
@@ -874,6 +945,7 @@ pub struct CompiledBebox {
     #[cfg(feature = "sql")]
     pub sql_queries: Vec<CompiledSqlQuery>,
     pub streams: Vec<StreamRoute>,
+    pub ws_routes: Vec<WsRoute>,
     pub jobs: Vec<JobConfig>,
     pub crons: Vec<CronConfig>,
     pub workflows: Vec<WorkflowConfig>,
@@ -1289,7 +1361,10 @@ pub fn pack_cartridge(
     for route in &compiled.unsworn_project.routes {
         match &route.action {
             project::Action::Handler(h) => {
-                if !h.file.ends_with(".__sse") && !h.file.ends_with(".__br") {
+                if !h.file.ends_with(".__sse")
+                    && !h.file.ends_with(".__ws")
+                    && !h.file.ends_with(".__br")
+                {
                     files.insert(normalize_rel(&h.file));
                 }
             }
@@ -1342,6 +1417,14 @@ pub fn pack_cartridge(
         if let Ok((file, _)) = split_handler_ref(&wf.handler) {
             files.insert(file);
         }
+    }
+    for ws in &compiled.ws_routes {
+        let file = ws
+            .handler
+            .split_once('#')
+            .map(|(f, _)| normalize_rel(f))
+            .unwrap_or_else(|| normalize_rel(&ws.handler));
+        files.insert(file);
     }
     if let Some(state_cfg) = &compiled.state_config {
         if let Some(s) = &state_cfg.schema {
@@ -1937,7 +2020,10 @@ impl project::Host for SynthesizedHost<'_> {
     fn read(&self, path: &str) -> Option<String> {
         if path == self.virtual_config_name {
             Some(self.virtual_config_toml.to_string())
-        } else if path == "__bebox_stream.__sse" || path == "__bebox_branch.__br" {
+        } else if path == "__bebox_stream.__sse"
+            || path == "__bebox_ws.__ws"
+            || path == "__bebox_branch.__br"
+        {
             Some(String::new())
         } else {
             self.source.read_text(path)
@@ -1947,6 +2033,7 @@ impl project::Host for SynthesizedHost<'_> {
     fn exists(&self, path: &str) -> bool {
         path == self.virtual_config_name
             || path == "__bebox_stream.__sse"
+            || path == "__bebox_ws.__ws"
             || path == "__bebox_branch.__br"
             || self.source.exists(path)
     }
@@ -2089,6 +2176,13 @@ fn compile_project_inner(
         Some(v) => v
             .try_into()
             .map_err(|e| format!("invalid `[[stream]]` section: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let ws_routes: Vec<WsRoute> = match table.remove("ws") {
+        Some(v) => v
+            .try_into()
+            .map_err(|e| format!("invalid `[[ws]]` section: {e}"))?,
         None => Vec::new(),
     };
 
@@ -2745,6 +2839,19 @@ fn compile_project_inner(
             );
             rt_table.insert("bebox_sse".into(), TomlValue::Table(t));
         }
+        // Register virtual WebSocket preflight runtime (`__bebox_ws.__ws`) when `[[ws]]` is used.
+        if !ws_routes.is_empty() && !claims_ext(rt_table, ".__ws") {
+            let mut t = toml::Table::new();
+            t.insert(
+                "extensions".into(),
+                TomlValue::Array(vec![TomlValue::String(".__ws".into())]),
+            );
+            t.insert(
+                "command".into(),
+                TomlValue::String("bebox-in-process-ws".into()),
+            );
+            rt_table.insert("bebox_ws".into(), TomlValue::Table(t));
+        }
         // Register virtual MCP branch tool runtime (`__bebox_branch.__br`) when `[mcp]` and
         // `[branches.mcp].enabled = true` are configured.
         let inject_branch_mcp = has_mcp_table && branches.enabled && branches.mcp.enabled;
@@ -2867,6 +2974,118 @@ fn compile_project_inner(
         }
     }
 
+    // 4b-ii. Synthesize first-class `GET` preflight routes for every `[[ws]]` WebSocket
+    //        endpoint so `unsworn-core` enforces auth, CORS, IP, rate limits, and
+    //        `bebox plan --diff` safety gates on every WebSocket upgrade handshake.
+    if !ws_routes.is_empty() {
+        let has_default_auth = table
+            .get("defaults")
+            .and_then(TomlValue::as_table)
+            .is_some_and(|d| d.contains_key("auth"));
+        let declared_auth_schemes: Vec<String> = table
+            .get("auth")
+            .and_then(TomlValue::as_table)
+            .map(|a| a.keys().cloned().collect())
+            .unwrap_or_default();
+
+        let route_entry = table
+            .entry("route")
+            .or_insert_with(|| TomlValue::Array(Vec::new()));
+        if let Some(route_arr) = route_entry.as_array_mut() {
+            let mut seen_ws_paths = std::collections::BTreeSet::new();
+            for ws in &ws_routes {
+                if !ws.path.starts_with('/') {
+                    return Err(format!("`[[ws]]` path `{}` must start with `/`", ws.path));
+                }
+                if !seen_ws_paths.insert(ws.path.clone()) {
+                    return Err(format!("duplicate `[[ws]]` path `{}`", ws.path));
+                }
+                if ws.path.starts_with("/_bebox/") || ws.path == "/_bebox" {
+                    return Err(format!(
+                        "`[[ws]]` path `{}` cannot use reserved `/_bebox` prefix",
+                        ws.path
+                    ));
+                }
+                let handler_file = ws
+                    .handler
+                    .split_once('#')
+                    .map(|(f, _)| normalize_rel(f))
+                    .unwrap_or_else(|| normalize_rel(&ws.handler));
+                if !source.exists(&handler_file) {
+                    return Err(format!(
+                        "`[[ws]]` `{}` handler file `{handler_file}` does not exist",
+                        ws.path
+                    ));
+                }
+                if ws.max_message_bytes == 0 {
+                    return Err(format!(
+                        "`[[ws]]` `{}` `max_message_bytes` must be >= 1",
+                        ws.path
+                    ));
+                }
+                let already_has_route = route_arr.iter().any(|r| {
+                    let same_path = r.get("path").and_then(TomlValue::as_str) == Some(&ws.path);
+                    let single_get = r
+                        .get("method")
+                        .and_then(TomlValue::as_str)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
+                    let multi_get =
+                        r.get("methods")
+                            .and_then(TomlValue::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter().any(|v| {
+                                    v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
+                                })
+                            });
+                    same_path && (single_get || multi_get)
+                });
+                if already_has_route {
+                    return Err(format!(
+                        "`[[ws]]` `{}` collides with an existing `GET` route or `[[stream]]` on the same path",
+                        ws.path
+                    ));
+                }
+                let mut r_tbl = toml::Table::new();
+                r_tbl.insert("path".into(), TomlValue::String(ws.path.clone()));
+                r_tbl.insert("method".into(), TomlValue::String("GET".into()));
+                r_tbl.insert(
+                    "handler".into(),
+                    TomlValue::String("__bebox_ws.__ws#upgrade".into()),
+                );
+                if let Some(ref explicit_auth) = ws.auth {
+                    r_tbl.insert("auth".into(), TomlValue::String(explicit_auth.clone()));
+                } else if !has_default_auth {
+                    if declared_auth_schemes.len() == 1 {
+                        r_tbl.insert(
+                            "auth".into(),
+                            TomlValue::String(declared_auth_schemes[0].clone()),
+                        );
+                    } else if declared_auth_schemes.len() > 1 {
+                        return Err(format!(
+                            "`[[ws]]` `{}` must set `auth = \"<scheme>\"` (or `[defaults].auth`) when multiple `[auth.*]` schemes are declared",
+                            ws.path
+                        ));
+                    } else {
+                        r_tbl.insert("auth".into(), TomlValue::String("none".into()));
+                    }
+                }
+                if let Some(ref req_policy) = ws.require {
+                    r_tbl.insert("require".into(), req_policy.clone());
+                }
+                if let Some(ref ip_policy) = ws.ip {
+                    r_tbl.insert("ip".into(), ip_policy.clone());
+                }
+                if let Some(ref cors_policy) = ws.cors {
+                    r_tbl.insert("cors".into(), cors_policy.clone());
+                }
+                if let Some(ref rl_policy) = ws.rate_limit {
+                    r_tbl.insert("rate_limit".into(), rl_policy.clone());
+                }
+                route_arr.push(TomlValue::Table(r_tbl));
+            }
+        }
+    }
+
     // 4c. Synthesize opt-in MCP-native CoW branch tools (`[branches.mcp].enabled = true`)
     //     directly into `[mcp].tool` so `unsworn-core` handles discovery (`tools/list`),
     //     OAuth scopes, Origin/IP checks, rate limits, and JSON Schema validation uniformly!
@@ -2971,6 +3190,7 @@ fn compile_project_inner(
         #[cfg(feature = "sql")]
         sql_queries,
         streams,
+        ws_routes,
         jobs,
         crons,
         workflows,
@@ -3272,8 +3492,8 @@ fn check_toml_env_recursive(
 
 fn validate_bebox_native_env_usage(table: &toml::Table) -> Result<(), String> {
     const NATIVE_SECTIONS: &[&str] = &[
-        "app", "state", "sql", "stream", "job", "cron", "workflow", "admin", "branches", "cluster",
-        "tls", "backup", "blobs", "workers",
+        "app", "state", "sql", "stream", "ws", "job", "cron", "workflow", "admin", "branches",
+        "cluster", "tls", "backup", "blobs", "workers",
     ];
     for &sec in NATIVE_SECTIONS {
         if let Some(val) = table.get(sec) {

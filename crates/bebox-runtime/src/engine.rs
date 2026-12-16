@@ -562,6 +562,8 @@ impl CartridgeSlot {
         for route in &compiled.unsworn_project.routes {
             if let Action::Handler(h) = &route.action
                 && !h.file.ends_with(".__sse")
+                && !h.file.ends_with(".__ws")
+                && !h.file.ends_with(".__br")
             {
                 handler_files.insert(h.file.clone());
             }
@@ -595,6 +597,14 @@ impl CartridgeSlot {
             if let Ok((file, _)) = split_handler_ref(&wf.handler) {
                 handler_files.insert(file);
             }
+        }
+        for ws in &compiled.ws_routes {
+            let file = ws
+                .handler
+                .split_once('#')
+                .map(|(f, _)| f.trim_start_matches("./").replace('\\', "/"))
+                .unwrap_or_else(|| ws.handler.trim_start_matches("./").replace('\\', "/"));
+            handler_files.insert(file);
         }
 
         let js_entries: BTreeSet<String> = handler_files
@@ -1240,6 +1250,7 @@ pub struct BeboxEngine {
     pub rng: Arc<dyn BoxRng>,
     pub outbound: Arc<dyn OutboundExecutor>,
     blobs: RwLock<BlobStoreRegistry>,
+    pub ws_hub: Arc<crate::ws::BeboxWsHub>,
     pub branches: BranchManager,
     pub metrics: BeboxMetrics,
     config_file: String,
@@ -1562,6 +1573,7 @@ impl BeboxEngine {
             for route in &initial_slot.compiled.unsworn_project.routes {
                 if let Action::Handler(h) = &route.action
                     && !h.file.ends_with(".__sse")
+                    && !h.file.ends_with(".__ws")
                     && !h.file.ends_with(".__br")
                     && let Some(b) = source.read_bytes(&h.file)
                 {
@@ -1577,6 +1589,19 @@ impl BeboxEngine {
                         js_entries.insert(func.handler.file.clone());
                     }
                     initial_memory_files.insert(func.handler.file.clone(), b);
+                }
+            }
+            for ws in &initial_slot.compiled.ws_routes {
+                let file = ws
+                    .handler
+                    .split_once('#')
+                    .map(|(f, _)| f.trim_start_matches("./").replace('\\', "/"))
+                    .unwrap_or_else(|| ws.handler.trim_start_matches("./").replace('\\', "/"));
+                if let Some(b) = source.read_bytes(&file) {
+                    if is_js_or_ts(&file) {
+                        js_entries.insert(file.clone());
+                    }
+                    initial_memory_files.insert(file, b);
                 }
             }
             if let Ok(discovered) = discover_js_module_graph(source, &js_entries) {
@@ -1738,6 +1763,7 @@ impl BeboxEngine {
             rng,
             outbound,
             blobs: RwLock::new(initial_blobs),
+            ws_hub: Arc::new(crate::ws::BeboxWsHub::new()),
             branches: BranchManager::new(),
             metrics: BeboxMetrics::default(),
             config_file: config_file.to_string(),
@@ -3354,6 +3380,186 @@ impl BeboxEngine {
         Ok((filter_key, preflight_resp.headers, permit))
     }
 
+    /// Runs full `unsworn` gateway authentication, IP/CORS/rate-limit checks, credential
+    /// revocation, and atomic global + per-IP concurrent WebSocket caps before upgrading
+    /// a `[[ws]]` connection to RFC 6455 WebSockets.
+    #[allow(clippy::result_large_err)]
+    pub async fn authorize_ws_request(
+        self: &Arc<Self>,
+        ws_cfg: &bebox_core::WsRoute,
+        req: http::Request<Bytes>,
+        peer_ip: IpAddr,
+        is_tls: bool,
+    ) -> Result<(Value, http::HeaderMap, crate::ws::WsPermit), HandledResponse> {
+        let snap = self.generations.load();
+        let active_slot = &snap.active_slot;
+        let raw_query = req.uri().query().map(String::from);
+        let route_path = req.uri().path().to_string();
+        let client_ip = active_slot.client_ip.resolve(peer_ip, req.headers());
+        let per_ip_limit = ws_cfg
+            .max_connections_per_ip
+            .unwrap_or(crate::ws::DEFAULT_MAX_WS_CONNECTIONS_PER_IP);
+
+        if let Some(revoked) =
+            self.check_revoked_credential(active_slot, req.headers(), raw_query.as_deref())
+        {
+            return Err(revoked_handled_response(
+                revoked,
+                route_path,
+                active_slot.version,
+                self.dev,
+            ));
+        }
+
+        let trusted_peer = active_slot.client_ip.trusts(peer_ip);
+        let seq = self.req_seq.fetch_add(1, Ordering::Relaxed);
+        let raw_headers = req.headers().clone();
+
+        let (preflight_resp, _, captured_auth) = self
+            .run_on_slot(
+                active_slot,
+                req,
+                raw_headers,
+                raw_query,
+                Vec::new(),
+                client_ip,
+                trusted_peer,
+                is_tls,
+                seq,
+                None,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        if preflight_resp.status != StatusCode::OK {
+            return Err(preflight_resp);
+        }
+
+        let permit = self
+            .ws_hub
+            .try_acquire_permit(client_ip, per_ip_limit)
+            .map_err(|(code, msg)| {
+                json_handled_error(
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+                    json!({ "error": msg }),
+                    route_path.clone(),
+                    active_slot.version,
+                )
+            })?;
+
+        Ok((
+            captured_auth.unwrap_or(Value::Null),
+            preflight_resp.headers,
+            permit,
+        ))
+    }
+
+    /// Dispatches one WebSocket lifecycle event (`onConnect`, `onMessage`, `onClose`) against
+    /// the active Cartridge slot's handler module with full `ctx.*` (`sql`, `state`, `blobs`,
+    /// `jobs`, `ws`, `fetch`) capabilities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_ws_event(
+        self: &Arc<Self>,
+        ws_cfg: &bebox_core::WsRoute,
+        conn_id: &str,
+        event: &str,
+        body: Value,
+        raw_body_base64: Option<String>,
+        auth: Value,
+        params: BTreeMap<String, String>,
+        query: Map<String, Value>,
+        headers: BTreeMap<String, String>,
+    ) -> Result<Option<HandlerResponse>, String> {
+        let slot = self.active_slot();
+        let (file, explicit_export) = match ws_cfg.handler.split_once('#') {
+            Some((f, e)) => (
+                f.trim_start_matches("./").replace('\\', "/"),
+                Some(e.trim().to_string()),
+            ),
+            None => (
+                ws_cfg.handler.trim_start_matches("./").replace('\\', "/"),
+                None,
+            ),
+        };
+        let export_name = explicit_export.clone().unwrap_or_else(|| event.to_string());
+        let href = unsworn_core::policy::HandlerRef {
+            raw: format!("{file}#{export_name}"),
+            file,
+            name: Some(export_name),
+            runtime: String::new(),
+        };
+        let mut param_map = Map::new();
+        for (k, v) in params {
+            param_map.insert(k, Value::String(v));
+        }
+        let mut ctx_map = Map::new();
+        ctx_map.insert("conn_id".to_string(), Value::String(conn_id.to_string()));
+        ctx_map.insert("ws_event".to_string(), Value::String(event.to_string()));
+        let req = HandlerRequest {
+            request_id: self.next_unique_id("ws"),
+            method: "WS".to_string(),
+            path: ws_cfg.path.clone(),
+            params: param_map,
+            query,
+            headers,
+            body,
+            raw_body_base64,
+            auth,
+            context: ctx_map,
+        };
+        let shadow_blocked = Arc::new(AtomicBool::new(false));
+        let cap_host: Arc<dyn BoxHost> = Arc::new(RequestCapHost {
+            engine: Arc::clone(self),
+            slot: Arc::clone(&slot),
+            request_id: req.request_id.clone(),
+            journal_scope: None,
+            ephemeral_journal: Arc::new(Mutex::new(BTreeMap::new())),
+            call_depth: 0,
+            read_set: Arc::new(Mutex::new(ReadSet::default())),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            shadow_mode: false,
+            shadow_blocked_by_state: Arc::clone(&shadow_blocked),
+            open_txs: Mutex::new(BTreeMap::new()),
+            staged_outbox: Mutex::new(BTreeMap::new()),
+            shadow_tx: Arc::new(Mutex::new(None)),
+            shadow_tx_ids: Mutex::new(BTreeSet::new()),
+            next_tx_id: AtomicU64::new(1),
+            branch: None,
+            workflow_id: None,
+            workflow_suspend: Arc::new(Mutex::new(None)),
+            open_outbound_streams: Mutex::new(BTreeMap::new()),
+            next_outbound_stream_id: AtomicU64::new(1),
+            stream_sink: None,
+            ws_conn_id: Some(conn_id.to_string()),
+            exec_timeout_ms: Some(slot.js.max_exec_ms()),
+        });
+        match slot.dispatch_handler_sync(
+            &href,
+            &req,
+            cap_host,
+            &self.native,
+            &self.pku,
+            false,
+            true,
+            None,
+            &shadow_blocked,
+            Some(slot.js.max_exec_ms()),
+        ) {
+            Ok(resp) => Ok(Some(resp)),
+            Err(CallError::Handler(msg))
+                if explicit_export.is_none()
+                    && matches!(event, "onConnect" | "onClose")
+                    && msg.contains("not found in module") =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Handles one HTTP request through the full `unsworn-core` pipeline,
     /// `SystemDb` revocation, post-auth scoped idempotency, version-pinned
     /// durable workflows, and optional live shadow execution.
@@ -4439,6 +4645,7 @@ impl BeboxEngine {
             open_outbound_streams: Mutex::new(BTreeMap::new()),
             next_outbound_stream_id: AtomicU64::new(1),
             stream_sink: None,
+            ws_conn_id: None,
             exec_timeout_ms,
         });
 
@@ -4491,6 +4698,7 @@ struct RequestCapHost {
     open_outbound_streams: Mutex<BTreeMap<u64, Box<dyn OutboundByteStream>>>,
     next_outbound_stream_id: AtomicU64,
     stream_sink: Option<Arc<Mutex<StreamSinkState>>>,
+    ws_conn_id: Option<String>,
     exec_timeout_ms: Option<u64>,
 }
 
@@ -4666,6 +4874,25 @@ fn guess_blob_mime(key: &str) -> Option<String> {
         _ => "application/octet-stream",
     };
     Some(mime.to_string())
+}
+
+fn ws_value_to_command(
+    data: &Value,
+    is_binary: bool,
+) -> Result<crate::ws::WsOutboundCommand, String> {
+    if is_binary {
+        let b64 = data
+            .as_str()
+            .ok_or_else(|| "binary WebSocket payload must be base64 string".to_string())?;
+        let bytes = decode_base64(b64)?;
+        Ok(crate::ws::WsOutboundCommand::Binary(bytes))
+    } else {
+        let text = match data {
+            Value::String(s) => s.clone(),
+            other => serde_json::to_string(other).map_err(|e| e.to_string())?,
+        };
+        Ok(crate::ws::WsOutboundCommand::Text(text))
+    }
 }
 
 impl BoxHost for RequestCapHost {
@@ -5749,6 +5976,7 @@ impl BoxHost for RequestCapHost {
             open_outbound_streams: Mutex::new(BTreeMap::new()),
             next_outbound_stream_id: AtomicU64::new(1),
             stream_sink: None,
+            ws_conn_id: self.ws_conn_id.clone(),
             exec_timeout_ms: self.exec_timeout_ms,
         });
 
@@ -6322,6 +6550,71 @@ impl BoxHost for RequestCapHost {
             "key": clean_key,
             "expires_in_secs": expires_in_secs,
         }))
+    }
+
+    fn ws_send(
+        &self,
+        conn_id: Option<&str>,
+        data: &Value,
+        is_binary: bool,
+    ) -> Result<bool, String> {
+        if self.shadow_mode {
+            return Err("shadow execution may not send live WebSocket frames".to_string());
+        }
+        let target = conn_id
+            .or(self.ws_conn_id.as_deref())
+            .ok_or_else(|| "ws.send requires `connId` outside a [[ws]] handler".to_string())?;
+        let cmd = ws_value_to_command(data, is_binary)?;
+        Ok(self.engine.ws_hub.send(target, cmd))
+    }
+
+    fn ws_broadcast(
+        &self,
+        room: &str,
+        data: &Value,
+        is_binary: bool,
+        exclude_self: bool,
+    ) -> Result<usize, String> {
+        if self.shadow_mode {
+            return Err("shadow execution may not broadcast live WebSocket frames".to_string());
+        }
+        let cmd = ws_value_to_command(data, is_binary)?;
+        let exclude = if exclude_self {
+            self.ws_conn_id.as_deref()
+        } else {
+            None
+        };
+        Ok(self.engine.ws_hub.broadcast(room, cmd, exclude))
+    }
+
+    fn ws_join(&self, room: &str) -> Result<bool, String> {
+        let conn_id = self
+            .ws_conn_id
+            .as_deref()
+            .ok_or_else(|| "ws.join may only be called inside a [[ws]] handler".to_string())?;
+        Ok(self.engine.ws_hub.join(conn_id, room))
+    }
+
+    fn ws_leave(&self, room: &str) -> Result<bool, String> {
+        let conn_id = self
+            .ws_conn_id
+            .as_deref()
+            .ok_or_else(|| "ws.leave may only be called inside a [[ws]] handler".to_string())?;
+        Ok(self.engine.ws_hub.leave(conn_id, room))
+    }
+
+    fn ws_close(&self, code: u16, reason: &str) -> Result<bool, String> {
+        let conn_id = self
+            .ws_conn_id
+            .as_deref()
+            .ok_or_else(|| "ws.close may only be called inside a [[ws]] handler".to_string())?;
+        Ok(self.engine.ws_hub.send(
+            conn_id,
+            crate::ws::WsOutboundCommand::Close {
+                code,
+                reason: reason.to_string(),
+            },
+        ))
     }
 
     fn log(&self, level: &str, message: &str) {
@@ -7035,9 +7328,9 @@ impl PipelineHost for RequestHost {
             });
         }
 
-        // Virtual `[[stream]]` SSE preflight route (`BBX-01`): `unsworn` has already
-        // validated auth, IP rules, CORS, and rate limits; capture `auth` and return `200`.
-        if handler.file == "__bebox_stream.__sse" {
+        // Virtual `[[stream]]` SSE & `[[ws]]` WebSocket preflight routes (`BBX-01`): `unsworn`
+        // has already validated auth, IP rules, CORS, and rate limits; capture `auth` and return `200`.
+        if handler.file == "__bebox_stream.__sse" || handler.file == "__bebox_ws.__ws" {
             *self.captured_auth.lock().unwrap() = Some(auth);
             let proto_resp = unsworn_proto::Response::new(request.id, 200);
             return Ok(Reply::Response {
@@ -7346,6 +7639,7 @@ impl PipelineHost for RequestHost {
             } else {
                 None
             },
+            ws_conn_id: None,
             exec_timeout_ms: route_timeout_ms,
         });
 

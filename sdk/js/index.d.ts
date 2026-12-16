@@ -137,6 +137,25 @@ export interface BlobsClient {
   presignPut(bucket: string, key: string, expiresInSecs?: number): PresignedUrl;
 }
 
+export interface WsClient {
+  /** Sends a text, JSON, or binary frame to the current WebSocket connection. */
+  send(data: string | JsonValue | Uint8Array | ArrayBuffer): boolean;
+  /** Sends a text, JSON, or binary frame to a specific connection ID (works from HTTP/job handlers too). */
+  sendTo(connId: string, data: string | JsonValue | Uint8Array | ArrayBuffer): boolean;
+  /** Broadcasts a frame to all connections in `room` (works from both WS and HTTP/job handlers). */
+  broadcast(
+    room: string,
+    data: string | JsonValue | Uint8Array | ArrayBuffer,
+    opts?: { excludeSelf?: boolean },
+  ): number;
+  /** Subscribes the current WebSocket connection to `room`. */
+  join(room: string): boolean;
+  /** Unsubscribes the current WebSocket connection from `room`. */
+  leave(room: string): boolean;
+  /** Gracefully closes the current WebSocket connection with RFC 6455 close code + reason. */
+  close(code?: number, reason?: string): boolean;
+}
+
 export interface StateClient {
   /** Point read of a row by primary key (automatically tracked in the request ReadSet). */
   get<TRow = Record<string, any>>(table: string, key: JsonValue): TRow | null;
@@ -335,6 +354,8 @@ export interface BeboxContext {
   readonly sql: SqlClient;
   /** First-class `[blobs.<name>]` object storage client (LocalFs / S3 / R2 / CoW branch overlay). */
   readonly blobs: BlobsClient;
+  /** Native WebSocket room pub/sub & direct messaging client (`[[ws]]`). */
+  readonly ws: WsClient;
   /** Durable background job queue client (`[[job]]`). */
   readonly jobs: JobsClient;
   /** Durable multi-step workflow control client (`[[workflow]]`). */
