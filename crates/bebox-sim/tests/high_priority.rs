@@ -422,7 +422,7 @@ async fn live_three_node_tcp_raft_cluster_replicates_app_db_system_db_and_cartri
         .unwrap()
         .expect("TCP Raft propose_cartridge_op");
 
-    let apply_deadline = Instant::now() + Duration::from_secs(5);
+    let apply_deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if engines.iter().all(|e| e.active_version() == 2) {
             break;

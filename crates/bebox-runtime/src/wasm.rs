@@ -12,7 +12,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "wasm")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "wasm")]
 use std::sync::{Mutex, RwLock};
+#[cfg(feature = "wasm")]
+use std::time::Duration;
 
 use bebox_abi::{BoxHost, HandlerRequest, HandlerResponse};
 #[cfg(feature = "wasm")]
@@ -31,10 +35,15 @@ use wasmtime::{
 /// Header magic for AOT-precompiled `wasmtime` handler artifacts produced by `boxc`.
 pub const PRECOMPILED_WASM_MAGIC: &[u8; 8] = b"BEBOXCW1";
 
+/// Epoch ticker interval in milliseconds for wall-clock Wasmtime interruption.
+#[cfg(feature = "wasm")]
+const WASM_EPOCH_TICK_MS: u64 = 25;
+
 #[derive(Debug, Clone, Copy)]
 pub struct WasmHandlerConfig {
     pub consume_fuel: bool,
     pub fuel_per_request: u64,
+    pub max_exec_ms: u64,
     pub max_memory_bytes: usize,
     pub max_pooled_instances: usize,
     pub max_pooled_memory_bytes: usize,
@@ -45,6 +54,7 @@ impl Default for WasmHandlerConfig {
         Self {
             consume_fuel: true,
             fuel_per_request: 50_000_000,
+            max_exec_ms: 5_000,
             max_memory_bytes: 64 * 1024 * 1024,
             max_pooled_instances: 64,
             max_pooled_memory_bytes: 32 * 1024 * 1024,
@@ -58,6 +68,7 @@ impl Default for WasmHandlerConfig {
 pub fn precompile_wasm(wasm_bytes: &[u8], config: WasmHandlerConfig) -> Result<Vec<u8>, String> {
     let mut wt = Config::new();
     wt.consume_fuel(config.consume_fuel);
+    wt.epoch_interruption(true);
     let engine = Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
     let aot = engine
         .precompile_module(wasm_bytes)
@@ -124,6 +135,17 @@ pub struct WasmHandlerRuntime {
     config: WasmHandlerConfig,
     #[cfg(feature = "wasm")]
     modules: RwLock<HashMap<String, Arc<LoadedModule>>>,
+    #[cfg(feature = "wasm")]
+    epoch_started: AtomicBool,
+    #[cfg(feature = "wasm")]
+    epoch_stop: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "wasm")]
+impl Drop for WasmHandlerRuntime {
+    fn drop(&mut self) {
+        self.epoch_stop.store(true, Ordering::Release);
+    }
 }
 
 impl WasmHandlerRuntime {
@@ -132,6 +154,7 @@ impl WasmHandlerRuntime {
         {
             let mut wt = Config::new();
             wt.consume_fuel(config.consume_fuel);
+            wt.epoch_interruption(true);
             let engine =
                 Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
             let linker = Arc::new(build_shared_linker(&engine)?);
@@ -140,12 +163,31 @@ impl WasmHandlerRuntime {
                 linker,
                 config,
                 modules: RwLock::new(HashMap::new()),
+                epoch_started: AtomicBool::new(false),
+                epoch_stop: Arc::new(AtomicBool::new(false)),
             })
         }
         #[cfg(not(feature = "wasm"))]
         {
             let _ = config;
             Ok(Self {})
+        }
+    }
+
+    #[cfg(feature = "wasm")]
+    fn ensure_epoch_ticker_started(&self) {
+        if !self.epoch_started.swap(true, Ordering::AcqRel) {
+            let tick_engine = self.engine.clone();
+            let tick_stop = Arc::clone(&self.epoch_stop);
+            let _ = std::thread::Builder::new()
+                .name("bebox-wasm-epoch".to_string())
+                .spawn(move || {
+                    let interval = Duration::from_millis(WASM_EPOCH_TICK_MS);
+                    while !tick_stop.load(Ordering::Acquire) {
+                        std::thread::sleep(interval);
+                        tick_engine.increment_epoch();
+                    }
+                });
         }
     }
 
@@ -217,6 +259,7 @@ impl WasmHandlerRuntime {
 
     #[cfg(feature = "wasm")]
     fn insert_compiled_module(&self, path: &str, module: Module) -> Result<(), String> {
+        self.ensure_epoch_ticker_started();
         let instance_pre = self
             .linker
             .instantiate_pre(&module)
@@ -261,6 +304,13 @@ impl WasmHandlerRuntime {
             },
         );
         store.limiter(|s| &mut s.limits);
+        store.set_epoch_deadline(
+            self.config
+                .max_exec_ms
+                .max(WASM_EPOCH_TICK_MS)
+                .div_ceil(WASM_EPOCH_TICK_MS)
+                .max(1),
+        );
         if self.config.consume_fuel {
             store
                 .set_fuel(self.config.fuel_per_request)
@@ -331,6 +381,19 @@ impl WasmHandlerRuntime {
         host: Arc<dyn BoxHost>,
         branch_pool: Option<(u64, &BranchWasmPool)>,
     ) -> Result<HandlerResponse, String> {
+        self.invoke_with_pool_and_timeout(module_path, handler_name, req, host, branch_pool, None)
+    }
+
+    /// Executes `handler_name` with an optional wall-clock epoch timeout (`timeout_ms`).
+    pub fn invoke_with_pool_and_timeout(
+        &self,
+        module_path: &str,
+        handler_name: &str,
+        req: &HandlerRequest,
+        host: Arc<dyn BoxHost>,
+        branch_pool: Option<(u64, &BranchWasmPool)>,
+        timeout_ms: Option<u64>,
+    ) -> Result<HandlerResponse, String> {
         #[cfg(feature = "wasm")]
         {
             const MAX_BRANCH_POOLED_INSTANCES: usize = 4;
@@ -359,6 +422,12 @@ impl WasmHandlerRuntime {
                 }
                 None => self.instantiate_fresh(module_path, &loaded, host)?,
             };
+
+            let effective_ms = timeout_ms
+                .unwrap_or(self.config.max_exec_ms)
+                .max(WASM_EPOCH_TICK_MS);
+            let ticks = effective_ms.div_ceil(WASM_EPOCH_TICK_MS).max(1);
+            inst.store.set_epoch_deadline(ticks);
 
             if self.config.consume_fuel
                 && let Err(e) = inst.store.set_fuel(self.config.fuel_per_request)
@@ -466,7 +535,7 @@ impl WasmHandlerRuntime {
         }
         #[cfg(not(feature = "wasm"))]
         {
-            let _ = (req, host, branch_pool);
+            let _ = (req, host, branch_pool, timeout_ms);
             Err(format!(
                 "cannot invoke `{module_path}#{handler_name}`: binary was built without `wasm` feature"
             ))
@@ -956,4 +1025,128 @@ fn register_wasi_preview1_shims(linker: &mut Linker<GuestState>) -> Result<(), S
         .map_err(|e| e.to_string())?;
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "wasm-jit"))]
+mod tests {
+    use super::*;
+    use bebox_abi::{OutboundRequest, OutboundResponse, ReadSet};
+    use serde_json::Map;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+
+    struct NoopHost;
+    impl BoxHost for NoopHost {
+        fn state_get(&self, _: &str, _: &Value) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn state_list(&self, _: &str, _: Option<&Value>, _: usize) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_find(&self, _: &str, _: &str, _: &Value, _: usize) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_call(&self, _: &str, _: u128, _: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_lookup(&self, _: u128) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn fetch(&self, _: OutboundRequest) -> Result<OutboundResponse, String> {
+            Err("unused".into())
+        }
+        fn call_fn(&self, _: &str, _: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+        fn rand_u64(&self) -> u64 {
+            0
+        }
+        fn journal_get(&self, _: &str, _: &str) -> Option<Value> {
+            None
+        }
+        fn journal_put(&self, _: &str, _: &str, _: &Value) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn read_set(&self) -> ReadSet {
+            ReadSet::default()
+        }
+    }
+
+    #[test]
+    fn wasm_epoch_interruption_traps_infinite_loop_within_wall_clock_deadline() {
+        // Minimal valid Wasm module exporting `memory`, `bebox_alloc`, and `bebox_handle`
+        // where `bebox_handle` executes an infinite `loop { br 0 }` with fuel disabled.
+        let mut wasm = Vec::new();
+        wasm.extend_from_slice(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        // Type section: (i32)->i32 and (i32,i32,i32,i32)->i64
+        wasm.extend_from_slice(&[
+            0x01, 0x0e, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f,
+            0x01, 0x7e,
+        ]);
+        // Function section: func 0 -> type 0, func 1 -> type 1
+        wasm.extend_from_slice(&[0x03, 0x03, 0x02, 0x00, 0x01]);
+        // Memory section: 1 page
+        wasm.extend_from_slice(&[0x05, 0x03, 0x01, 0x00, 0x01]);
+        // Export section: memory, bebox_alloc, bebox_handle
+        wasm.extend_from_slice(&[0x07, 0x27, 0x03]);
+        wasm.push(6);
+        wasm.extend_from_slice(b"memory");
+        wasm.extend_from_slice(&[0x02, 0x00]);
+        wasm.push(11);
+        wasm.extend_from_slice(b"bebox_alloc");
+        wasm.extend_from_slice(&[0x00, 0x00]);
+        wasm.push(12);
+        wasm.extend_from_slice(b"bebox_handle");
+        wasm.extend_from_slice(&[0x00, 0x01]);
+        // Code section: bebox_alloc returns 16; bebox_handle loops forever
+        wasm.extend_from_slice(&[
+            0x0a, 0x10, 0x02, 0x04, 0x00, 0x41, 0x10, 0x0b, 0x09, 0x00, 0x03, 0x40, 0x0c, 0x00,
+            0x0b, 0x42, 0x00, 0x0b,
+        ]);
+
+        let rt = WasmHandlerRuntime::new(WasmHandlerConfig {
+            consume_fuel: false,
+            max_exec_ms: 5_000,
+            ..Default::default()
+        })
+        .unwrap();
+        rt.register_module("spin.wasm", &wasm).unwrap();
+
+        let req = HandlerRequest {
+            request_id: "r1".into(),
+            method: "GET".into(),
+            path: "/spin".into(),
+            params: Map::new(),
+            query: Map::new(),
+            headers: BTreeMap::new(),
+            body: Value::Null,
+            raw_body_base64: None,
+            auth: Value::Null,
+            context: Map::new(),
+        };
+        let t0 = Instant::now();
+        let err = rt
+            .invoke_with_pool_and_timeout(
+                "spin.wasm",
+                "spin",
+                &req,
+                Arc::new(NoopHost),
+                None,
+                Some(100),
+            )
+            .expect_err("infinite Wasm loop must trap on epoch deadline");
+        let elapsed = t0.elapsed();
+        assert!(
+            err.to_ascii_lowercase().contains("interrupt")
+                || err.to_ascii_lowercase().contains("epoch")
+                || err.to_ascii_lowercase().contains("trap"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "epoch interruption took too long: {elapsed:?}"
+        );
+    }
 }
