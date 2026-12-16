@@ -224,6 +224,18 @@ impl JsHandlerRuntime {
         }
     }
 
+    /// Configured default CPU execution limit for HTTP JS/TS invocations (in milliseconds).
+    pub fn max_exec_ms(&self) -> u64 {
+        #[cfg(feature = "js")]
+        {
+            self.config.max_exec_ms
+        }
+        #[cfg(not(feature = "js"))]
+        {
+            5_000
+        }
+    }
+
     /// Registers a `.js`, `.mjs`, `.ts`, `.mts`, or `.json` handler/module file,
     /// transpiling TypeScript once at load time (or accepting build-time pre-transpiled JS).
     pub fn register_source(&self, path: &str, source: String) -> Result<(), String> {

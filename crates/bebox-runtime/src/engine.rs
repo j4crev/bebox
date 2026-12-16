@@ -6957,12 +6957,20 @@ impl PipelineHost for RequestHost {
             context: request.context,
         };
 
+        // Cap HTTP handler JS execution time to the tighter of the route's remaining
+        // deadline and QuickJS's configured `max_exec_ms` ceiling (so a default 30s
+        // HTTP route deadline never relaxes the 5s CPU sandbox limit or races 504).
         let route_timeout_ms = {
             let rem = deadline.0.saturating_sub(self.monotonic());
+            let js_cap = exec_slot.js.max_exec_ms();
             if rem.is_zero() {
-                None
+                Some(js_cap)
             } else {
-                Some((rem.as_millis() as u64).clamp(50, 300_000))
+                Some(
+                    (rem.as_millis() as u64)
+                        .min(js_cap)
+                        .clamp(50, js_cap.max(50)),
+                )
             }
         };
 
