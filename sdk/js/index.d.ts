@@ -30,6 +30,8 @@ export interface HandlerRequest<
   readonly rawBody: Uint8Array;
   /** Exact unmodified raw request body decoded as UTF-8 text. */
   rawBodyText(): string;
+  /** Parses `multipart/form-data` (binary-safe file uploads) or `application/x-www-form-urlencoded`. */
+  formData(): MultipartFormData;
   readonly raw_body_base64?: string;
   readonly auth: Record<string, any> | null;
   readonly context: Record<string, any>;
@@ -62,6 +64,77 @@ export interface StateCallResult<TReply = any> {
 export interface StateListOptions {
   after?: JsonValue | null;
   limit?: number;
+}
+
+export interface UploadedFile {
+  readonly name: string;
+  readonly filename: string;
+  readonly contentType: string;
+  readonly size: number;
+  readonly bytes: Uint8Array;
+  text(): string;
+  base64(): string;
+}
+
+export interface MultipartFormData {
+  readonly fields: Record<string, string>;
+  readonly files: UploadedFile[];
+  get(name: string): string | UploadedFile | null;
+  getAll(name: string): Array<string | UploadedFile>;
+  getFile(name: string): UploadedFile | null;
+  entries(): Array<[string, string | UploadedFile]>;
+}
+
+export interface BlobPutResult {
+  bucket: string;
+  key: string;
+  size: number;
+  contentType?: string;
+  content_type?: string;
+  branch?: string;
+}
+
+export interface BlobObject {
+  readonly bucket: string;
+  readonly key: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly content_type: string;
+  readonly body_base64: string;
+  readonly bytes: Uint8Array;
+  text(): string;
+  json<T = any>(): T;
+}
+
+export interface BlobHeadResult {
+  exists: boolean;
+  size: number;
+  contentType?: string;
+  content_type?: string;
+}
+
+export interface PresignedUrl {
+  url: string;
+  method: string;
+  bucket: string;
+  key: string;
+  expires_in_secs: number;
+}
+
+export interface BlobsClient {
+  put(
+    bucket: string,
+    key: string,
+    data: Uint8Array | ArrayBuffer | string,
+    opts?: { contentType?: string } | string,
+  ): BlobPutResult;
+  get(bucket: string, key: string): BlobObject | null;
+  head(bucket: string, key: string): BlobHeadResult;
+  delete(bucket: string, key: string): boolean;
+  list(bucket: string, prefix?: string): string[];
+  presign(bucket: string, method: "GET" | "PUT" | "HEAD" | "DELETE", key: string, expiresInSecs?: number): PresignedUrl;
+  presignGet(bucket: string, key: string, expiresInSecs?: number): PresignedUrl;
+  presignPut(bucket: string, key: string, expiresInSecs?: number): PresignedUrl;
 }
 
 export interface StateClient {
@@ -260,6 +333,8 @@ export interface BeboxContext {
   readonly state: StateClient;
   /** Embedded `[sql]` (`rodedb`) relational + JSONB + FTS + vector SQL client. */
   readonly sql: SqlClient;
+  /** First-class `[blobs.<name>]` object storage client (LocalFs / S3 / R2 / CoW branch overlay). */
+  readonly blobs: BlobsClient;
   /** Durable background job queue client (`[[job]]`). */
   readonly jobs: JobsClient;
   /** Durable multi-step workflow control client (`[[workflow]]`). */

@@ -445,6 +445,9 @@ pub struct BranchSummary {
     pub max_overlay_bytes: usize,
 }
 
+/// Copy-on-Write per-branch blob overlay: `(bucket, key) -> Some(bytes) | None (tombstone)`.
+pub type BlobOverlayMap = BTreeMap<(String, String), Option<Vec<u8>>>;
+
 /// One live ephemeral Copy-on-Write branch managed by [`BranchManager`].
 pub struct BeboxBranch {
     pub id: String,
@@ -467,11 +470,14 @@ pub struct BeboxBranch {
     pub outbox: Mutex<BranchOutbox>,
     pub idempotency: Mutex<BTreeMap<String, BranchStoredResponse>>,
     pub rate_limits: Mutex<HashMap<String, Bucket>>,
+    /// CoW overlay for `[blobs]` (`Some(bytes)` = branch write, `None` = branch delete tombstone).
+    pub blob_overlay: Mutex<BlobOverlayMap>,
     pub state_overlay_bytes: AtomicUsize,
     pub sql_overlay_bytes: AtomicUsize,
     pub outbox_bytes: AtomicUsize,
     pub idempotency_bytes: AtomicUsize,
     pub rate_limit_bytes: AtomicUsize,
+    pub blob_overlay_bytes: AtomicUsize,
     pub request_count: AtomicU64,
 }
 
@@ -534,6 +540,12 @@ impl BeboxBranch {
         self.idempotency_bytes.fetch_add(delta, Ordering::Relaxed);
     }
 
+    /// Updates the cached `[blobs]` overlay byte counter.
+    #[inline]
+    pub fn set_blob_overlay_bytes(&self, bytes: usize) {
+        self.blob_overlay_bytes.store(bytes, Ordering::Relaxed);
+    }
+
     /// Updates the branch-local rate-limit bucket for `key` using the branch's
     /// effective timestamp (`now_ms`), never touching production rate-limit state.
     pub fn take_rate_limit(
@@ -583,6 +595,7 @@ impl BeboxBranch {
             .saturating_add(self.outbox_bytes.load(Ordering::Relaxed))
             .saturating_add(self.idempotency_bytes.load(Ordering::Relaxed))
             .saturating_add(self.rate_limit_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.blob_overlay_bytes.load(Ordering::Relaxed))
     }
 
     pub fn is_expired(&self, now_ms: u64) -> bool {

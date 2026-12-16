@@ -523,6 +523,43 @@ pub trait BoxHost: Send + Sync {
         Err("workflow.waitEvent may only be called inside a [[workflow]] handler".to_string())
     }
 
+    /// Stores raw bytes under `(bucket, key)` in declared `[blobs.<bucket>]` storage.
+    fn blob_put(
+        &self,
+        _bucket: &str,
+        _key: &str,
+        _data: &[u8],
+        _content_type: Option<&str>,
+    ) -> Result<Value, String> {
+        Err("no [blobs] buckets configured in bebox.toml".to_string())
+    }
+    /// Reads raw bytes from `[blobs.<bucket>]`, returning `{ body_base64, size, content_type }` or `None`.
+    fn blob_get(&self, _bucket: &str, _key: &str) -> Result<Option<Value>, String> {
+        Err("no [blobs] buckets configured in bebox.toml".to_string())
+    }
+    /// Checks existence and size of `(bucket, key)` without returning payload bytes.
+    fn blob_head(&self, _bucket: &str, _key: &str) -> Result<Value, String> {
+        Err("no [blobs] buckets configured in bebox.toml".to_string())
+    }
+    /// Deletes `(bucket, key)` from `[blobs.<bucket>]`.
+    fn blob_delete(&self, _bucket: &str, _key: &str) -> Result<bool, String> {
+        Err("no [blobs] buckets configured in bebox.toml".to_string())
+    }
+    /// Lists object keys matching `prefix` in `[blobs.<bucket>]`.
+    fn blob_list(&self, _bucket: &str, _prefix: &str) -> Result<Vec<String>, String> {
+        Err("no [blobs] buckets configured in bebox.toml".to_string())
+    }
+    /// Generates a SigV4 presigned URL (`GET` or `PUT`) for direct client upload/download.
+    fn blob_presign(
+        &self,
+        _bucket: &str,
+        _method: &str,
+        _key: &str,
+        _expires_in_secs: u64,
+    ) -> Result<Value, String> {
+        Err("no [blobs] buckets configured in bebox.toml".to_string())
+    }
+
     fn log(&self, level: &str, message: &str);
     fn read_set(&self) -> ReadSet;
 }
@@ -931,6 +968,84 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
         "stream.close" => {
             host.stream_close()?;
             Ok(Value::Bool(true))
+        }
+        "blobs.put" => {
+            let bucket = arg
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.put requires string `bucket`".to_string())?;
+            let key = arg
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.put requires string `key`".to_string())?;
+            let data = if let Some(b64) = arg.get("data_base64").and_then(Value::as_str) {
+                decode_base64(b64)?
+            } else if let Some(txt) = arg.get("text").and_then(Value::as_str) {
+                txt.as_bytes().to_vec()
+            } else {
+                return Err("blobs.put requires `data_base64` or `text`".to_string());
+            };
+            let content_type = arg.get("content_type").and_then(Value::as_str);
+            host.blob_put(bucket, key, &data, content_type)
+        }
+        "blobs.get" => {
+            let bucket = arg
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.get requires string `bucket`".to_string())?;
+            let key = arg
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.get requires string `key`".to_string())?;
+            Ok(host.blob_get(bucket, key)?.unwrap_or(Value::Null))
+        }
+        "blobs.head" => {
+            let bucket = arg
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.head requires string `bucket`".to_string())?;
+            let key = arg
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.head requires string `key`".to_string())?;
+            host.blob_head(bucket, key)
+        }
+        "blobs.delete" => {
+            let bucket = arg
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.delete requires string `bucket`".to_string())?;
+            let key = arg
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.delete requires string `key`".to_string())?;
+            Ok(Value::Bool(host.blob_delete(bucket, key)?))
+        }
+        "blobs.list" => {
+            let bucket = arg
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.list requires string `bucket`".to_string())?;
+            let prefix = arg.get("prefix").and_then(Value::as_str).unwrap_or("");
+            let keys = host.blob_list(bucket, prefix)?;
+            serde_json::to_value(keys).map_err(|e| e.to_string())
+        }
+        "blobs.presign" => {
+            let bucket = arg
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.presign requires string `bucket`".to_string())?;
+            let method = arg.get("method").and_then(Value::as_str).unwrap_or("GET");
+            let key = arg
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "blobs.presign requires string `key`".to_string())?;
+            let expires_in_secs = arg
+                .get("expires_in_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(900)
+                .clamp(1, 7 * 86_400);
+            host.blob_presign(bucket, method, key, expires_in_secs)
         }
         "call" => {
             let name = arg

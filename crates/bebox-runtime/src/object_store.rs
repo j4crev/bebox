@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bebox_core::BackupConfig;
+use bebox_core::{BackupConfig, BlobBucketConfig};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -144,12 +144,74 @@ pub fn decode_envelope(blob: &[u8], key: Option<&[u8; 32]>) -> Result<Vec<u8>, S
     Ok(plaintext)
 }
 
-/// Transport-agnostic object storage backend used by `BackupManager` and `bebox restore`.
+/// Transport-agnostic object storage backend used by `BackupManager`, `bebox restore`,
+/// and first-class `[blobs.<name>]` storage.
 pub trait ObjectStore: Send + Sync {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String>;
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
     fn list(&self, prefix: &str) -> Result<Vec<String>, String>;
     fn delete(&self, key: &str) -> Result<(), String>;
+
+    /// Optional AWS SigV4 presigned URL (`GET` or `PUT`) for direct client upload/download.
+    fn presign_url(
+        &self,
+        _method: &str,
+        _key: &str,
+        _expires_in_secs: u64,
+        _unix_secs: u64,
+    ) -> Result<String, String> {
+        Err("presigned URLs require an S3/R2 bucket or `[blobs.<name>].public_url`".to_string())
+    }
+}
+
+/// Constructs an [`ObjectStore`] for a `[blobs.<name>]` bucket.
+///
+/// In simulation mode (`sim_mode == true`), returns an isolated in-memory [`SimObjectStore`].
+pub fn build_blob_store(
+    name: &str,
+    cfg: &BlobBucketConfig,
+    project_root: Option<&Path>,
+    sim_mode: bool,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    if sim_mode {
+        return Ok(Arc::new(SimObjectStore::with_bucket_name(name)));
+    }
+    if let Some(ep) = cfg.endpoint.as_deref()
+        && let Some(raw_path) = ep.trim().strip_prefix("file://")
+    {
+        let mut base = PathBuf::from(raw_path);
+        if !base.is_absolute()
+            && let Some(root) = project_root
+        {
+            base = root.join(base);
+        }
+        if let Some(b) = cfg.bucket.as_deref().filter(|s| !s.trim().is_empty()) {
+            base = base.join(b.trim());
+        }
+        return Ok(Arc::new(LocalFsObjectStore::new_with_public_url(
+            base,
+            cfg.public_url.clone(),
+        )?));
+    }
+    if let Some(bucket) = cfg.bucket.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Ok(Arc::new(S3ObjectStore::from_blob_config(
+            name, bucket, cfg,
+        )?));
+    }
+    let rel_dir = cfg
+        .dir
+        .clone()
+        .unwrap_or_else(|| format!("data/blobs/{name}"));
+    let mut base = PathBuf::from(rel_dir);
+    if !base.is_absolute()
+        && let Some(root) = project_root
+    {
+        base = root.join(base);
+    }
+    Ok(Arc::new(LocalFsObjectStore::new_with_public_url(
+        base,
+        cfg.public_url.clone(),
+    )?))
 }
 
 /// Constructs an [`ObjectStore`] from a [`BackupConfig`] (`file://` local store or S3/R2 SigV4).
@@ -174,17 +236,29 @@ pub fn build_object_store(
     Ok(Arc::new(S3ObjectStore::from_config(cfg)?))
 }
 
-/// Local filesystem / NFS `ObjectStore` (`endpoint = "file:///path"`).
+/// Local filesystem / NFS `ObjectStore` (`endpoint = "file:///path"` or `[blobs.<name>].dir`).
 pub struct LocalFsObjectStore {
     root: PathBuf,
+    public_url: Option<String>,
 }
 
 impl LocalFsObjectStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::new_with_public_url(root, None)
+    }
+
+    pub fn new_with_public_url(
+        root: impl Into<PathBuf>,
+        public_url: Option<String>,
+    ) -> Result<Self, String> {
         let root = root.into();
-        std::fs::create_dir_all(&root)
-            .map_err(|e| format!("failed to create backup dir `{}`: {e}", root.display()))?;
-        Ok(Self { root })
+        std::fs::create_dir_all(&root).map_err(|e| {
+            format!(
+                "failed to create object store dir `{}`: {e}",
+                root.display()
+            )
+        })?;
+        Ok(Self { root, public_url })
     }
 
     fn key_path(&self, key: &str) -> Result<PathBuf, String> {
@@ -248,6 +322,28 @@ impl ObjectStore for LocalFsObjectStore {
             Err(e) => Err(format!("failed deleting `{}`: {e}", target.display())),
         }
     }
+
+    fn presign_url(
+        &self,
+        method: &str,
+        key: &str,
+        expires_in_secs: u64,
+        unix_secs: u64,
+    ) -> Result<String, String> {
+        let Some(ref base) = self.public_url else {
+            return Err(
+                "local blob bucket has no `public_url`; configure S3/R2 or `[blobs.<name>].public_url` to presign URLs"
+                    .to_string(),
+            );
+        };
+        let encoded_key = encode_s3_path(key);
+        let exp = unix_secs.saturating_add(expires_in_secs);
+        Ok(format!(
+            "{}/{encoded_key}?method={}&expires={exp}",
+            base.trim_end_matches('/'),
+            encode_uri_component(&method.to_ascii_uppercase())
+        ))
+    }
 }
 
 fn collect_local_keys(
@@ -284,6 +380,7 @@ fn collect_local_keys(
 /// Deterministic in-memory [`ObjectStore`] with outage & tamper fault injection for `bebox-sim`.
 #[derive(Clone, Default)]
 pub struct SimObjectStore {
+    bucket_name: String,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     offline: Arc<AtomicBool>,
     fail_next_puts: Arc<AtomicUsize>,
@@ -293,6 +390,13 @@ pub struct SimObjectStore {
 impl SimObjectStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_bucket_name(name: impl Into<String>) -> Self {
+        Self {
+            bucket_name: name.into(),
+            ..Self::default()
+        }
     }
 
     pub fn set_offline(&self, offline: bool) {
@@ -383,6 +487,33 @@ impl ObjectStore for SimObjectStore {
             .remove(key.trim_start_matches('/'));
         Ok(())
     }
+
+    fn presign_url(
+        &self,
+        method: &str,
+        key: &str,
+        expires_in_secs: u64,
+        unix_secs: u64,
+    ) -> Result<String, String> {
+        let bucket = if self.bucket_name.is_empty() {
+            "sim"
+        } else {
+            self.bucket_name.as_str()
+        };
+        let uri = format!("/{}/{}", encode_uri_component(bucket), encode_s3_path(key));
+        Ok(presign_sigv4_url(
+            "https",
+            &method.to_ascii_uppercase(),
+            "sim-blobs.local",
+            &uri,
+            "auto",
+            "SIM_ACCESS_KEY",
+            "SIM_SECRET_KEY",
+            None,
+            unix_secs,
+            expires_in_secs,
+        ))
+    }
 }
 
 /// Pure-Rust AWS Signature V4 S3/R2/MinIO/Tigris client over `bebox`'s existing `HttpsClient`.
@@ -398,6 +529,42 @@ pub struct S3ObjectStore {
 }
 
 impl S3ObjectStore {
+    pub fn from_blob_config(
+        name: &str,
+        bucket: &str,
+        cfg: &BlobBucketConfig,
+    ) -> Result<Self, String> {
+        let access_key_id = cfg
+            .access_key_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("`[blobs.{name}].access_key_id` is required for S3/R2"))?;
+        let secret_access_key = cfg
+            .secret_access_key
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("`[blobs.{name}].secret_access_key` is required for S3/R2"))?;
+        let region = cfg.region.trim().to_string();
+        let endpoint = cfg
+            .endpoint
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let path_style = cfg
+            .force_path_style
+            .unwrap_or_else(|| cfg.endpoint.is_some());
+        Ok(Self {
+            endpoint,
+            bucket: bucket.trim().to_string(),
+            region,
+            access_key_id,
+            secret_access_key,
+            session_token: cfg.session_token.clone().filter(|s| !s.is_empty()),
+            path_style,
+            client: build_https_client(&[], false)?,
+        })
+    }
+
     pub fn from_config(cfg: &BackupConfig) -> Result<Self, String> {
         let access_key_id = cfg
             .access_key_id
@@ -620,6 +787,91 @@ impl ObjectStore for S3ObjectStore {
             ))
         }
     }
+
+    fn presign_url(
+        &self,
+        method: &str,
+        key: &str,
+        expires_in_secs: u64,
+        unix_secs: u64,
+    ) -> Result<String, String> {
+        let (_, host, canonical_uri) = self.build_url_and_host(Some(key), None)?;
+        let scheme = self
+            .endpoint
+            .split_once("://")
+            .map(|(s, _)| s)
+            .unwrap_or("https");
+        Ok(presign_sigv4_url(
+            scheme,
+            &method.to_ascii_uppercase(),
+            &host,
+            &canonical_uri,
+            &self.region,
+            &self.access_key_id,
+            &self.secret_access_key,
+            self.session_token.as_deref(),
+            unix_secs,
+            expires_in_secs,
+        ))
+    }
+}
+
+/// Computes an AWS Signature Version 4 query-string presigned URL (`UNSIGNED-PAYLOAD`)
+/// compatible with AWS S3, Cloudflare R2, MinIO, and Tigris.
+#[allow(clippy::too_many_arguments)]
+pub fn presign_sigv4_url(
+    scheme: &str,
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    unix_secs: u64,
+    expires_in_secs: u64,
+) -> String {
+    let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let credential = format!("{access_key_id}/{credential_scope}");
+    let expires_str = expires_in_secs.clamp(1, 7 * 86_400).to_string();
+
+    let mut query_params = vec![
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
+        ("X-Amz-Credential", credential),
+        ("X-Amz-Date", amz_date.clone()),
+        ("X-Amz-Expires", expires_str),
+        ("X-Amz-SignedHeaders", "host".to_string()),
+    ];
+    if let Some(tok) = session_token {
+        query_params.push(("X-Amz-Security-Token", tok.to_string()));
+    }
+    query_params.sort_by(|a, b| a.0.cmp(b.0));
+
+    let canonical_query = query_params
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode_uri_component(k), encode_uri_component(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let canonical_headers = format!("host:{}\n", host.trim());
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+    );
+    let canonical_req_hash = hex_lower(&Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_req_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    format!("{scheme}://{host}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}")
 }
 
 pub(crate) struct SigV4Headers {
@@ -836,5 +1088,33 @@ mod tests {
         let xml = r#"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prod/manifest.json</Key></Contents><Contents><Key>prod/wal/a&amp;b.wal</Key></Contents></ListBucketResult>"#;
         let keys = extract_xml_tags(xml, "Key");
         assert_eq!(keys, vec!["prod/manifest.json", "prod/wal/a&b.wal"]);
+    }
+
+    #[test]
+    fn sigv4_presigned_url_is_deterministic_and_well_formed() {
+        let url = presign_sigv4_url(
+            "https",
+            "GET",
+            "example.r2.cloudflarestorage.com",
+            "/uploads/avatars/u1.png",
+            "auto",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+            Some("TOKEN123"),
+            1_700_000_000,
+            600,
+        );
+        assert!(
+            url.starts_with("https://example.r2.cloudflarestorage.com/uploads/avatars/u1.png?")
+        );
+        assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(url.contains("X-Amz-Credential=AKIAEXAMPLE%2F20231114%2Fauto%2Fs3%2Faws4_request"));
+        assert!(url.contains("X-Amz-Date=20231114T221320Z"));
+        assert!(url.contains("X-Amz-Expires=600"));
+        assert!(url.contains("X-Amz-Security-Token=TOKEN123"));
+        assert!(url.contains("X-Amz-SignedHeaders=host"));
+        let sig = url.rsplit("X-Amz-Signature=").next().unwrap();
+        assert_eq!(sig.len(), 64);
+        assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

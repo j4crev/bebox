@@ -61,8 +61,8 @@ pub use engine::{
 pub use js::JsHandlerRuntime;
 pub use native::{NativeHandlerFn, NativeHandlerRuntime};
 pub use object_store::{
-    LocalFsObjectStore, ObjectStore, S3ObjectStore, SimObjectStore, build_object_store,
-    decode_envelope, derive_encryption_key, encode_envelope,
+    LocalFsObjectStore, ObjectStore, S3ObjectStore, SimObjectStore, build_blob_store,
+    build_object_store, decode_envelope, derive_encryption_key, encode_envelope, presign_sigv4_url,
 };
 pub use outbound::{HttpsClient, HyperOutbound, build_https_client};
 pub use pku::{PkuStatus, PkuVault};

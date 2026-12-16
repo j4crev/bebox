@@ -21,9 +21,9 @@ use bebox_abi::{
 #[cfg(feature = "sql")]
 use bebox_core::config::check_sql_schema_safety;
 use bebox_core::config::{
-    AdminConfig, BranchesConfig, CartridgeSource, CompiledBebox, ProjectSource, SqlMirrorConfig,
-    StreamRoute, WorkerConfig, check_plan_safety, compile_project, discover_js_module_graph,
-    pack_cartridge, resolve_project_path, split_handler_ref,
+    AdminConfig, BlobBucketConfig, BranchesConfig, CartridgeSource, CompiledBebox, ProjectSource,
+    SqlMirrorConfig, StreamRoute, WorkerConfig, check_plan_safety, compile_project,
+    discover_js_module_graph, pack_cartridge, resolve_project_path, split_handler_ref,
 };
 use bebox_core::{
     DurableJournal, JobRow, JobStatus, MAX_STORED_CARTRIDGES, ReadSetCache, RequestStore,
@@ -63,6 +63,7 @@ use crate::branch::{
 use crate::branch::{FusedStateBranch, StateBranch};
 use crate::js::{BranchJsPool, JsHandlerConfig, JsHandlerRuntime};
 use crate::native::NativeHandlerRuntime;
+use crate::object_store::{ObjectStore, build_blob_store};
 use crate::pku::PkuVault;
 use crate::sql_bridge::{
     AppSql, AppTx, OutboxEntry, SqlReplicator, SqlStreamEvent, SqlWalFrame, merge_rode_read_set,
@@ -1210,6 +1211,8 @@ pub struct StateWalFrame {
     pub args: Value,
 }
 
+type BlobStoreRegistry = BTreeMap<String, (BlobBucketConfig, Arc<dyn ObjectStore>)>;
+
 pub struct BeboxEngine {
     generations: ArcSwap<GenerationSnapshot>,
     gen_write_lock: Mutex<()>,
@@ -1236,6 +1239,7 @@ pub struct BeboxEngine {
     pub clock: Arc<dyn BoxClock>,
     pub rng: Arc<dyn BoxRng>,
     pub outbound: Arc<dyn OutboundExecutor>,
+    blobs: RwLock<BlobStoreRegistry>,
     pub branches: BranchManager,
     pub metrics: BeboxMetrics,
     config_file: String,
@@ -1701,6 +1705,14 @@ impl BeboxEngine {
             .unwrap_or_default();
         let active_mirrors = Arc::new(ArcSwap::from_pointee(initial_mirrors));
 
+        let mut initial_blobs: BTreeMap<String, (BlobBucketConfig, Arc<dyn ObjectStore>)> =
+            BTreeMap::new();
+        let sim_blobs = project_root.is_none();
+        for (bname, bcfg) in &initial_snap.active_slot.compiled.blobs {
+            let store = build_blob_store(bname, bcfg, project_root.as_deref(), sim_blobs)?;
+            initial_blobs.insert(bname.clone(), (bcfg.clone(), store));
+        }
+
         let engine = Arc::new(Self {
             generations: ArcSwap::from(initial_snap),
             gen_write_lock: Mutex::new(()),
@@ -1725,6 +1737,7 @@ impl BeboxEngine {
             clock,
             rng,
             outbound,
+            blobs: RwLock::new(initial_blobs),
             branches: BranchManager::new(),
             metrics: BeboxMetrics::default(),
             config_file: config_file.to_string(),
@@ -2363,6 +2376,32 @@ impl BeboxEngine {
         Ok(())
     }
 
+    /// Ensures every `[blobs.<name>]` bucket declared in `compiled` is initialized
+    /// in the engine's object store map (preserving existing stores across hot-swaps).
+    fn sync_blob_stores(&self, compiled: &CompiledBebox) -> Result<(), String> {
+        if compiled.blobs.is_empty() {
+            return Ok(());
+        }
+        let sim_mode = self.project_root.is_none();
+        let mut blobs = self.blobs.write().unwrap();
+        for (name, cfg) in &compiled.blobs {
+            let needs_rebuild = match blobs.get(name) {
+                Some((existing_cfg, _)) => existing_cfg != cfg,
+                None => true,
+            };
+            if needs_rebuild {
+                let store = crate::object_store::build_blob_store(
+                    name,
+                    cfg,
+                    self.project_root.as_deref(),
+                    sim_mode,
+                )?;
+                blobs.insert(name.clone(), (cfg.clone(), store));
+            }
+        }
+        Ok(())
+    }
+
     /// Replaces the live dev `.env` fallback map used when compiling hot-swapped Cartridges.
     pub fn set_dev_env(&self, env: HashMap<String, String>) {
         self.dev_env.store(Arc::new(env));
@@ -2469,6 +2508,7 @@ impl BeboxEngine {
                     .map(|c| c.mirrors.clone())
                     .unwrap_or_default();
                 self.active_mirrors.store(Arc::new(next_mirrors));
+                self.sync_blob_stores(&slot.compiled)?;
                 self.reconcile_mirrors_now();
                 self.ensure_mirror_running()?;
                 if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
@@ -2545,6 +2585,7 @@ impl BeboxEngine {
                     .map(|c| c.mirrors.clone())
                     .unwrap_or_default();
                 self.active_mirrors.store(Arc::new(next_mirrors));
+                self.sync_blob_stores(&target_slot.compiled)?;
                 self.reconcile_mirrors_now();
                 self.ensure_mirror_running()?;
                 let next =
@@ -2907,6 +2948,15 @@ impl BeboxEngine {
                 .as_ref()
                 .map_or(0, |p| p.clock_offset_ms.load(Ordering::Relaxed));
 
+            let (init_blob_overlay, init_blob_bytes) = match &parent_branch {
+                Some(p) => {
+                    let map = p.blob_overlay.lock().unwrap().clone();
+                    let bytes = p.blob_overlay_bytes.load(Ordering::Relaxed);
+                    (map, bytes)
+                }
+                None => (BTreeMap::new(), 0),
+            };
+
             let branch = Arc::new(BeboxBranch {
                 id,
                 token,
@@ -2928,11 +2978,13 @@ impl BeboxEngine {
                 outbox: Mutex::new(BranchOutbox::default()),
                 idempotency: Mutex::new(BTreeMap::new()),
                 rate_limits: Mutex::new(HashMap::new()),
+                blob_overlay: Mutex::new(init_blob_overlay),
                 state_overlay_bytes: AtomicUsize::new(init_state_bytes),
                 sql_overlay_bytes: AtomicUsize::new(init_sql_bytes),
                 outbox_bytes: AtomicUsize::new(0),
                 idempotency_bytes: AtomicUsize::new(0),
                 rate_limit_bytes: AtomicUsize::new(0),
+                blob_overlay_bytes: AtomicUsize::new(init_blob_bytes),
                 request_count: AtomicU64::new(0),
             });
             summaries.push(branch.summary(true));
@@ -4522,6 +4574,98 @@ impl RequestCapHost {
             )
         })
     }
+
+    fn resolve_blob_bucket(
+        &self,
+        bucket: &str,
+    ) -> Result<
+        (
+            bebox_core::BlobBucketConfig,
+            Arc<dyn crate::object_store::ObjectStore>,
+        ),
+        String,
+    > {
+        let declared_cfg = self.slot.compiled.blobs.get(bucket).ok_or_else(|| {
+            format!("blob bucket `{bucket}` is not declared under `[blobs.{bucket}]` in bebox.toml")
+        })?;
+        {
+            let map = self.engine.blobs.read().unwrap();
+            if let Some((cfg, store)) = map.get(bucket)
+                && cfg == declared_cfg
+            {
+                return Ok((cfg.clone(), Arc::clone(store)));
+            }
+        }
+        let sim_mode = self.engine.project_root.is_none();
+        let store = crate::object_store::build_blob_store(
+            bucket,
+            declared_cfg,
+            self.engine.project_root.as_deref(),
+            sim_mode,
+        )?;
+        self.engine.blobs.write().unwrap().insert(
+            bucket.to_string(),
+            (declared_cfg.clone(), Arc::clone(&store)),
+        );
+        Ok((declared_cfg.clone(), store))
+    }
+}
+
+fn sanitize_blob_key(key: &str) -> Result<String, String> {
+    let trimmed = key.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Err("blob key cannot be empty".to_string());
+    }
+    if trimmed.len() > 1024 {
+        return Err("blob key exceeds 1024 bytes".to_string());
+    }
+    if trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err(format!("unsafe blob key `{key}`"));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("unsafe blob key `{key}`"));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn apply_blob_prefix(prefix: Option<&str>, key: &str) -> String {
+    match prefix
+        .map(|p| p.trim_matches('/'))
+        .filter(|p| !p.is_empty())
+    {
+        Some(p) => format!("{p}/{key}"),
+        None => key.to_string(),
+    }
+}
+
+fn guess_blob_mime(key: &str) -> Option<String> {
+    let ext = key.rsplit('.').next()?.to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    };
+    Some(mime.to_string())
 }
 
 impl BoxHost for RequestCapHost {
@@ -5977,6 +6121,207 @@ impl BoxHost for RequestCapHost {
             deadline_ms,
         });
         Err(WORKFLOW_SUSPEND_MARKER.to_string())
+    }
+
+    fn blob_put(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<Value, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not mutate live [blobs] storage".to_string());
+        }
+        let clean_key = sanitize_blob_key(key)?;
+        let (cfg, store) = self.resolve_blob_bucket(bucket)?;
+        if data.len() > cfg.max_object_bytes {
+            return Err(format!(
+                "blob `{bucket}/{clean_key}` size {} exceeds max_object_bytes ({})",
+                data.len(),
+                cfg.max_object_bytes
+            ));
+        }
+        if let Some(ref br) = self.branch {
+            let mut overlay = br.blob_overlay.lock().unwrap();
+            let okey = (bucket.to_string(), clean_key.clone());
+            let prev_len = overlay
+                .get(&okey)
+                .and_then(|v| v.as_ref())
+                .map_or(0, Vec::len);
+            let delta = data.len().saturating_sub(prev_len);
+            self.check_branch_budget_delta(br, delta)?;
+            overlay.insert(okey, Some(data.to_vec()));
+            let total: usize = overlay
+                .iter()
+                .map(|((b, k), v)| b.len() + k.len() + v.as_ref().map_or(0, Vec::len) + 64)
+                .sum();
+            br.set_blob_overlay_bytes(total);
+            return Ok(json!({
+                "bucket": bucket,
+                "key": clean_key,
+                "size": data.len(),
+                "content_type": content_type.map(str::to_string).or_else(|| guess_blob_mime(&clean_key)),
+                "branch": br.id,
+            }));
+        }
+        let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
+        let payload = data.to_vec();
+        run_blocking_io(|| store.put(&full_key, payload))?;
+        Ok(json!({
+            "bucket": bucket,
+            "key": clean_key,
+            "size": data.len(),
+            "content_type": content_type.map(str::to_string).or_else(|| guess_blob_mime(&clean_key)),
+        }))
+    }
+
+    fn blob_get(&self, bucket: &str, key: &str) -> Result<Option<Value>, String> {
+        let clean_key = sanitize_blob_key(key)?;
+        let (cfg, store) = self.resolve_blob_bucket(bucket)?;
+        if let Some(ref br) = self.branch {
+            let overlay = br.blob_overlay.lock().unwrap();
+            if let Some(entry) = overlay.get(&(bucket.to_string(), clean_key.clone())) {
+                return Ok(entry.as_ref().map(|bytes| {
+                    json!({
+                        "bucket": bucket,
+                        "key": clean_key,
+                        "size": bytes.len(),
+                        "body_base64": encode_base64(bytes),
+                        "content_type": guess_blob_mime(&clean_key),
+                    })
+                }));
+            }
+        }
+        let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
+        let Some(bytes) = run_blocking_io(|| store.get(&full_key))? else {
+            return Ok(None);
+        };
+        Ok(Some(json!({
+            "bucket": bucket,
+            "key": clean_key,
+            "size": bytes.len(),
+            "body_base64": encode_base64(&bytes),
+            "content_type": guess_blob_mime(&clean_key),
+        })))
+    }
+
+    fn blob_head(&self, bucket: &str, key: &str) -> Result<Value, String> {
+        let clean_key = sanitize_blob_key(key)?;
+        let (cfg, store) = self.resolve_blob_bucket(bucket)?;
+        if let Some(ref br) = self.branch {
+            let overlay = br.blob_overlay.lock().unwrap();
+            if let Some(entry) = overlay.get(&(bucket.to_string(), clean_key.clone())) {
+                return Ok(match entry {
+                    Some(bytes) => json!({
+                        "exists": true,
+                        "size": bytes.len(),
+                        "content_type": guess_blob_mime(&clean_key),
+                    }),
+                    None => json!({ "exists": false, "size": 0 }),
+                });
+            }
+        }
+        let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
+        match run_blocking_io(|| store.get(&full_key))? {
+            Some(bytes) => Ok(json!({
+                "exists": true,
+                "size": bytes.len(),
+                "content_type": guess_blob_mime(&clean_key),
+            })),
+            None => Ok(json!({ "exists": false, "size": 0 })),
+        }
+    }
+
+    fn blob_delete(&self, bucket: &str, key: &str) -> Result<bool, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not delete live [blobs] objects".to_string());
+        }
+        let clean_key = sanitize_blob_key(key)?;
+        let (cfg, store) = self.resolve_blob_bucket(bucket)?;
+        if let Some(ref br) = self.branch {
+            let mut overlay = br.blob_overlay.lock().unwrap();
+            overlay.insert((bucket.to_string(), clean_key), None);
+            let total: usize = overlay
+                .iter()
+                .map(|((b, k), v)| b.len() + k.len() + v.as_ref().map_or(0, Vec::len) + 64)
+                .sum();
+            br.set_blob_overlay_bytes(total);
+            return Ok(true);
+        }
+        let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
+        run_blocking_io(|| store.delete(&full_key))?;
+        Ok(true)
+    }
+
+    fn blob_list(&self, bucket: &str, prefix: &str) -> Result<Vec<String>, String> {
+        let clean_prefix = prefix.trim_start_matches('/');
+        if clean_prefix.contains('\0') || clean_prefix.contains('\\') || clean_prefix.contains("..")
+        {
+            return Err(format!("unsafe blob list prefix `{prefix}`"));
+        }
+        let (cfg, store) = self.resolve_blob_bucket(bucket)?;
+        let base_prefix = cfg
+            .prefix
+            .as_deref()
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty());
+        let storage_prefix = match (base_prefix, clean_prefix.is_empty()) {
+            (Some(bp), true) => format!("{bp}/"),
+            (Some(bp), false) => format!("{bp}/{clean_prefix}"),
+            (None, _) => clean_prefix.to_string(),
+        };
+        let raw_keys = run_blocking_io(|| store.list(&storage_prefix))?;
+        let mut set: BTreeSet<String> = raw_keys
+            .into_iter()
+            .filter_map(|k| match base_prefix {
+                Some(bp) => k.strip_prefix(&format!("{bp}/")).map(str::to_string),
+                None => Some(k),
+            })
+            .filter(|k| k.starts_with(clean_prefix))
+            .collect();
+        if let Some(ref br) = self.branch {
+            let overlay = br.blob_overlay.lock().unwrap();
+            for ((b, k), val) in overlay.iter() {
+                if b == bucket && k.starts_with(clean_prefix) {
+                    if val.is_some() {
+                        set.insert(k.clone());
+                    } else {
+                        set.remove(k);
+                    }
+                }
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    fn blob_presign(
+        &self,
+        bucket: &str,
+        method: &str,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> Result<Value, String> {
+        let upper = method.trim().to_ascii_uppercase();
+        if !matches!(upper.as_str(), "GET" | "PUT" | "HEAD" | "DELETE") {
+            return Err(format!(
+                "unsupported blob presign method `{method}` (expected GET, PUT, HEAD, or DELETE)"
+            ));
+        }
+        let clean_key = sanitize_blob_key(key)?;
+        let (cfg, store) = self.resolve_blob_bucket(bucket)?;
+        let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
+        let now_secs = self.now_ms() / 1000;
+        let url = store.presign_url(&upper, &full_key, expires_in_secs, now_secs)?;
+        Ok(json!({
+            "url": url,
+            "method": upper,
+            "bucket": bucket,
+            "key": clean_key,
+            "expires_in_secs": expires_in_secs,
+        }))
     }
 
     fn log(&self, level: &str, message: &str) {
