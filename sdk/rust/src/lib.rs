@@ -35,10 +35,28 @@ pub struct HandlerRequest {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_body_base64: Option<String>,
     #[serde(default)]
     pub auth: Value,
     #[serde(default)]
     pub context: Map<String, Value>,
+}
+
+impl HandlerRequest {
+    /// Decodes the exact unmodified raw request bytes (for webhook HMAC verification and binary uploads).
+    pub fn raw_body_bytes(&self) -> Result<Vec<u8>, String> {
+        match self.raw_body_base64.as_deref() {
+            Some(b64) if !b64.is_empty() => decode_base64(b64),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Decodes the exact unmodified raw request body as UTF-8 text.
+    pub fn raw_body_text(&self) -> Result<String, String> {
+        let bytes = self.raw_body_bytes()?;
+        String::from_utf8(bytes).map_err(|e| format!("raw request body is not valid UTF-8: {e}"))
+    }
 }
 
 /// Response returned by a `bebox` handler.
@@ -51,6 +69,8 @@ pub struct HandlerResponse {
     pub json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
 }
 
 impl HandlerResponse {
@@ -60,6 +80,7 @@ impl HandlerResponse {
             headers: BTreeMap::new(),
             json: Some(value),
             text: None,
+            body_base64: None,
         }
     }
 
@@ -69,6 +90,17 @@ impl HandlerResponse {
             headers: BTreeMap::new(),
             json: None,
             text: Some(body.into()),
+            body_base64: None,
+        }
+    }
+
+    pub fn bytes(status: u16, body: &[u8]) -> Self {
+        Self {
+            status,
+            headers: BTreeMap::new(),
+            json: None,
+            text: None,
+            body_base64: Some(encode_base64(body)),
         }
     }
 
@@ -86,6 +118,17 @@ pub struct OutboundResponse {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub body: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_base64: Option<String>,
+}
+
+impl OutboundResponse {
+    pub fn bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        match self.body_base64.as_deref() {
+            Some(b64) => decode_base64(b64).map(Some),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Capability context injected into every `bebox` Rust Wasm handler.
@@ -113,6 +156,16 @@ impl BeboxContext {
     /// and Int8-quantized vector SQL queries and SSI transactions.
     pub fn sql(&self) -> SqlClient<'_> {
         SqlClient { ctx: self }
+    }
+
+    /// Access declared `[blobs.<name>]` object storage (LocalFs, S3/R2, CoW branch overlay).
+    pub fn blobs(&self) -> BlobsClient<'_> {
+        BlobsClient { ctx: self }
+    }
+
+    /// Access native `[[ws]]` WebSocket room pub/sub and direct messaging.
+    pub fn ws(&self) -> WsClient<'_> {
+        WsClient { ctx: self }
     }
 
     /// Access durable `[[job]]` queues.
@@ -217,6 +270,12 @@ impl BeboxContext {
                 "body": body,
             }),
         )?;
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    /// Executes multiple declared `[outbound.<service>]` requests concurrently.
+    pub fn fetch_all(&self, requests: &[Value]) -> Result<Vec<OutboundResponse>, String> {
+        let v = host_call("fetch_all", &json!({ "requests": requests }))?;
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
@@ -501,6 +560,208 @@ impl WorkflowRunContext<'_> {
     }
 }
 
+/// First-class `[blobs.<name>]` object storage client.
+pub struct BlobsClient<'a> {
+    #[allow(dead_code)]
+    ctx: &'a BeboxContext,
+}
+
+impl BlobsClient<'_> {
+    pub fn put(
+        &self,
+        bucket: &str,
+        key: &str,
+        data: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<Value, String> {
+        host_call(
+            "blobs.put",
+            &json!({
+                "bucket": bucket,
+                "key": key,
+                "data_base64": encode_base64(data),
+                "content_type": content_type,
+            }),
+        )
+    }
+
+    pub fn get(&self, bucket: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let v = host_call("blobs.get", &json!({ "bucket": bucket, "key": key }))?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let b64 = v
+            .get("body_base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "blobs.get response missing `body_base64`".to_string())?;
+        decode_base64(b64).map(Some)
+    }
+
+    pub fn head(&self, bucket: &str, key: &str) -> Result<Value, String> {
+        host_call("blobs.head", &json!({ "bucket": bucket, "key": key }))
+    }
+
+    pub fn delete(&self, bucket: &str, key: &str) -> Result<bool, String> {
+        let v = host_call("blobs.delete", &json!({ "bucket": bucket, "key": key }))?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+
+    pub fn list(&self, bucket: &str, prefix: &str) -> Result<Vec<String>, String> {
+        let v = host_call("blobs.list", &json!({ "bucket": bucket, "prefix": prefix }))?;
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    pub fn presign(
+        &self,
+        bucket: &str,
+        method: &str,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> Result<Value, String> {
+        host_call(
+            "blobs.presign",
+            &json!({
+                "bucket": bucket,
+                "method": method,
+                "key": key,
+                "expires_in_secs": expires_in_secs,
+            }),
+        )
+    }
+
+    pub fn presign_get(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> Result<Value, String> {
+        self.presign(bucket, "GET", key, expires_in_secs)
+    }
+
+    pub fn presign_put(
+        &self,
+        bucket: &str,
+        key: &str,
+        expires_in_secs: u64,
+    ) -> Result<Value, String> {
+        self.presign(bucket, "PUT", key, expires_in_secs)
+    }
+}
+
+/// Native `[[ws]]` WebSocket pub/sub and direct messaging client.
+pub struct WsClient<'a> {
+    #[allow(dead_code)]
+    ctx: &'a BeboxContext,
+}
+
+impl WsClient<'_> {
+    pub fn send(&self, data: &Value) -> Result<bool, String> {
+        let v = host_call(
+            "ws.send",
+            &json!({ "conn_id": Value::Null, "data": data, "is_binary": false }),
+        )?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+
+    pub fn send_bytes(&self, bytes: &[u8]) -> Result<bool, String> {
+        let v = host_call(
+            "ws.send",
+            &json!({ "conn_id": Value::Null, "data": encode_base64(bytes), "is_binary": true }),
+        )?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+
+    pub fn send_to(&self, conn_id: &str, data: &Value) -> Result<bool, String> {
+        let v = host_call(
+            "ws.send",
+            &json!({ "conn_id": conn_id, "data": data, "is_binary": false }),
+        )?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+
+    pub fn broadcast(&self, room: &str, data: &Value, exclude_self: bool) -> Result<usize, String> {
+        let v = host_call(
+            "ws.broadcast",
+            &json!({
+                "room": room,
+                "data": data,
+                "is_binary": false,
+                "exclude_self": exclude_self,
+            }),
+        )?;
+        Ok(v.as_u64().unwrap_or(0) as usize)
+    }
+
+    pub fn join(&self, room: &str) -> Result<bool, String> {
+        let v = host_call("ws.join", &json!({ "room": room }))?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+
+    pub fn leave(&self, room: &str) -> Result<bool, String> {
+        let v = host_call("ws.leave", &json!({ "room": room }))?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+
+    pub fn close(&self, code: u16, reason: &str) -> Result<bool, String> {
+        let v = host_call("ws.close", &json!({ "code": code, "reason": reason }))?;
+        Ok(v.as_bool().unwrap_or(false))
+    }
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b == b'=' {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("invalid base64 byte `0x{b:02x}`")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod ffi {
     #[link(wasm_import_module = "bebox")]
@@ -717,5 +978,28 @@ mod tests {
     fn context_preserves_request_id() {
         let ctx = BeboxContext::new("req-xyz");
         assert_eq!(ctx.request_id(), "req-xyz");
+    }
+
+    #[test]
+    fn binary_request_and_response_base64_roundtrip() {
+        let raw_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0x10];
+        let encoded = encode_base64(&raw_bytes);
+        assert_eq!(decode_base64(&encoded).unwrap(), raw_bytes);
+
+        let req_json = json!({
+            "request_id": "req-bin",
+            "method": "POST",
+            "path": "/upload",
+            "raw_body_base64": encoded,
+        });
+        let req: HandlerRequest = serde_json::from_value(req_json).unwrap();
+        assert_eq!(req.raw_body_bytes().unwrap(), raw_bytes);
+
+        let resp = HandlerResponse::bytes(200, &raw_bytes).header("content-type", "image/png");
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            decode_base64(resp_val["body_base64"].as_str().unwrap()).unwrap(),
+            raw_bytes
+        );
     }
 }

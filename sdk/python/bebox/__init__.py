@@ -9,10 +9,11 @@ Supports both:
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Optional, TypeVar
+from typing import Any, Callable, Dict, Optional, TypeVar, Union
 
 T = TypeVar("T")
 
@@ -26,8 +27,17 @@ class HandlerRequest:
     query: Dict[str, Any] = field(default_factory=dict)
     headers: Dict[str, str] = field(default_factory=dict)
     body: Any = None
+    raw_body_base64: Optional[str] = None
     auth: Any = None
     context: Dict[str, Any] = field(default_factory=dict)
+
+    def raw_body_bytes(self) -> bytes:
+        if not self.raw_body_base64:
+            return b""
+        return base64.b64decode(self.raw_body_base64)
+
+    def raw_body_text(self) -> str:
+        return self.raw_body_bytes().decode("utf-8")
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "HandlerRequest":
@@ -39,6 +49,7 @@ class HandlerRequest:
             query=dict(d.get("query") or {}),
             headers=dict(d.get("headers") or {}),
             body=d.get("body"),
+            raw_body_base64=d.get("raw_body_base64"),
             auth=d.get("auth"),
             context=dict(d.get("context") or {}),
         )
@@ -50,6 +61,7 @@ class HandlerResponse:
     headers: Dict[str, str] = field(default_factory=dict)
     json: Any = None
     text: Optional[str] = None
+    body_base64: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"status": int(self.status), "headers": self.headers}
@@ -57,6 +69,8 @@ class HandlerResponse:
             out["json"] = self.json
         if self.text is not None:
             out["text"] = self.text
+        if self.body_base64 is not None:
+            out["body_base64"] = self.body_base64
         return out
 
 
@@ -66,6 +80,14 @@ def json_response(status: int, payload: Any, headers: Optional[Dict[str, str]] =
 
 def text_response(status: int, body: str, headers: Optional[Dict[str, str]] = None) -> HandlerResponse:
     return HandlerResponse(status=status, headers=headers or {}, text=body)
+
+
+def bytes_response(status: int, data: bytes, headers: Optional[Dict[str, str]] = None) -> HandlerResponse:
+    return HandlerResponse(
+        status=status,
+        headers=headers or {},
+        body_base64=base64.b64encode(data).decode("ascii"),
+    )
 
 
 class BeboxHostError(RuntimeError):
@@ -171,6 +193,146 @@ class SqlClient:
         return None
 
 
+class BlobsClient:
+    """Client for declared `[blobs.<name>]` object storage buckets."""
+
+    def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._caller = caller
+
+    def put(
+        self,
+        bucket: str,
+        key: str,
+        data: Union[bytes, bytearray, str],
+        content_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        return self._caller(
+            "blobs.put",
+            {
+                "bucket": str(bucket),
+                "key": str(key),
+                "data_base64": base64.b64encode(raw).decode("ascii"),
+                "content_type": content_type,
+            },
+        )
+
+    def get(self, bucket: str, key: str) -> Optional[bytes]:
+        res = self._caller("blobs.get", {"bucket": str(bucket), "key": str(key)})
+        if res is None:
+            return None
+        return base64.b64decode(res["body_base64"])
+
+    def head(self, bucket: str, key: str) -> Dict[str, Any]:
+        return self._caller("blobs.head", {"bucket": str(bucket), "key": str(key)})
+
+    def delete(self, bucket: str, key: str) -> bool:
+        return bool(self._caller("blobs.delete", {"bucket": str(bucket), "key": str(key)}))
+
+    def list(self, bucket: str, prefix: str = "") -> list[str]:
+        return list(self._caller("blobs.list", {"bucket": str(bucket), "prefix": str(prefix)}))
+
+    def presign(self, bucket: str, method: str, key: str, expires_in_secs: int = 300) -> Dict[str, Any]:
+        return self._caller(
+            "blobs.presign",
+            {
+                "bucket": str(bucket),
+                "method": str(method),
+                "key": str(key),
+                "expires_in_secs": int(expires_in_secs),
+            },
+        )
+
+    def presign_get(self, bucket: str, key: str, expires_in_secs: int = 300) -> Dict[str, Any]:
+        return self.presign(bucket, "GET", key, expires_in_secs)
+
+    def presign_put(self, bucket: str, key: str, expires_in_secs: int = 300) -> Dict[str, Any]:
+        return self.presign(bucket, "PUT", key, expires_in_secs)
+
+
+class WsClient:
+    """Client for native `[[ws]]` WebSocket room pub/sub and messaging."""
+
+    def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._caller = caller
+
+    def send(self, data: Any) -> bool:
+        if isinstance(data, (bytes, bytearray)):
+            return bool(self._caller("ws.send", {"conn_id": None, "data": base64.b64encode(bytes(data)).decode("ascii"), "is_binary": True}))
+        return bool(self._caller("ws.send", {"conn_id": None, "data": data, "is_binary": False}))
+
+    def send_to(self, conn_id: str, data: Any) -> bool:
+        if isinstance(data, (bytes, bytearray)):
+            return bool(self._caller("ws.send", {"conn_id": str(conn_id), "data": base64.b64encode(bytes(data)).decode("ascii"), "is_binary": True}))
+        return bool(self._caller("ws.send", {"conn_id": str(conn_id), "data": data, "is_binary": False}))
+
+    def broadcast(self, room: str, data: Any, exclude_self: bool = False) -> int:
+        if isinstance(data, (bytes, bytearray)):
+            return int(self._caller("ws.broadcast", {"room": str(room), "data": base64.b64encode(bytes(data)).decode("ascii"), "is_binary": True, "exclude_self": bool(exclude_self)}))
+        return int(self._caller("ws.broadcast", {"room": str(room), "data": data, "is_binary": False, "exclude_self": bool(exclude_self)}))
+
+    def join(self, room: str) -> bool:
+        return bool(self._caller("ws.join", {"room": str(room)}))
+
+    def leave(self, room: str) -> bool:
+        return bool(self._caller("ws.leave", {"room": str(room)}))
+
+    def close(self, code: int = 1000, reason: str = "") -> bool:
+        return bool(self._caller("ws.close", {"code": int(code), "reason": str(reason)}))
+
+
+class JobsClient:
+    """Client for durable `[[job]]` background queues."""
+
+    def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._caller = caller
+
+    def enqueue(
+        self,
+        queue: str,
+        payload: Any = None,
+        delay_ms: int = 0,
+        dedupe_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._caller(
+            "jobs.enqueue",
+            {
+                "queue": str(queue),
+                "payload": payload,
+                "delay_ms": int(delay_ms),
+                "dedupe_key": dedupe_key,
+            },
+        )
+
+    def get(self, job_id: str) -> Optional[Dict[str, Any]]:
+        return self._caller("jobs.get", {"id": str(job_id)})
+
+    def cancel(self, job_id: str) -> bool:
+        return bool(self._caller("jobs.cancel", {"id": str(job_id)}))
+
+
+class WorkflowsClient:
+    """Client for durable `[[workflow]]` runs."""
+
+    def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._caller = caller
+
+    def start(self, name: str, input_val: Any = None, run_id: Optional[str] = None) -> Dict[str, Any]:
+        return self._caller("workflows.start", {"name": str(name), "input": input_val, "id": run_id})
+
+    def get(self, workflow_id: str) -> Optional[Dict[str, Any]]:
+        return self._caller("workflows.get", {"id": str(workflow_id)})
+
+    def signal(self, workflow_id: str, event: str, payload: Any = None) -> Dict[str, Any]:
+        return self._caller(
+            "workflows.signal",
+            {"id": str(workflow_id), "event": str(event), "payload": payload},
+        )
+
+    def cancel(self, workflow_id: str) -> bool:
+        return bool(self._caller("workflows.cancel", {"id": str(workflow_id)}))
+
+
 class BeboxContext:
     """Capability context exposed to every Python `bebox` handler."""
 
@@ -179,6 +341,10 @@ class BeboxContext:
         self._caller = caller
         self.state = StateClient(caller)
         self.sql = SqlClient(caller)
+        self.blobs = BlobsClient(caller)
+        self.ws = WsClient(caller)
+        self.jobs = JobsClient(caller)
+        self.workflows = WorkflowsClient(caller)
 
     def multi_commit(
         self,
@@ -218,6 +384,10 @@ class BeboxContext:
                 "body": body,
             },
         )
+
+    def fetch_all(self, requests: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
+        """Executes multiple declared `[outbound.<service>]` requests concurrently."""
+        return list(self._caller("fetch_all", {"requests": requests}))
 
     def call(self, name: str, args: Optional[Dict[str, Any]] = None) -> Any:
         return self._caller("call", {"name": name, "args": args or {}})

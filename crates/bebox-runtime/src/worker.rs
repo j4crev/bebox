@@ -17,8 +17,11 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
 
 const MAX_WORKER_LINE_BYTES: usize = 16 * 1024 * 1024;
 const SAFE_INHERITED_ENV_KEYS: &[&str] = &[
@@ -97,15 +100,33 @@ enum WorkerToHost {
 }
 
 struct LiveChild {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: `spawn_stdio` / `ensure_http_child` place each worker in its own
+            // process group (`process_group(0)`), so sending SIGKILL to `-pid` kills
+            // the worker and any grandchildren that may have inherited its stdout pipe.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
 impl Drop for LiveChild {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut c) = self.child.lock() {
+            kill_child_tree(&mut c);
+            let _ = c.wait();
+        }
     }
 }
 
@@ -137,7 +158,7 @@ impl Drop for SupervisedWorker {
         if let Ok(mut g) = self.http_child.lock()
             && let Some(mut c) = g.take()
         {
-            let _ = c.kill();
+            kill_child_tree(&mut c);
             let _ = c.wait();
         }
     }
@@ -182,6 +203,11 @@ impl SupervisedWorker {
             cmd.current_dir(cwd);
         }
         apply_sanitized_worker_env(&mut cmd, &self.name, &self.cfg.env);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             format!(
                 "failed to spawn Tier 3 worker `{}` (`{program}`): {e}",
@@ -197,7 +223,7 @@ impl SupervisedWorker {
             .take()
             .ok_or_else(|| format!("worker `{}` missing stdout pipe", self.name))?;
         Ok(LiveChild {
-            child,
+            child: Arc::new(Mutex::new(child)),
             stdin,
             stdout: BufReader::new(stdout),
         })
@@ -209,8 +235,14 @@ impl SupervisedWorker {
         let popped = {
             let mut st = self.pool.lock().unwrap();
             loop {
-                while let Some(mut lc) = st.idle.pop() {
-                    if matches!(lc.child.try_wait(), Ok(None)) {
+                while let Some(lc) = st.idle.pop() {
+                    let alive = lc
+                        .child
+                        .lock()
+                        .ok()
+                        .and_then(|mut c| c.try_wait().ok())
+                        .is_some_and(|s| s.is_none());
+                    if alive {
                         st.in_flight += 1;
                         return Ok(lc);
                     }
@@ -283,6 +315,11 @@ impl SupervisedWorker {
                 cmd.current_dir(cwd);
             }
             apply_sanitized_worker_env(&mut cmd, &self.name, &self.cfg.env);
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                cmd.process_group(0);
+            }
             let child = cmd.spawn().map_err(|e| {
                 format!(
                     "failed to spawn HTTP Tier 3 worker `{}` (`{program}`): {e}",
@@ -300,31 +337,89 @@ impl SupervisedWorker {
         export: &str,
         req: &HandlerRequest,
         host: &dyn BoxHost,
+        timeout_ms: Option<u64>,
     ) -> Result<HandlerResponse, String> {
+        let effective_ms = timeout_ms.unwrap_or(DEFAULT_WORKER_TIMEOUT_MS).max(50);
         if let Some(ref url) = self.cfg.url {
             self.ensure_http_child()?;
-            return self.invoke_http(url, req);
+            return self.invoke_http(url, req, effective_ms);
         }
 
-        // Attempt once with a pooled child, automatically restarting once on broken pipe / crash.
+        // Attempt once with a pooled child, automatically restarting once on broken pipe / crash
+        // (but NEVER retrying a timed-out call!).
         for attempt in 0..2 {
             let mut lc = self.checkout_stdio()?;
-            match self.exchange_stdio(&mut lc, file, export, req, host) {
+            match self.exchange_stdio_with_timeout(&mut lc, file, export, req, host, effective_ms) {
                 Ok(resp) => {
                     self.checkin_stdio(lc);
                     return Ok(resp);
                 }
-                Err(e) => {
-                    // Drop broken child & release its pool permit so next attempt spawns fresh.
+                Err((timed_out, e)) => {
+                    // Drop broken/killed child & release its pool permit so next call spawns fresh.
                     drop(lc);
                     self.release_permit_only();
-                    if attempt == 1 {
+                    if timed_out || attempt == 1 {
                         return Err(format!("Tier 3 worker `{}` failed: {e}", self.name));
                     }
                 }
             }
         }
         unreachable!()
+    }
+
+    fn exchange_stdio_with_timeout(
+        &self,
+        lc: &mut LiveChild,
+        file: &str,
+        export: &str,
+        req: &HandlerRequest,
+        host: &dyn BoxHost,
+        timeout_ms: u64,
+    ) -> Result<HandlerResponse, (bool, String)> {
+        let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let watchdog_done = Arc::clone(&done_pair);
+        let watchdog_timed_out = Arc::clone(&timed_out);
+        let watchdog_child = Arc::clone(&lc.child);
+        let watchdog = std::thread::Builder::new()
+            .name(format!("bebox-worker-wd-{}", self.name))
+            .spawn(move || {
+                let (mtx, cv) = &*watchdog_done;
+                let guard = mtx.lock().unwrap();
+                if *guard {
+                    return;
+                }
+                let (guard, res) = cv
+                    .wait_timeout(guard, Duration::from_millis(timeout_ms))
+                    .unwrap();
+                if !*guard && res.timed_out() {
+                    watchdog_timed_out.store(true, Ordering::Release);
+                    if let Ok(mut child) = watchdog_child.lock() {
+                        kill_child_tree(&mut child);
+                    }
+                }
+            })
+            .ok();
+
+        let result = self.exchange_stdio(lc, file, export, req, host);
+
+        {
+            let (mtx, cv) = &*done_pair;
+            let mut guard = mtx.lock().unwrap();
+            *guard = true;
+            cv.notify_all();
+        }
+        if let Some(h) = watchdog {
+            let _ = h.join();
+        }
+
+        if timed_out.load(Ordering::Acquire) {
+            return Err((
+                true,
+                format!("timed out after {timeout_ms}ms and worker subprocess was killed"),
+            ));
+        }
+        result.map_err(|e| (false, e))
     }
 
     fn exchange_stdio(
@@ -408,7 +503,12 @@ impl SupervisedWorker {
         }
     }
 
-    fn invoke_http(&self, base_url: &str, req: &HandlerRequest) -> Result<HandlerResponse, String> {
+    fn invoke_http(
+        &self,
+        base_url: &str,
+        req: &HandlerRequest,
+        timeout_ms: u64,
+    ) -> Result<HandlerResponse, String> {
         let url = format!("{}{}", base_url.trim_end_matches('/'), req.path);
         let body_bytes = if req.body.is_null() {
             Vec::new()
@@ -432,10 +532,13 @@ impl SupervisedWorker {
             let hreq = b
                 .body(Full::new(Bytes::from(body_bytes)))
                 .map_err(|e| e.to_string())?;
-            let resp = client
-                .request(hreq)
-                .await
-                .map_err(|e| format!("HTTP worker request to `{url}` failed: {e}"))?;
+            let resp =
+                tokio::time::timeout(Duration::from_millis(timeout_ms), client.request(hreq))
+                    .await
+                    .map_err(|_| {
+                        format!("HTTP worker request to `{url}` timed out after {timeout_ms}ms")
+                    })?
+                    .map_err(|e| format!("HTTP worker request to `{url}` failed: {e}"))?;
             let status = resp.status().as_u16();
             let mut out_headers = BTreeMap::new();
             for (k, v) in resp.headers() {
@@ -547,9 +650,114 @@ impl WorkerRuntime {
         req: &HandlerRequest,
         host: &dyn BoxHost,
     ) -> Result<HandlerResponse, String> {
+        self.invoke_with_timeout(file, export, req, host, None)
+    }
+
+    pub fn invoke_with_timeout(
+        &self,
+        file: &str,
+        export: &str,
+        req: &HandlerRequest,
+        host: &dyn BoxHost,
+        timeout_ms: Option<u64>,
+    ) -> Result<HandlerResponse, String> {
         let worker = self
             .worker_for_file(file)
             .ok_or_else(|| format!("no Tier 3 worker registered for `{file}`"))?;
-        worker.invoke(file, export, req, host)
+        worker.invoke(file, export, req, host, timeout_ms)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use bebox_abi::{OutboundRequest, OutboundResponse, ReadSet};
+    use serde_json::Map;
+    use std::time::Instant;
+
+    struct NoopHost;
+    impl BoxHost for NoopHost {
+        fn state_get(&self, _: &str, _: &Value) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn state_list(&self, _: &str, _: Option<&Value>, _: usize) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_find(&self, _: &str, _: &str, _: &Value, _: usize) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_call(&self, _: &str, _: u128, _: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn state_lookup(&self, _: u128) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn fetch(&self, _: OutboundRequest) -> Result<OutboundResponse, String> {
+            Err("unused".into())
+        }
+        fn call_fn(&self, _: &str, _: &Value) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+        fn now_ms(&self) -> u64 {
+            0
+        }
+        fn rand_u64(&self) -> u64 {
+            0
+        }
+        fn journal_get(&self, _: &str, _: &str) -> Option<Value> {
+            None
+        }
+        fn journal_put(&self, _: &str, _: &str, _: &Value) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn read_set(&self) -> ReadSet {
+            ReadSet::default()
+        }
+    }
+
+    #[test]
+    fn stdio_worker_watchdog_kills_hung_subprocess_on_timeout() {
+        let mut cfgs = BTreeMap::new();
+        cfgs.insert(
+            "hang".to_string(),
+            WorkerConfig {
+                extensions: vec![".hang".to_string()],
+                // Reads one line then sleeps 30s without replying.
+                command: vec![
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "read line; sleep 30".to_string(),
+                ],
+                url: None,
+                cwd: None,
+                env: BTreeMap::new(),
+                pool_size: Some(1),
+            },
+        );
+        let rt = WorkerRuntime::from_configs(&cfgs);
+        let req = HandlerRequest {
+            request_id: "w1".into(),
+            method: "GET".into(),
+            path: "/hang".into(),
+            params: Map::new(),
+            query: Map::new(),
+            headers: BTreeMap::new(),
+            body: Value::Null,
+            raw_body_base64: None,
+            auth: Value::Null,
+            context: Map::new(),
+        };
+        let t0 = Instant::now();
+        let err = rt
+            .invoke_with_timeout("test.hang", "run", &req, &NoopHost, Some(150))
+            .expect_err("hung worker must be killed on timeout");
+        let elapsed = t0.elapsed();
+        assert!(
+            err.contains("timed out after 150ms"),
+            "unexpected worker timeout error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "worker watchdog took too long: {elapsed:?}"
+        );
     }
 }
