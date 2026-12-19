@@ -16,7 +16,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-const VAULT_PAGE_BYTES: usize = 64 * 1024; // 64 KiB page-aligned protected vault
+const VAULT_INITIAL_BYTES: usize = 64 * 1024; // 64 KiB initial page-aligned protected vault
+const VAULT_MAX_BYTES: usize = 16 * 1024 * 1024; // 16 MiB maximum dynamic PKU vault capacity
 
 /// Hardware PKU capability status probed at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,10 +35,12 @@ pub struct PkuVault {
 }
 
 struct VaultInner {
-    /// When `hardware_enabled == true`, points to a `VAULT_PAGE_BYTES` `mmap`
-    /// region guarded by `pkey`.
+    /// When `hardware_enabled == true`, points to a `page_cap`-byte `mmap`
+    /// region guarded by `pkey` (grows dynamically up to `VAULT_MAX_BYTES`).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     page_ptr: *mut u8,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    page_cap: usize,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     used_len: usize,
     /// Software fallback map when PKU is unavailable on the host CPU/OS.
@@ -53,10 +56,11 @@ impl PkuVault {
     pub fn new() -> Self {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            if let Some((pkey, ptr)) = try_alloc_pku_page(VAULT_PAGE_BYTES) {
+            if let Some((pkey, ptr)) = try_alloc_pku_page(VAULT_INITIAL_BYTES) {
                 return Self {
                     inner: Mutex::new(VaultInner {
                         page_ptr: ptr,
+                        page_cap: VAULT_INITIAL_BYTES,
                         used_len: 0,
                         fallback: BTreeMap::new(),
                     }),
@@ -67,6 +71,7 @@ impl PkuVault {
             Self {
                 inner: Mutex::new(VaultInner {
                     page_ptr: std::ptr::null_mut(),
+                    page_cap: 0,
                     used_len: 0,
                     fallback: BTreeMap::new(),
                 }),
@@ -120,25 +125,50 @@ impl PkuVault {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.hardware_enabled && !guard.page_ptr.is_null() {
             if secrets.is_empty() {
-                // SAFETY: `page_ptr` is a valid `VAULT_PAGE_BYTES` mmap region, unlocked via PKRU,
+                // SAFETY: `page_ptr` is a valid `page_cap` mmap region, unlocked via PKRU,
                 // and exclusively accessed under `self.inner` mutex.
                 unsafe {
-                    std::ptr::write_bytes(guard.page_ptr, 0, VAULT_PAGE_BYTES);
+                    std::ptr::write_bytes(guard.page_ptr, 0, guard.page_cap);
                 }
                 guard.used_len = 0;
                 return Ok(());
             }
             let mut bytes = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
-            if bytes.len() > VAULT_PAGE_BYTES {
+            if bytes.len() > VAULT_MAX_BYTES {
                 for b in &mut bytes {
                     unsafe { std::ptr::write_volatile(b, 0) };
                 }
-                return Err("secret vault exceeds 64 KiB PKU page capacity".to_string());
+                return Err(format!(
+                    "secret vault exceeds {} MiB PKU capacity",
+                    VAULT_MAX_BYTES / (1024 * 1024)
+                ));
             }
-            // SAFETY: `page_ptr` is a valid `VAULT_PAGE_BYTES` mmap region, unlocked via PKRU,
+            if bytes.len() > guard.page_cap {
+                let new_cap = bytes
+                    .len()
+                    .next_power_of_two()
+                    .max(guard.page_cap.saturating_mul(2))
+                    .min(VAULT_MAX_BYTES);
+                let Some(new_ptr) = alloc_pku_region_for_key(self.pkey, new_cap) else {
+                    for b in &mut bytes {
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    return Err(format!(
+                        "failed expanding PKU vault region to {new_cap} bytes"
+                    ));
+                };
+                // Zeroize & unmap old protected page after allocating the replacement.
+                unsafe {
+                    std::ptr::write_bytes(guard.page_ptr, 0, guard.page_cap);
+                    libc::munmap(guard.page_ptr as *mut libc::c_void, guard.page_cap);
+                }
+                guard.page_ptr = new_ptr;
+                guard.page_cap = new_cap;
+            }
+            // SAFETY: `page_ptr` is a valid `page_cap` mmap region, unlocked via PKRU,
             // and exclusively accessed under `self.inner` mutex.
             unsafe {
-                std::ptr::write_bytes(guard.page_ptr, 0, VAULT_PAGE_BYTES);
+                std::ptr::write_bytes(guard.page_ptr, 0, guard.page_cap);
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), guard.page_ptr, bytes.len());
             }
             guard.used_len = bytes.len();
@@ -315,18 +345,29 @@ impl Drop for PkuVault {
         if self.hardware_enabled {
             self.with_domain_unlocked(|| {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.page_ptr.is_null() {
+                if !guard.page_ptr.is_null() && guard.page_cap > 0 {
                     unsafe {
-                        std::ptr::write_bytes(guard.page_ptr, 0, VAULT_PAGE_BYTES);
-                        libc::munmap(guard.page_ptr as *mut libc::c_void, VAULT_PAGE_BYTES);
+                        std::ptr::write_bytes(guard.page_ptr, 0, guard.page_cap);
+                        libc::munmap(guard.page_ptr as *mut libc::c_void, guard.page_cap);
                     }
                     guard.page_ptr = std::ptr::null_mut();
+                    guard.page_cap = 0;
                 }
+                for v in guard.fallback.values_mut() {
+                    zeroize_vault_string(v);
+                }
+                guard.fallback.clear();
             });
             unsafe {
                 libc::syscall(libc::SYS_pkey_free, self.pkey);
             }
+            return;
         }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for v in guard.fallback.values_mut() {
+            zeroize_vault_string(v);
+        }
+        guard.fallback.clear();
     }
 }
 
@@ -387,6 +428,35 @@ fn write_pkru(pkru: u32) {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn alloc_pku_region_for_key(pkey: i32, len: usize) -> Option<*mut u8> {
+    unsafe {
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let rc = libc::syscall(
+            libc::SYS_pkey_mprotect,
+            ptr,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            pkey,
+        );
+        if rc != 0 {
+            libc::munmap(ptr, len);
+            return None;
+        }
+        Some(ptr as *mut u8)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn try_alloc_pku_page(len: usize) -> Option<(i32, *mut u8)> {
     unsafe {
         // Default-deny access on all threads until `with_domain_unlocked` is entered.
@@ -401,30 +471,32 @@ fn try_alloc_pku_page(len: usize) -> Option<(i32, *mut u8)> {
             }
             return None;
         }
-        let ptr = libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        );
-        if ptr == libc::MAP_FAILED {
+        let Some(ptr) = alloc_pku_region_for_key(pkey, len) else {
             libc::syscall(libc::SYS_pkey_free, pkey);
             return None;
-        }
-        let rc = libc::syscall(
-            libc::SYS_pkey_mprotect,
-            ptr,
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            pkey,
-        );
-        if rc != 0 {
-            libc::munmap(ptr, len);
-            libc::syscall(libc::SYS_pkey_free, pkey);
-            return None;
-        }
-        Some((pkey, ptr as *mut u8))
+        };
+        Some((pkey, ptr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_grows_dynamically_beyond_64kib_and_roundtrips() {
+        let vault = PkuVault::new();
+        let mut secrets = BTreeMap::new();
+        let val = "s".repeat(128 * 1024);
+        secrets.insert("svc:Authorization".to_string(), val.clone());
+        vault.store_secrets(&secrets).unwrap();
+
+        let resolved = vault
+            .resolve_service_headers(1, "svc", &[("Authorization".to_string(), String::new())])
+            .unwrap();
+        assert_eq!(resolved.get("Authorization").unwrap(), &val);
+
+        assert_eq!(vault.try_remove_prefix("svc:").unwrap(), 1);
+        assert!(vault.read_all_secrets().is_empty());
     }
 }

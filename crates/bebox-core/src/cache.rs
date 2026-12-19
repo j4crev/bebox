@@ -92,6 +92,7 @@ pub struct ReadSetCache {
     bucket_shards: Box<[BucketShard; CACHE_SHARDS]>,
     entry_count: AtomicUsize,
     dep_count: AtomicUsize,
+    max_entries_per_shard: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
     invalidations: AtomicU64,
@@ -117,6 +118,7 @@ impl ReadSetCache {
             bucket_shards: Self::make_bucket_shards(),
             entry_count: AtomicUsize::new(0),
             dep_count: AtomicUsize::new(0),
+            max_entries_per_shard: AtomicUsize::new(MAX_SHARD_ENTRIES),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
@@ -139,6 +141,7 @@ impl ReadSetCache {
             bucket_shards: Self::make_bucket_shards(),
             entry_count: AtomicUsize::new(0),
             dep_count: AtomicUsize::new(0),
+            max_entries_per_shard: AtomicUsize::new(MAX_SHARD_ENTRIES),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
@@ -162,6 +165,7 @@ impl ReadSetCache {
             bucket_shards: Self::make_bucket_shards(),
             entry_count: AtomicUsize::new(0),
             dep_count: AtomicUsize::new(0),
+            max_entries_per_shard: AtomicUsize::new(MAX_SHARD_ENTRIES),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
@@ -169,6 +173,18 @@ impl ReadSetCache {
             clock_ms,
             system_db: Some(system_db),
         })
+    }
+
+    /// Configures the maximum number of cached HTTP responses retained per shard
+    /// (total capacity is `64 * per_shard`). Default: `512` (32,768 entries total).
+    pub fn set_max_entries_per_shard(&self, per_shard: usize) {
+        self.max_entries_per_shard
+            .store(per_shard.max(1), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn max_entries_per_shard(&self) -> usize {
+        self.max_entries_per_shard.load(Ordering::Acquire)
     }
 
     /// Toggles whether `rate_limit` token buckets persist synchronously to `SystemDb`
@@ -321,9 +337,10 @@ impl ReadSetCache {
                 .insert(key.clone(), (read_seq, sql_read_seq, deps));
         }
 
+        let max_per_shard = self.max_entries_per_shard.load(Ordering::Relaxed);
         let mut shard = self.shards[idx].entries.write().unwrap();
         if !shard.contains_key(&key)
-            && shard.len() >= MAX_SHARD_ENTRIES
+            && shard.len() >= max_per_shard
             && let Some(evict_key) = shard.keys().next().cloned()
         {
             shard.remove(&evict_key);
