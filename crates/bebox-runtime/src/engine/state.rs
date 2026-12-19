@@ -1143,7 +1143,7 @@ impl AppState {
     pub fn hot_swap_with_mode(
         &self,
         wasm_bytes: &[u8],
-        off_apply_thread: bool,
+        #[cfg_attr(not(feature = "cluster"), allow(unused_variables))] off_apply_thread: bool,
     ) -> Result<(), String> {
         match self {
             AppState::Embedded(e) => e.hot_swap(wasm_bytes).map(|_| ()),

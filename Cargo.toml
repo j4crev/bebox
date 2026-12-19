@@ -23,10 +23,10 @@ bebox-core = { path = "crates/bebox-core" }
 bebox-runtime = { path = "crates/bebox-runtime" }
 bebox-sim = { path = "crates/bebox-sim" }
 
-dimedb = "0.6.0"
-dimedb-consensus = "0.6.0"
-dimedb-wasm = "0.6.0"
-rodedb = "0.2.0"
+dimedb = "0.7.0"
+dimedb-consensus = "0.7.0"
+dimedb-wasm = "0.7.0"
+rodedb = "0.3.0"
 unsworn-core = "0.14.0"
 unsworn-proto = "0.14.0"
 

@@ -1,6 +1,6 @@
 //! HTTP, SSE, WebSocket, and background job/cron/workflow request dispatch and auth/JSON helpers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -401,7 +401,7 @@ impl BeboxEngine {
             open_txs: Mutex::new(BTreeMap::new()),
             staged_outbox: Mutex::new(BTreeMap::new()),
             shadow_tx: Arc::new(Mutex::new(None)),
-            shadow_tx_ids: Mutex::new(BTreeSet::new()),
+            shadow_tx_checkpoints: Mutex::new(BTreeMap::new()),
             next_tx_id: AtomicU64::new(1),
             branch: None,
             workflow_id: None,
@@ -1526,7 +1526,7 @@ impl BeboxEngine {
             open_txs: Mutex::new(BTreeMap::new()),
             staged_outbox: Mutex::new(BTreeMap::new()),
             shadow_tx: Arc::new(Mutex::new(None)),
-            shadow_tx_ids: Mutex::new(BTreeSet::new()),
+            shadow_tx_checkpoints: Mutex::new(BTreeMap::new()),
             next_tx_id: AtomicU64::new(1),
             branch: None,
             workflow_id,
