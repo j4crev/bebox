@@ -625,6 +625,8 @@ pub struct S3ObjectStore {
     client: HttpsClient,
 }
 
+type S3RawResponse = (u16, BTreeMap<String, String>, Vec<u8>);
+
 fn shared_s3_client() -> Result<HttpsClient, String> {
     static CLIENT: std::sync::OnceLock<Mutex<Option<HttpsClient>>> = std::sync::OnceLock::new();
     let slot = CLIENT.get_or_init(|| Mutex::new(None));
@@ -753,7 +755,7 @@ impl S3ObjectStore {
         key: Option<&str>,
         canonical_query: &str,
         body: Vec<u8>,
-    ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    ) -> Result<S3RawResponse, String> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, Some(canonical_query))?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)

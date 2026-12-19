@@ -108,7 +108,7 @@ where
             );
         }
     }
-    Ok(handle.block_on(fut)?)
+    handle.block_on(fut)
 }
 
 fn add_pem_roots(roots: &mut RootCertStore, pem_bytes: &[u8]) -> Result<usize, String> {

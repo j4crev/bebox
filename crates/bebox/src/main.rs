@@ -247,7 +247,7 @@ enum Command {
     #[command(args_conflicts_with_subcommands = true)]
     Branch {
         #[command(subcommand)]
-        action: Option<BranchAction>,
+        action: Option<Box<BranchAction>>,
         /// Offline PITR backup branch name (created under `.bebox/branches/<name>`).
         name: Option<String>,
         /// Optional target PITR timestamp (`RFC3339` UTC or epoch ms) for offline backup branches.
@@ -1399,7 +1399,7 @@ async fn main() -> ExitCode {
             action: Some(action),
             ..
         } => {
-            return run_branch_action(action).await;
+            return run_branch_action(*action).await;
         }
         Command::Branch {
             action: None,
@@ -1490,8 +1490,9 @@ async fn main() -> ExitCode {
 }
 
 const GITHUB_GIT_URL: &str = "https://github.com/j4crev/bebox";
-const GITHUB_INSTALL_SCRIPT_URL: &str =
-    "https://raw.githubusercontent.com/j4crev/bebox/main/install.sh";
+fn github_install_script_url(tag: &str) -> String {
+    format!("https://raw.githubusercontent.com/j4crev/bebox/{tag}/install.sh")
+}
 const GITHUB_LATEST_RELEASE_URL: &str = "https://github.com/j4crev/bebox/releases/latest";
 
 fn extract_release_tag_from_location(location: &str) -> Option<String> {
@@ -1838,7 +1839,7 @@ async fn run_upgrade(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        format!("https://raw.githubusercontent.com/j4crev/bebox/{resolved_tag}/install.sh")
+        github_install_script_url(&resolved_tag)
     } else {
         eprintln!("error: refusing to fetch installer for invalid release tag `{resolved_tag}`");
         return ExitCode::FAILURE;
@@ -2286,9 +2287,9 @@ mod tests {
         assert!(matches!(
             parsed.command,
             Command::Branch {
-                action: Some(BranchAction::Create { count: 10, .. }),
+                action: Some(ref act),
                 ..
-            }
+            } if matches!(act.as_ref(), BranchAction::Create { count: 10, .. })
         ));
 
         let offline = Cli::try_parse_from([
@@ -2311,11 +2312,10 @@ mod tests {
 
     #[test]
     fn upgrade_points_to_github_not_bebox_run() {
-        assert!(
-            GITHUB_INSTALL_SCRIPT_URL
-                .starts_with("https://raw.githubusercontent.com/j4crev/bebox/")
-        );
-        assert!(!GITHUB_INSTALL_SCRIPT_URL.contains("bebox.run"));
+        let url = github_install_script_url("v0.9.0");
+        assert!(url.starts_with("https://raw.githubusercontent.com/j4crev/bebox/"));
+        assert!(!url.contains("bebox.run"));
+        assert!(url.ends_with("/v0.9.0/install.sh"));
         assert_eq!(
             extract_release_tag_from_location(
                 "https://github.com/j4crev/bebox/releases/tag/v0.5.0"

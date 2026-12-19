@@ -1129,8 +1129,7 @@ impl BoxHost for RequestCapHost {
                 usize::try_from(svc.max_response).unwrap_or(16 * 1024 * 1024),
             ));
         }
-        let res = self.engine.outbound.execute_all(prepared);
-        res
+        self.engine.outbound.execute_all(prepared)
     }
 
     fn fetch_stream_open(&self, req: OutboundRequest) -> Result<OutboundStreamMeta, String> {
