@@ -296,7 +296,7 @@ impl BeboxClusterNode {
             }));
         }
 
-        sys_raft_cfg.on_app_blob = Some(Arc::new(move |raft_index: u64, bytes: &[u8]| {
+        sys_raft_cfg.on_app_blob_fallible = Some(Arc::new(move |raft_index: u64, bytes: &[u8]| {
             if BeboxEngine::is_sql_raft_blob(bytes) {
                 if let Some(ref st) = sys_sql_for_blob {
                     if let Err(e) = st.apply_replication_frame(raft_index, bytes) {
@@ -306,10 +306,12 @@ impl BeboxClusterNode {
                             error = %e,
                             "failed to apply Raft rodedb ReplicationFrame on sys_consensus"
                         );
-                    } else if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
+                        return Err(e);
+                    }
+                    if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
                         eng.record_sql_wal_from_raft(raft_index, bytes);
                     }
-                    return;
+                    return Ok(());
                 }
                 if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
                     if let Err(e) = eng.apply_sql_raft_frame(raft_index, bytes) {
@@ -319,11 +321,11 @@ impl BeboxClusterNode {
                             error = %e,
                             "failed to apply Raft rodedb ReplicationFrame"
                         );
-                    } else {
-                        eng.record_sql_wal_from_raft(raft_index, bytes);
+                        return Err(e);
                     }
+                    eng.record_sql_wal_from_raft(raft_index, bytes);
                 }
-                return;
+                return Ok(());
             }
             if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
                 match eng.apply_raft_blob(raft_index, bytes) {
@@ -339,9 +341,11 @@ impl BeboxClusterNode {
                     Err(e) => {
                         apply_failed_sys.store(true, Ordering::Release);
                         tracing::error!(raft_index, error = %e, "failed to apply Raft AppBlob");
+                        return Err(e);
                     }
                 }
             }
+            Ok(())
         }));
 
         let engine_slot_sys_snap = Arc::clone(&engine_slot);
@@ -375,43 +379,47 @@ impl BeboxClusterNode {
                 opts.limits.lookup_window_ms = state_cfg.lookup_window_ms;
                 opts.abort_on_writer_panic = true;
 
-                let (on_app_blob, on_export_app_snapshot, on_install_app_snapshot) = match &app_sql
-                {
-                    Some(st) => {
-                        let st_blob = Arc::clone(st);
-                        let engine_slot_sql_blob = Arc::clone(&engine_slot);
-                        let apply_failed_app = Arc::clone(&apply_failed);
-                        let blob_cb: dimedb_consensus::AppBlobHandler =
-                            Arc::new(move |raft_index: u64, bytes: &[u8]| {
-                                if BeboxEngine::is_sql_raft_blob(bytes) {
-                                    if let Err(e) =
-                                        st_blob.apply_replication_frame(raft_index, bytes)
-                                    {
-                                        apply_failed_app.store(true, Ordering::Release);
-                                        tracing::error!(
-                                            raft_index,
-                                            error = %e,
-                                            "failed to apply Single-Cluster rodedb ReplicationFrame"
-                                        );
-                                    } else if let Some(eng) =
-                                        engine_slot_sql_blob.get().and_then(Weak::upgrade)
-                                    {
-                                        eng.record_sql_wal_from_raft(raft_index, bytes);
+                let (on_app_blob_fallible, on_export_app_snapshot, on_install_app_snapshot) =
+                    match &app_sql {
+                        Some(st) => {
+                            let st_blob = Arc::clone(st);
+                            let engine_slot_sql_blob = Arc::clone(&engine_slot);
+                            let apply_failed_app = Arc::clone(&apply_failed);
+                            let blob_cb: dimedb_consensus::FallibleAppBlobHandler = Arc::new(
+                                move |raft_index: u64, bytes: &[u8]| {
+                                    if BeboxEngine::is_sql_raft_blob(bytes) {
+                                        if let Err(e) =
+                                            st_blob.apply_replication_frame(raft_index, bytes)
+                                        {
+                                            apply_failed_app.store(true, Ordering::Release);
+                                            tracing::error!(
+                                                raft_index,
+                                                error = %e,
+                                                "failed to apply Single-Cluster rodedb ReplicationFrame"
+                                            );
+                                            return Err(e);
+                                        }
+                                        if let Some(eng) =
+                                            engine_slot_sql_blob.get().and_then(Weak::upgrade)
+                                        {
+                                            eng.record_sql_wal_from_raft(raft_index, bytes);
+                                        }
                                     }
-                                }
-                            });
-                        let st_exp = Arc::clone(st);
-                        let exp_cb: dimedb_consensus::AppSnapshotExporter =
-                            Arc::new(move || st_exp.export_snapshot_bytes());
-                        let st_ins = Arc::clone(st);
-                        let ins_cb: dimedb_consensus::AppSnapshotInstaller =
-                            Arc::new(move |bytes: &[u8]| {
-                                st_ins.install_snapshot_bytes(bytes).map(|_| ())
-                            });
-                        (Some(blob_cb), Some(exp_cb), Some(ins_cb))
-                    }
-                    None => (None, None, None),
-                };
+                                    Ok(())
+                                },
+                            );
+                            let st_exp = Arc::clone(st);
+                            let exp_cb: dimedb_consensus::AppSnapshotExporter =
+                                Arc::new(move || st_exp.export_snapshot_bytes());
+                            let st_ins = Arc::clone(st);
+                            let ins_cb: dimedb_consensus::AppSnapshotInstaller =
+                                Arc::new(move |bytes: &[u8]| {
+                                    st_ins.install_snapshot_bytes(bytes).map(|_| ())
+                                });
+                            (Some(blob_cb), Some(exp_cb), Some(ins_cb))
+                        }
+                        None => (None, None, None),
+                    };
 
                 let engine_slot_app_snap = Arc::clone(&engine_slot);
                 let on_snapshot_installed: dimedb_consensus::SnapshotInstalledHandler =
@@ -432,7 +440,8 @@ impl BeboxClusterNode {
                     heartbeat_interval_ticks: 3,
                     read_consistency,
                     compact_threshold: cfg.compact_threshold,
-                    on_app_blob,
+                    on_app_blob: None,
+                    on_app_blob_fallible,
                     on_export_app_snapshot,
                     on_install_app_snapshot,
                     on_snapshot_installed: Some(on_snapshot_installed),

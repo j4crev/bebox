@@ -493,8 +493,8 @@ pub fn generate_native_crate_with_source(
     };
 
     let tier0_deps = if tier0_fused {
-        "dimedb = \"0.6.0\"\n\
-         dimedb-wasm = \"0.6.0\"\n\
+        "dimedb = \"0.7.0\"\n\
+         dimedb-wasm = \"0.7.0\"\n\
          serde = { version = \"1.0.229\", features = [\"derive\"] }\n\
          serde_json = \"1.0.154\"\n"
             .to_string()

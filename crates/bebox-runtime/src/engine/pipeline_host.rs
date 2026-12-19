@@ -1,6 +1,6 @@
 //! Per-request `unsworn_core::pipeline::Host` adapter (`RequestHost`) and `RequestPipelineStore`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -1076,7 +1076,7 @@ impl PipelineHost for RequestHost {
             open_txs: Mutex::new(BTreeMap::new()),
             staged_outbox: Mutex::new(BTreeMap::new()),
             shadow_tx: Arc::clone(&self.shadow_tx),
-            shadow_tx_ids: Mutex::new(BTreeSet::new()),
+            shadow_tx_checkpoints: Mutex::new(BTreeMap::new()),
             next_tx_id: AtomicU64::new(1),
             branch: self.branch.clone(),
             workflow_id: None,
@@ -1292,6 +1292,21 @@ impl PipelineHost for RequestHost {
     }
 
     async fn serve_static(&self, request: StaticRequest) -> PipelineResponse<Self::ResponseBody> {
+        if matches!(
+            *self.slot.static_assets,
+            crate::static_files::StaticAssetSource::Disk(_)
+        ) {
+            let assets = Arc::clone(&self.slot.static_assets);
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || serve_static_asset(&assets, request)).await
+            {
+                return resp;
+            }
+            return unsworn_core::pipeline::problem_response(Problem::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "static asset task failed",
+            ));
+        }
         serve_static_asset(&self.slot.static_assets, request)
     }
 

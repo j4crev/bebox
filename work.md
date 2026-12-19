@@ -133,12 +133,13 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Blocking work on Tokio async threads (compression & `DevReloader`)**
   - **Location:** `crates/bebox-runtime/src/server.rs`, `compression.rs`, `dev.rs`
   - **Fix:** Added `MAX_COMPRESS_BYTES = 16 MiB` cap and offloaded `maybe_compress_response` onto `spawn_blocking`; moved `DevReloader::check_once()` onto `spawn_blocking` behind a `Mutex`.
-  - *Follow-up (kept separate):* moving `static_files.rs` disk reads and `acme.rs` FS I/O onto `spawn_blocking`/`tokio::fs`, and deciding retry behavior for `DevReloader::last_snapshot` on transient errors.
+  - *Note:* `static_files.rs` disk reads now run via `tokio::task::spawn_blocking` inside `RequestHost::serve_static` (bundled assets stay zero-overhead in memory).
+  - *Follow-up (kept separate):* moving `acme.rs` FS I/O onto `spawn_blocking`/`tokio::fs` and deciding retry behavior for `DevReloader::last_snapshot` on transient errors.
 
 - [x] **Cluster Raft `on_app_blob` apply failures now surface on health/status**
   - **Location:** `crates/bebox-runtime/src/cluster.rs`, `server.rs`
   - **Fix:** Added `apply_failed: Arc<AtomicBool>` on `BeboxClusterNode`, set on all `on_app_blob` apply errors (`sys_consensus` SQL/Cartridge and Single-Cluster `app_cluster` SQL), surfaced `apply_failed` in `/_bebox/status`, and made `/_bebox/health` return `503 Service Unavailable` (`ok: false, status: "degraded"`) when set.
-  - *Upstream hook implemented in `/home/dev/code/dimedb`:* added backwards-compatible `FallibleAppBlobHandler` and `on_app_blob_fallible` on `dimedb-consensus` (`ClusterConfig`) and `dimedb-wasm` (`DynamicClusterConfig`), halting Raft apply and failing pending proposals on `Err`. Wire into `bebox/crates/bebox-runtime/src/cluster.rs` once `dimedb` is bumped past `0.6.0`.
+  - *Wired in `bebox` (`dimedb 0.7.0`):* `crates/bebox-runtime/src/cluster.rs` now uses `on_app_blob_fallible` on both `sys_consensus` and Single-Cluster `app_cluster`, returning `Err` on apply failure (halting Raft apply and failing pending waiters) while also setting `apply_failed` for `/_bebox/health` (`503`) and `/_bebox/status`.
 
 - [x] **Change-feed disconnect handling**
   - **Location:** `crates/bebox-runtime/src/engine/state.rs`, `sql_bridge.rs`
@@ -165,12 +166,12 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Single-node `sql_query` SSI conflict retry on `apply_replication_frame`**
   - **Location:** `crates/bebox-runtime/src/sql_bridge.rs`
   - **Fix:** Retried `apply_replication_frame(0, &frame)` on `is_ssi_conflict_err` in `run_sql_json_with_wal` when `capture_wal = true`.
-  - *Follow-up (kept separate):* staging a durable pending SQL frame for crash recovery if `rodedb` apply fails after `dimedb` commits in single-node `multi_commit` (`engine/cap_host.rs:940-965`).
+  - *Note:* single-node `multi_commit` now atomically stages prepared SQL frames to `<project_root>/.bebox/pending_sql/{request_id}.frame` before executing `[state]`, removes them once applied/rejected, and replays any committed (`state == "applied"`) leftover frame on startup in `BeboxEngine::recover_pending_sql_frames`.
 
 - [x] **Branch `sql_tx_commit` `dedupe_key` check & per-branch `inflight_idem`**
   - **Location:** `crates/bebox-runtime/src/engine/cap_host.rs`, `branch.rs`, `engine/dispatch.rs`, `engine/pipeline_host.rs`
   - **Fix:** Deduplicated `staged_jobs` against `br.outbox.jobs` by `(queue, dedupe_key)` on branch `sql_tx_commit`, and added per-branch `inflight_idem: Mutex<HashSet<String>>` wired into `InflightIdemGuard` to reject concurrent duplicate branch `Idempotency-Key` requests with `409`.
-  - *Upstream API implemented in `/home/dev/code/rodedb`:* added `TxCheckpoint`, `Tx::checkpoint(&self)`, and `Tx::rollback_to(&mut self, checkpoint)` (tested in `tests/relational_ssi.rs::tx_checkpoint_and_rollback_to_preserve_prior_writes`). Wire into `bebox/crates/bebox-runtime/src/engine/cap_host.rs` once `rodedb` is bumped past `0.2.0`.
+  - *Wired in `bebox` (`rodedb 0.3.0`):* `crates/bebox-runtime/src/sql_bridge.rs` wraps `rodedb::TxCheckpoint` as `AppTxCheckpoint`, and `RequestCapHost` tracks `shadow_tx_checkpoints` so `sql_tx_rollback` in shadow mode restores only that transaction's savepoint without discarding unrelated shadow writes.
 
 - [x] **`stream_write` can block handler thread past `exec_timeout_ms`**
   - **Location:** `crates/bebox-runtime/src/engine/cap_host.rs`

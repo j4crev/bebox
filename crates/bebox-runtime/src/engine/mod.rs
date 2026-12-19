@@ -595,8 +595,117 @@ impl BeboxEngine {
         if engine.compiled().backup.as_ref().is_some_and(|b| b.enabled) {
             engine.enable_backup_wal_capture();
         }
+        #[cfg(feature = "state")]
+        engine.recover_pending_sql_frames();
         engine.reconcile_mirrors_now();
         engine.ensure_mirror_running()?;
         Ok(engine)
+    }
+
+    #[cfg(feature = "state")]
+    pub(super) fn stage_pending_sql_frame(
+        &self,
+        request_id: u128,
+        frame: &[u8],
+    ) -> Option<std::path::PathBuf> {
+        if frame.is_empty() || self.sql_replicator.get().is_some() {
+            return None;
+        }
+        let root = self.project_root.as_ref()?;
+        let dir = root.join(".bebox").join("pending_sql");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %e, "failed to create pending_sql recovery dir");
+            return None;
+        }
+        let final_path = dir.join(format!("{request_id}.frame"));
+        let tmp_path = dir.join(format!("{request_id}.{}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            f.write_all(frame)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp_path, &final_path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::warn!(request_id, error = %e, "failed to stage pending SQL frame for multi_commit recovery");
+            return None;
+        }
+        Some(final_path)
+    }
+
+    #[cfg(feature = "state")]
+    pub(super) fn remove_pending_sql_frame(path: Option<&Path>) {
+        if let Some(p) = path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(feature = "state")]
+    fn recover_pending_sql_frames(&self) {
+        let (Some(state), Some(app_sql), Some(root)) = (&self.state, &self.sql, &self.project_root)
+        else {
+            return;
+        };
+        #[cfg(feature = "cluster")]
+        if matches!(state, AppState::Cluster(_)) {
+            return;
+        }
+        let dir = root.join(".bebox").join("pending_sql");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".frame"))
+            else {
+                continue;
+            };
+            let Ok(request_id) = stem.parse::<u128>() else {
+                continue;
+            };
+            let committed = state
+                .lookup_json(request_id)
+                .ok()
+                .and_then(|v| {
+                    v.get("state")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|s| s == "applied")
+                })
+                .unwrap_or(false);
+            if committed {
+                match std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|frame| app_sql.apply_replication_frame(0, &frame))
+                {
+                    Ok(seq) => {
+                        tracing::info!(
+                            request_id,
+                            sql_seq = seq,
+                            "recovered staged pending SQL frame from interrupted single-node multi_commit"
+                        );
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            request_id,
+                            error = %e,
+                            "failed to recover staged pending SQL frame; retaining on disk"
+                        );
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }

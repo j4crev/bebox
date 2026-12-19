@@ -16,7 +16,7 @@ use crate::branch::{
     BeboxBranch, BranchOutboundPolicy, BranchRecordedJob, BranchRecordedOutbound,
     BranchRecordedWorkflow,
 };
-use crate::sql_bridge::{AppTx, OutboxEntry, merge_rode_read_set};
+use crate::sql_bridge::{AppTx, AppTxCheckpoint, OutboxEntry, merge_rode_read_set};
 
 use super::BeboxEngine;
 use super::dispatch::WorkflowSuspend;
@@ -40,7 +40,7 @@ pub(super) struct RequestCapHost {
     pub(super) open_txs: Mutex<BTreeMap<u64, AppTx>>,
     pub(super) staged_outbox: Mutex<BTreeMap<u64, Vec<OutboxEntry>>>,
     pub(super) shadow_tx: Arc<Mutex<Option<AppTx>>>,
-    pub(super) shadow_tx_ids: Mutex<BTreeSet<u64>>,
+    pub(super) shadow_tx_checkpoints: Mutex<BTreeMap<u64, AppTxCheckpoint>>,
     pub(super) next_tx_id: AtomicU64,
     pub(super) branch: Option<Arc<BeboxBranch>>,
     pub(super) workflow_id: Option<String>,
@@ -533,8 +533,9 @@ impl BoxHost for RequestCapHost {
             // and `sql.tx` operations within the same shadow request so writes
             // inside `tx` remain visible to subsequent reads in that shadow request.
             let mut guard = self.shadow_tx.lock().unwrap();
-            let _ = guard.get_or_insert_with(|| app_sql.begin_tx(true));
-            self.shadow_tx_ids.lock().unwrap().insert(id);
+            let tx = guard.get_or_insert_with(|| app_sql.begin_tx(true));
+            let cp = tx.checkpoint();
+            self.shadow_tx_checkpoints.lock().unwrap().insert(id, cp);
             return Ok(id);
         }
         if let Some(rep) = self.engine.sql_replicator() {
@@ -547,7 +548,12 @@ impl BoxHost for RequestCapHost {
 
     fn sql_tx_query(&self, tx_id: u64, sql: &str, params: &[Value]) -> Result<Value, String> {
         if self.shadow_mode {
-            if !self.shadow_tx_ids.lock().unwrap().contains(&tx_id) {
+            if !self
+                .shadow_tx_checkpoints
+                .lock()
+                .unwrap()
+                .contains_key(&tx_id)
+            {
                 return Err(format!("unknown or closed sql tx `{tx_id}`"));
             }
             let mut guard = self.shadow_tx.lock().unwrap();
@@ -642,7 +648,13 @@ impl BoxHost for RequestCapHost {
             return Ok(json!({ "committed": true, "seq": seq, "branch": br.id }));
         }
         if self.shadow_mode {
-            if !self.shadow_tx_ids.lock().unwrap().remove(&tx_id) {
+            if self
+                .shadow_tx_checkpoints
+                .lock()
+                .unwrap()
+                .remove(&tx_id)
+                .is_none()
+            {
                 return Err(format!("unknown or closed sql tx `{tx_id}`"));
             }
             if let Some(tx) = self.shadow_tx.lock().unwrap().as_ref() {
@@ -734,9 +746,9 @@ impl BoxHost for RequestCapHost {
 
     fn sql_tx_rollback(&self, tx_id: u64) -> Result<(), String> {
         if self.shadow_mode {
-            self.shadow_tx_ids.lock().unwrap().remove(&tx_id);
-            if let Some(tx) = self.shadow_tx.lock().unwrap().as_mut() {
-                tx.clear_shadow_writes();
+            let cp = self.shadow_tx_checkpoints.lock().unwrap().remove(&tx_id);
+            if let (Some(cp), Some(tx)) = (cp, self.shadow_tx.lock().unwrap().as_mut()) {
+                tx.rollback_to(cp);
             }
             return Ok(());
         }
@@ -760,7 +772,12 @@ impl BoxHost for RequestCapHost {
         let run_at_ms = now_ms.saturating_add(delay_ms);
         let id = self.engine.next_unique_id("job");
         if self.shadow_mode {
-            if !self.shadow_tx_ids.lock().unwrap().contains(&tx_id) {
+            if !self
+                .shadow_tx_checkpoints
+                .lock()
+                .unwrap()
+                .contains_key(&tx_id)
+            {
                 return Err(format!("unknown or closed sql tx `{tx_id}`"));
             }
             return Ok(json!({
@@ -948,10 +965,12 @@ impl BoxHost for RequestCapHost {
                 }));
             }
 
-            // Single-node atomic orchestration: validate/prepare `[sql]` frame first, execute `[state]`
-            // command, and apply `[sql]` frame only if `[state]` accepted the command.
+            // Single-node atomic orchestration: validate/prepare `[sql]` frame first, stage it
+            // durably on disk for crash recovery, execute `[state]` command, and apply `[sql]`
+            // frame only if `[state]` accepted the command.
             let (sql_res, frame) =
                 run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
+            let staged_path = self.engine.stage_pending_sql_frame(request_id, &frame);
             let state_res = state.call_json(state_command, request_id, state_args)?;
             let committed = state_res.get("outcome").and_then(Value::as_str) == Some("done");
             if committed {
@@ -963,9 +982,12 @@ impl BoxHost for RequestCapHost {
                 );
                 if !frame.is_empty() {
                     let seq = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
+                    BeboxEngine::remove_pending_sql_frame(staged_path.as_deref());
                     if capture_wal {
                         self.engine.record_sql_wal(seq, frame);
                     }
+                } else {
+                    BeboxEngine::remove_pending_sql_frame(staged_path.as_deref());
                 }
                 if self.engine.cache.has_tracked_deps()
                     && let Some(obj) = state_args.as_object()
@@ -978,6 +1000,8 @@ impl BoxHost for RequestCapHost {
                         }
                     }
                 }
+            } else {
+                BeboxEngine::remove_pending_sql_frame(staged_path.as_deref());
             }
             Ok(json!({
                 "committed": committed,
@@ -1377,7 +1401,7 @@ impl BoxHost for RequestCapHost {
             open_txs: Mutex::new(BTreeMap::new()),
             staged_outbox: Mutex::new(BTreeMap::new()),
             shadow_tx: Arc::clone(&self.shadow_tx),
-            shadow_tx_ids: Mutex::new(BTreeSet::new()),
+            shadow_tx_checkpoints: Mutex::new(BTreeMap::new()),
             next_tx_id: AtomicU64::new(1),
             branch: self.branch.clone(),
             workflow_id: self.workflow_id.clone(),

@@ -908,7 +908,25 @@ mod imp {
                 AppTx::Sim(tx) => tx.clear_shadow_writes(),
             }
         }
+
+        pub fn checkpoint(&self) -> AppTxCheckpoint {
+            match self {
+                AppTx::File(tx) => AppTxCheckpoint(tx.checkpoint()),
+                AppTx::Sim(tx) => AppTxCheckpoint(tx.checkpoint()),
+            }
+        }
+
+        pub fn rollback_to(&mut self, checkpoint: AppTxCheckpoint) {
+            match self {
+                AppTx::File(tx) => tx.rollback_to(checkpoint.0),
+                AppTx::Sim(tx) => tx.rollback_to(checkpoint.0),
+            }
+        }
     }
+
+    /// Opaque savepoint wrapping `rodedb::TxCheckpoint` for non-destructive shadow rollbacks.
+    #[derive(Debug, Clone)]
+    pub struct AppTxCheckpoint(rodedb::TxCheckpoint);
 
     /// Applies schema DDL idempotently (tolerates `already exists` on reopen, and applies
     /// declaratively added columns inside `CREATE TABLE` via `O(1)` online `schema_epoch`).
@@ -1313,7 +1331,8 @@ pub(crate) fn is_ssi_conflict_err(_err: &str) -> bool {
 
 #[cfg(feature = "sql")]
 pub use imp::{
-    AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, merge_rode_read_set, rode_value_to_json,
+    AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, AppTxCheckpoint, merge_rode_read_set,
+    rode_value_to_json,
 };
 
 #[cfg(not(feature = "sql"))]
@@ -1559,10 +1578,21 @@ mod stub {
         pub fn finish_shadow(self) -> () {}
 
         pub fn clear_shadow_writes(&mut self) {}
+
+        pub fn checkpoint(&self) -> AppTxCheckpoint {
+            AppTxCheckpoint
+        }
+
+        pub fn rollback_to(&mut self, _checkpoint: AppTxCheckpoint) {}
     }
+
+    #[derive(Debug, Clone)]
+    pub struct AppTxCheckpoint;
 
     pub fn merge_rode_read_set(_dst: &mut AbiReadSet, _src: &()) {}
 }
 
 #[cfg(not(feature = "sql"))]
-pub use stub::{AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, merge_rode_read_set};
+pub use stub::{
+    AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, AppTxCheckpoint, merge_rode_read_set,
+};
