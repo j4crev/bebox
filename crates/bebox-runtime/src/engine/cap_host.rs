@@ -109,28 +109,23 @@ impl RequestCapHost {
         max_response: u64,
         req: &OutboundRequest,
     ) -> Result<OutboundResponse, String> {
-        // Host trampoline: unlock the PKU memory domain briefly to read outbound
-        // credentials, execute the call, and automatically re-lock before returning
-        // to the caller (even across panics).
-        self.engine.pku.with_domain_unlocked(|| {
-            let vault = self.engine.pku.read_all_secrets();
-            let mut injected = BTreeMap::new();
-            for (k, v) in headers {
-                let resolved = vault
-                    .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
-                    .or_else(|| vault.get(&format!("{}:{k}", req.service)))
-                    .cloned()
-                    .unwrap_or_else(|| v.clone());
-                injected.insert(k.clone(), resolved);
-            }
-            self.engine.outbound.execute_with_limits(
-                url,
-                &injected,
-                req,
-                timeout,
-                usize::try_from(max_response).unwrap_or(16 * 1024 * 1024),
-            )
-        })
+        // Unlock the PKU domain ONLY long enough to copy the needed headers, then
+        // immediately re-lock before performing network I/O and zeroize copies afterward.
+        let mut injected =
+            self.engine
+                .pku
+                .resolve_service_headers(self.slot.version, &req.service, headers)?;
+        let res = self.engine.outbound.execute_with_limits(
+            url,
+            &injected,
+            req,
+            timeout,
+            usize::try_from(max_response).unwrap_or(16 * 1024 * 1024),
+        );
+        for v in injected.values_mut() {
+            crate::pku::zeroize_vault_string(v);
+        }
+        res
     }
 
     fn resolve_blob_bucket(
@@ -235,13 +230,13 @@ fn ws_value_to_command(
             .as_str()
             .ok_or_else(|| "binary WebSocket payload must be base64 string".to_string())?;
         let bytes = decode_base64(b64)?;
-        Ok(crate::ws::WsOutboundCommand::Binary(bytes))
+        Ok(crate::ws::WsOutboundCommand::Binary(Bytes::from(bytes)))
     } else {
         let text = match data {
             Value::String(s) => s.clone(),
             other => serde_json::to_string(other).map_err(|e| e.to_string())?,
         };
-        Ok(crate::ws::WsOutboundCommand::Text(text))
+        Ok(crate::ws::WsOutboundCommand::Text(Arc::from(text)))
     }
 }
 
@@ -565,7 +560,13 @@ impl BoxHost for RequestCapHost {
         let tx = guard
             .get_mut(&tx_id)
             .ok_or_else(|| format!("unknown or closed sql tx `{tx_id}`"))?;
-        run_blocking_io(|| tx.query_sql_json(sql, params))
+        run_blocking_io(|| tx.query_sql_json(sql, params)).map_err(|e| {
+            if crate::sql_bridge::is_ssi_conflict_err(&e) {
+                format!("[SSI_CONFLICT] {e}")
+            } else {
+                e
+            }
+        })
     }
 
     fn sql_tx_commit(&self, tx_id: u64) -> Result<Value, String> {
@@ -625,7 +626,17 @@ impl BoxHost for RequestCapHost {
             drop(sql_guard);
             if !staged_jobs.is_empty() {
                 let mut outbox = br.outbox.lock().unwrap();
-                outbox.jobs.extend(staged_jobs);
+                for job in staged_jobs {
+                    let is_dup = job.dedupe_key.as_ref().is_some_and(|dk| {
+                        outbox.jobs.iter().any(|existing| {
+                            existing.queue == job.queue
+                                && existing.dedupe_key.as_deref() == Some(dk.as_str())
+                        })
+                    });
+                    if !is_dup {
+                        outbox.jobs.push(job);
+                    }
+                }
                 br.set_outbox_bytes(outbox.approx_bytes());
             }
             return Ok(json!({ "committed": true, "seq": seq, "branch": br.id }));
@@ -661,25 +672,11 @@ impl BoxHost for RequestCapHost {
         let capture_wal = self.engine.backup_wal_capture_enabled();
         if let Some(rep) = self.engine.sql_replicator() {
             let (frame, rs) = run_blocking_io(|| tx.prepare_replication_frame())?;
-            let wal_copy = if capture_wal && !frame.is_empty() {
-                Some(frame.clone())
-            } else {
-                None
-            };
             let raft_index = if frame.is_empty() {
                 0
             } else {
                 run_blocking_io(|| rep.propose_sql_frame(frame))?
             };
-            if let Some(wf) = wal_copy {
-                let seq = self
-                    .engine
-                    .sql
-                    .as_ref()
-                    .map(|s| s.published_seq())
-                    .unwrap_or(raft_index);
-                self.engine.record_sql_wal(seq, wf);
-            }
             merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
             if self.engine.cache.has_tracked_deps() {
                 self.engine.cache.invalidate_sql_change(&touched);
@@ -690,18 +687,38 @@ impl BoxHost for RequestCapHost {
             return Ok(json!({ "committed": true, "raft_index": raft_index }));
         }
         let (seq, rs) = if capture_wal {
-            let (frame, rs) = run_blocking_io(|| tx.prepare_replication_frame())?;
+            let (frame, rs) = run_blocking_io(|| tx.prepare_replication_frame()).map_err(|e| {
+                if crate::sql_bridge::is_ssi_conflict_err(&e) {
+                    format!("[SSI_CONFLICT] {e}")
+                } else {
+                    e
+                }
+            })?;
             let seq = if frame.is_empty() {
                 0
             } else {
                 let app_sql = self.engine.sql.as_ref().unwrap();
-                let s = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame))?;
+                let s = run_blocking_io(|| app_sql.apply_replication_frame(0, &frame)).map_err(
+                    |e| {
+                        if crate::sql_bridge::is_ssi_conflict_err(&e) {
+                            format!("[SSI_CONFLICT] {e}")
+                        } else {
+                            e
+                        }
+                    },
+                )?;
                 self.engine.record_sql_wal(s, frame);
                 s
             };
             (seq, rs)
         } else {
-            run_blocking_io(|| tx.commit())?
+            run_blocking_io(|| tx.commit()).map_err(|e| {
+                if crate::sql_bridge::is_ssi_conflict_err(&e) {
+                    format!("[SSI_CONFLICT] {e}")
+                } else {
+                    e
+                }
+            })?
         };
         merge_rode_read_set(&mut self.read_set.lock().unwrap(), &rs);
         if self.engine.cache.has_tracked_deps() {
@@ -899,11 +916,6 @@ impl BoxHost for RequestCapHost {
                 run_blocking_io(|| rep.read_barrier())?;
                 let (sql_res, frame) =
                     run_blocking_io(|| app_sql.prepare_sql_frame(sql_stmt, sql_params))?;
-                let wal_copy = if capture_wal && !frame.is_empty() {
-                    Some(frame.clone())
-                } else {
-                    None
-                };
                 let (raft_index, state_res) = run_blocking_io(|| {
                     rep.propose_multi_commit(state_command, request_id, state_args, frame)
                 })?;
@@ -915,9 +927,6 @@ impl BoxHost for RequestCapHost {
                         request_id,
                         state_args,
                     );
-                    if let Some(wf) = wal_copy {
-                        self.engine.record_sql_wal(app_sql.published_seq(), wf);
-                    }
                 }
                 if committed
                     && self.engine.cache.has_tracked_deps()
@@ -1089,42 +1098,48 @@ impl BoxHost for RequestCapHost {
             }
             return Ok(out);
         }
-        // Validate all outbound services and allowlists upfront before unlocking PKU.
+        // Validate all outbound services and allowlists upfront, resolve only needed
+        // headers with PKU briefly unlocked, then re-lock BEFORE executing network I/O.
         let mut prepared = Vec::with_capacity(reqs.len());
-        self.engine.pku.with_domain_unlocked(|| {
-            let vault = self.engine.pku.read_all_secrets();
-            for req in reqs {
-                let svc = self
-                    .slot
-                    .compiled
-                    .unsworn_project
-                    .outbound
-                    .get(&req.service)
-                    .ok_or_else(|| format!("outbound service `{}` is not declared", req.service))?;
-                let method = req.method.to_ascii_uppercase();
-                svc.allows(&method, &req.path)?;
-                let mut injected = BTreeMap::new();
-                for (k, v) in &svc.headers {
-                    let resolved = vault
-                        .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
-                        .or_else(|| vault.get(&format!("{}:{k}", req.service)))
-                        .cloned()
-                        .unwrap_or_else(|| v.clone());
-                    injected.insert(k.clone(), resolved);
-                }
-                prepared.push((
-                    svc.url.clone(),
-                    injected,
-                    req,
-                    svc.timeout,
-                    usize::try_from(svc.max_response).unwrap_or(16 * 1024 * 1024),
-                ));
-            }
-            self.engine.outbound.execute_all(prepared)
-        })
+        for req in reqs {
+            let svc = self
+                .slot
+                .compiled
+                .unsworn_project
+                .outbound
+                .get(&req.service)
+                .ok_or_else(|| format!("outbound service `{}` is not declared", req.service))?;
+            let method = req.method.to_ascii_uppercase();
+            svc.allows(&method, &req.path)?;
+            let header_pairs: Vec<(String, String)> = svc
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let injected = self.engine.pku.resolve_service_headers(
+                self.slot.version,
+                &req.service,
+                &header_pairs,
+            )?;
+            prepared.push((
+                svc.url.clone(),
+                injected,
+                req,
+                svc.timeout,
+                usize::try_from(svc.max_response).unwrap_or(16 * 1024 * 1024),
+            ));
+        }
+        let res = self.engine.outbound.execute_all(prepared);
+        res
     }
 
     fn fetch_stream_open(&self, req: OutboundRequest) -> Result<OutboundStreamMeta, String> {
+        const MAX_OPEN_OUTBOUND_STREAMS: usize = 32;
+        if self.open_outbound_streams.lock().unwrap().len() >= MAX_OPEN_OUTBOUND_STREAMS {
+            return Err(format!(
+                "maximum concurrent outbound streams per request ({MAX_OPEN_OUTBOUND_STREAMS}) reached"
+            ));
+        }
         if self.shadow_mode {
             return Err("shadow execution may not fire live outbound calls".to_string());
         }
@@ -1138,6 +1153,7 @@ impl BoxHost for RequestCapHost {
         let method = req.method.to_ascii_uppercase();
         svc.allows(&method, &req.path)?;
 
+        let mut branch_record = false;
         if let Some(ref br) = self.branch {
             match &br.outbound {
                 BranchOutboundPolicy::Block => {
@@ -1175,26 +1191,46 @@ impl BoxHost for RequestCapHost {
                             br.id, method, req.service, req.path
                         ));
                     }
+                    branch_record = true;
                 }
-                BranchOutboundPolicy::Live => {}
+                BranchOutboundPolicy::Live => {
+                    branch_record = true;
+                }
             }
         }
 
-        let (status, headers, stream) = self.engine.pku.with_domain_unlocked(|| {
-            let vault = self.engine.pku.read_all_secrets();
-            let mut injected = BTreeMap::new();
-            for (k, v) in &svc.headers {
-                let resolved = vault
-                    .get(&format!("v{}:{}:{k}", self.slot.version, req.service))
-                    .or_else(|| vault.get(&format!("{}:{k}", req.service)))
-                    .cloned()
-                    .unwrap_or_else(|| v.clone());
-                injected.insert(k.clone(), resolved);
-            }
-            self.engine
-                .outbound
-                .execute_stream(&svc.url, &injected, &req, svc.timeout)
-        })?;
+        let header_pairs: Vec<(String, String)> = svc
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut injected = self.engine.pku.resolve_service_headers(
+            self.slot.version,
+            &req.service,
+            &header_pairs,
+        )?;
+        let res = self
+            .engine
+            .outbound
+            .execute_stream(&svc.url, &injected, &req, svc.timeout);
+        for v in injected.values_mut() {
+            crate::pku::zeroize_vault_string(v);
+        }
+        let (status, headers, stream) = res?;
+        if branch_record && let Some(ref br) = self.branch {
+            let rec = BranchRecordedOutbound {
+                service: req.service.clone(),
+                method,
+                path: req.path.clone(),
+                mocked: false,
+                status,
+                recorded_at_ms: self.engine.clock.now_ms(),
+            };
+            self.check_branch_budget_delta(br, rec.approx_bytes())?;
+            let mut outbox = br.outbox.lock().unwrap();
+            outbox.outbound_calls.push(rec);
+            br.set_outbox_bytes(outbox.approx_bytes());
+        }
         let id = self.next_outbound_stream_id.fetch_add(1, Ordering::Relaxed);
         self.open_outbound_streams
             .lock()
@@ -1263,8 +1299,32 @@ impl BoxHost for RequestCapHost {
         };
         if let Some(tx) = live_tx {
             let data = Bytes::copy_from_slice(chunk);
-            run_blocking_io(|| tx.blocking_send(data))
-                .map_err(|_| "client disconnected from response stream".to_string())?;
+            let res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(async {
+                            tokio::time::timeout(Duration::from_secs(10), tx.send(data)).await
+                        })
+                    })
+                } else {
+                    match tx.try_send(data) {
+                        Ok(()) => Ok(Ok(())),
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            return Err("response stream backpressure limit reached".to_string());
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            return Err("client disconnected from response stream".to_string());
+                        }
+                    }
+                }
+            } else {
+                Ok(tx.blocking_send(data))
+            };
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("client disconnected from response stream".to_string()),
+                Err(_) => return Err("timed out writing to response stream".to_string()),
+            }
         }
         Ok(())
     }
@@ -1450,8 +1510,8 @@ impl BoxHost for RequestCapHost {
     fn get_job(&self, job_id: &str) -> Result<Option<Value>, String> {
         if let Some(ref br) = self.branch {
             let outbox = br.outbox.lock().unwrap();
-            if let Some(j) = outbox.jobs.iter().find(|j| j.id == job_id) {
-                return Ok(Some(json!({
+            return Ok(outbox.jobs.iter().find(|j| j.id == job_id).map(|j| {
+                json!({
                     "id": j.id,
                     "queue": j.queue,
                     "payload": j.payload,
@@ -1460,8 +1520,8 @@ impl BoxHost for RequestCapHost {
                     "dedupe_key": j.dedupe_key,
                     "recorded_at_ms": j.recorded_at_ms,
                     "branch": br.id,
-                })));
-            }
+                })
+            }));
         }
         Ok(self.engine.system_db.get_job(job_id).map(|j| j.to_json()))
     }
@@ -1534,16 +1594,20 @@ impl BoxHost for RequestCapHost {
     fn get_workflow(&self, workflow_id: &str) -> Result<Option<Value>, String> {
         if let Some(ref br) = self.branch {
             let outbox = br.outbox.lock().unwrap();
-            if let Some(w) = outbox.workflows.iter().find(|w| w.id == workflow_id) {
-                return Ok(Some(json!({
-                    "id": w.id,
-                    "name": w.name,
-                    "input": w.input,
-                    "status": "recorded",
-                    "recorded_at_ms": w.recorded_at_ms,
-                    "branch": br.id,
-                })));
-            }
+            return Ok(outbox
+                .workflows
+                .iter()
+                .find(|w| w.id == workflow_id)
+                .map(|w| {
+                    json!({
+                        "id": w.id,
+                        "name": w.name,
+                        "input": w.input,
+                        "status": "recorded",
+                        "recorded_at_ms": w.recorded_at_ms,
+                        "branch": br.id,
+                    })
+                }));
         }
         Ok(self
             .engine
@@ -1666,6 +1730,16 @@ impl BoxHost for RequestCapHost {
 
         let now_ms = self.engine.clock.now_ms();
         let deadline_ms = if let Some(t) = timeout_ms {
+            if t == 0 {
+                let resolved = json!({
+                    "received": false,
+                    "timedOut": true,
+                    "payload": Value::Null,
+                });
+                let copy = resolved.clone();
+                run_blocking_io(|| self.engine.journal.put(scope, &jkey, copy));
+                return Ok(resolved);
+            }
             let dkey = format!("__event_deadline:{event}");
             if let Some(existing_dl) = self
                 .engine
@@ -1675,7 +1749,7 @@ impl BoxHost for RequestCapHost {
             {
                 existing_dl
             } else {
-                let dl = now_ms.saturating_add(t.max(1));
+                let dl = now_ms.saturating_add(t);
                 run_blocking_io(|| self.engine.journal.put(scope, &dkey, Value::from(dl)));
                 dl
             }
@@ -1802,10 +1876,10 @@ impl BoxHost for RequestCapHost {
             }
         }
         let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
-        match run_blocking_io(|| store.get(&full_key))? {
-            Some(bytes) => Ok(json!({
+        match run_blocking_io(|| store.head(&full_key))? {
+            Some(size) => Ok(json!({
                 "exists": true,
-                "size": bytes.len(),
+                "size": size,
                 "content_type": guess_blob_mime(&clean_key),
             })),
             None => Ok(json!({ "exists": false, "size": 0 })),
@@ -1821,7 +1895,12 @@ impl BoxHost for RequestCapHost {
         let (cfg, store) = self.resolve_blob_bucket(bucket)?;
         if let Some(ref br) = self.branch {
             let mut overlay = br.blob_overlay.lock().unwrap();
-            overlay.insert((bucket.to_string(), clean_key), None);
+            let okey = (bucket.to_string(), clean_key);
+            if !overlay.contains_key(&okey) {
+                let tombstone_bytes = okey.0.len().saturating_add(okey.1.len()).saturating_add(64);
+                self.check_branch_budget_delta(br, tombstone_bytes)?;
+            }
+            overlay.insert(okey, None);
             let total: usize = overlay
                 .iter()
                 .map(|((b, k), v)| b.len() + k.len() + v.as_ref().map_or(0, Vec::len) + 64)
@@ -1882,6 +1961,13 @@ impl BoxHost for RequestCapHost {
         key: &str,
         expires_in_secs: u64,
     ) -> Result<Value, String> {
+        if self.shadow_mode {
+            self.shadow_blocked_by_state.store(true, Ordering::Release);
+            return Err("shadow execution may not mint presigned [blobs] URLs".to_string());
+        }
+        if self.branch.is_some() {
+            return Err("ephemeral branches may not mint live presigned [blobs] URLs".to_string());
+        }
         let upper = method.trim().to_ascii_uppercase();
         if !matches!(upper.as_str(), "GET" | "PUT" | "HEAD" | "DELETE") {
             return Err(format!(
@@ -1911,6 +1997,9 @@ impl BoxHost for RequestCapHost {
         if self.shadow_mode {
             return Err("shadow execution may not send live WebSocket frames".to_string());
         }
+        if self.branch.is_some() {
+            return Err("ephemeral branches may not send live WebSocket frames".to_string());
+        }
         let target = conn_id
             .or(self.ws_conn_id.as_deref())
             .ok_or_else(|| "ws.send requires `connId` outside a [[ws]] handler".to_string())?;
@@ -1928,6 +2017,9 @@ impl BoxHost for RequestCapHost {
         if self.shadow_mode {
             return Err("shadow execution may not broadcast live WebSocket frames".to_string());
         }
+        if self.branch.is_some() {
+            return Err("ephemeral branches may not broadcast live WebSocket frames".to_string());
+        }
         let cmd = ws_value_to_command(data, is_binary)?;
         let exclude = if exclude_self {
             self.ws_conn_id.as_deref()
@@ -1938,6 +2030,9 @@ impl BoxHost for RequestCapHost {
     }
 
     fn ws_join(&self, room: &str) -> Result<bool, String> {
+        if self.branch.is_some() {
+            return Err("ephemeral branches may not mutate live WebSocket rooms".to_string());
+        }
         let conn_id = self
             .ws_conn_id
             .as_deref()
@@ -1946,6 +2041,9 @@ impl BoxHost for RequestCapHost {
     }
 
     fn ws_leave(&self, room: &str) -> Result<bool, String> {
+        if self.branch.is_some() {
+            return Err("ephemeral branches may not mutate live WebSocket rooms".to_string());
+        }
         let conn_id = self
             .ws_conn_id
             .as_deref()
@@ -1954,6 +2052,9 @@ impl BoxHost for RequestCapHost {
     }
 
     fn ws_close(&self, code: u16, reason: &str) -> Result<bool, String> {
+        if self.branch.is_some() {
+            return Err("ephemeral branches may not close live WebSocket connections".to_string());
+        }
         let conn_id = self
             .ws_conn_id
             .as_deref()
@@ -1962,7 +2063,7 @@ impl BoxHost for RequestCapHost {
             conn_id,
             crate::ws::WsOutboundCommand::Close {
                 code,
-                reason: reason.to_string(),
+                reason: Arc::from(reason),
             },
         ))
     }

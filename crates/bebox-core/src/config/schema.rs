@@ -902,7 +902,7 @@ impl WsRoute {
         let mut params = BTreeMap::new();
         for (p, r) in pat_segs.iter().zip(req_segs.iter()) {
             if let Some(name) = p.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                if r.is_empty() {
+                if name.is_empty() || r.is_empty() {
                     return None;
                 }
                 params.insert(name.to_string(), (*r).to_string());
@@ -948,4 +948,53 @@ pub struct CompiledBebox {
     /// Graceful HTTP/scheduler drain timeout in seconds (`[server].shutdown_timeout_secs`, default 15).
     pub shutdown_timeout_secs: u64,
     pub diagnostics: Vec<unsworn_core::Diagnostic>,
+}
+
+impl CompiledBebox {
+    /// Returns every `(file, optional_export)` handler reference declared across routes,
+    /// `before` hooks, `[[function]]`s, `[[job]]`s, `[[cron]]`s, `[[workflow]]`s, and `[[ws]]`.
+    pub fn all_handler_refs(&self) -> Vec<(String, Option<String>)> {
+        let mut refs = Vec::new();
+        for route in &self.unsworn_project.routes {
+            if let unsworn_core::project::Action::Handler(h) = &route.action {
+                refs.push((h.file.clone(), h.name.clone()));
+            }
+            if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
+                for b in list {
+                    refs.push((b.file.clone(), b.name.clone()));
+                }
+            }
+            if let Some(unsworn_core::config::OrOff::On(list)) = &route.high.before {
+                for b in list {
+                    refs.push((b.file.clone(), b.name.clone()));
+                }
+            }
+        }
+        for func in self.unsworn_project.functions.values() {
+            refs.push((func.handler.file.clone(), func.handler.name.clone()));
+        }
+        for job in &self.jobs {
+            if let Ok((file, export)) = split_handler_ref(&job.handler) {
+                refs.push((file, Some(export)));
+            }
+        }
+        for cron in &self.crons {
+            if let Some(ref h) = cron.handler
+                && let Ok((file, export)) = split_handler_ref(h)
+            {
+                refs.push((file, Some(export)));
+            }
+        }
+        for wf in &self.workflows {
+            if let Ok((file, export)) = split_handler_ref(&wf.handler) {
+                refs.push((file, Some(export)));
+            }
+        }
+        for ws in &self.ws_routes {
+            if let Ok((file, export)) = split_handler_ref(&ws.handler) {
+                refs.push((file, Some(export)));
+            }
+        }
+        refs
+    }
 }

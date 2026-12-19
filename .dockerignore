@@ -1,0 +1,16 @@
+.git
+target
+data
+.bebox
+.env
+.env.*
+!.env.example
+node_modules
+sdk/*/.venv
+sdk/*/.venv-*
+sdk/*/dist
+sdk/*/__pycache__
+sdk/*/*/__pycache__
+*.cartridge
+*.log
+work.md

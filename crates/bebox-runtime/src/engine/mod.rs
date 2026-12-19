@@ -6,7 +6,7 @@
 mod branches;
 mod cap_host;
 mod deploy;
-mod dispatch;
+pub(crate) mod dispatch;
 mod pipeline_host;
 mod state;
 
@@ -33,7 +33,6 @@ use dimedb_wasm::WasmConfig;
 use dimedb_wasm::dynamic::{DynamicChangeEvent, DynamicEngine};
 use tokio::sync::broadcast;
 use unsworn_core::pipeline::KeyCache;
-use unsworn_core::project::Action;
 
 use crate::branch::BranchManager;
 use crate::native::NativeHandlerRuntime;
@@ -405,33 +404,11 @@ impl BeboxEngine {
                 initial_memory_files.insert("bebox.lock".to_string(), lock_bytes);
             }
             let mut js_entries = BTreeSet::new();
-            for route in &initial_slot.compiled.unsworn_project.routes {
-                if let Action::Handler(h) = &route.action
-                    && !h.file.ends_with(".__sse")
-                    && !h.file.ends_with(".__ws")
-                    && !h.file.ends_with(".__br")
-                    && let Some(b) = source.read_bytes(&h.file)
-                {
-                    if is_js_or_ts(&h.file) {
-                        js_entries.insert(h.file.clone());
-                    }
-                    initial_memory_files.insert(h.file.clone(), b);
+            for (raw_file, _) in initial_slot.compiled.all_handler_refs() {
+                let file = raw_file.trim_start_matches("./").replace('\\', "/");
+                if file.ends_with(".__sse") || file.ends_with(".__ws") || file.ends_with(".__br") {
+                    continue;
                 }
-            }
-            for func in initial_slot.compiled.unsworn_project.functions.values() {
-                if let Some(b) = source.read_bytes(&func.handler.file) {
-                    if is_js_or_ts(&func.handler.file) {
-                        js_entries.insert(func.handler.file.clone());
-                    }
-                    initial_memory_files.insert(func.handler.file.clone(), b);
-                }
-            }
-            for ws in &initial_slot.compiled.ws_routes {
-                let file = ws
-                    .handler
-                    .split_once('#')
-                    .map(|(f, _)| f.trim_start_matches("./").replace('\\', "/"))
-                    .unwrap_or_else(|| ws.handler.trim_start_matches("./").replace('\\', "/"));
                 if let Some(b) = source.read_bytes(&file) {
                     if is_js_or_ts(&file) {
                         js_entries.insert(file.clone());

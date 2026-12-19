@@ -59,6 +59,32 @@ where
     }
     let pkg_dir = format!("node_modules/{pkg_name}");
     if let Some(sub) = subpath {
+        // Consult `package.json` `exports["./<subpath>"]` first when present.
+        if let Some(pkg_json_str) = read_text_fn(&format!("{pkg_dir}/package.json"))
+            && let Ok(pkg_val) = serde_json::from_str::<serde_json::Value>(&pkg_json_str)
+            && let Some(exports) = pkg_val
+                .get("exports")
+                .and_then(serde_json::Value::as_object)
+        {
+            let exp_key = format!("./{sub}");
+            if let Some(exp_val) = exports.get(&exp_key) {
+                let target_rel = exp_val.as_str().or_else(|| {
+                    let obj = exp_val.as_object()?;
+                    obj.get("import")
+                        .or_else(|| obj.get("default"))
+                        .and_then(serde_json::Value::as_str)
+                });
+                if let Some(entry) = target_rel
+                    && let Some(target) = join_normalized_rel(&pkg_dir, entry)
+                {
+                    for cand in js_resolution_candidates(&target) {
+                        if exists_fn(&cand) {
+                            return Ok(Some(cand));
+                        }
+                    }
+                }
+            }
+        }
         let target = join_normalized_rel(&pkg_dir, &sub).ok_or_else(|| {
             format!("JS/TS import `{spec}` from `{from_file}` escapes `node_modules`")
         })?;
@@ -385,7 +411,8 @@ pub fn extract_static_esm_specifiers(src: &str) -> Vec<String> {
                             break;
                         }
                         Tok::Ident(w)
-                            if sub_brace == 0
+                            if !is_import
+                                && sub_brace == 0
                                 && matches!(
                                     w.as_str(),
                                     "function"

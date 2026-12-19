@@ -227,7 +227,22 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Manage live Ephemeral CoW Branches (`create`, `ls`, `inspect`, `diff`, `cartridge`, `advance-clock`, `rm`),
+    /// Probe the local server's health endpoint (used by container `HEALTHCHECK`).
+    Healthcheck {
+        /// Host to connect to (defaults to `127.0.0.1`).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Port to connect to (defaults to `PORT` env var, or `8080`).
+        #[arg(long, env = "PORT")]
+        port: Option<u16>,
+        /// HTTP health endpoint path.
+        #[arg(long, default_value = "/_bebox/health")]
+        path: String,
+        /// Connect/read/write timeout in milliseconds.
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
+    /// Manage live Ephemeral CoW Branches (`create`, `ls`, `inspect`, `diff`, `cartridge`, `advance-clock`, `promote`, `rm`),
     /// or materialize an isolated local branch copy from S3/R2 PITR backups (`bebox branch <name>`).
     #[command(args_conflicts_with_subcommands = true)]
     Branch {
@@ -266,6 +281,9 @@ enum BranchAction {
         /// Optional parent branch ID to fork from (branch-of-a-branch).
         #[arg(long)]
         from_branch: Option<String>,
+        /// Bearer `branch_token` authorizing `from_branch`.
+        #[arg(long)]
+        from_branch_token: Option<String>,
         /// Optional TTL in seconds (clamped to `[branches].max_ttl_secs`).
         #[arg(long)]
         ttl: Option<u64>,
@@ -416,6 +434,12 @@ enum BackupAction {
         /// Admin Bearer token matching `[admin].token` (or `BEBOX_ADMIN_TOKEN`).
         #[arg(long, env = "BEBOX_ADMIN_TOKEN")]
         token: Option<String>,
+        /// Optional path to a custom CA certificate PEM to trust.
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Skip TLS certificate verification (for self-signed dev servers only).
+        #[arg(long)]
+        insecure: bool,
     },
 }
 
@@ -475,6 +499,7 @@ async fn main() -> ExitCode {
             seed,
             filter,
         } => {
+            let filter_hint = filter.clone();
             let opts = TestRunOptions {
                 seed,
                 filter,
@@ -506,6 +531,13 @@ async fn main() -> ExitCode {
                         seed,
                         report.total_duration_ms
                     );
+                    if report.results.is_empty() {
+                        if let Some(ref f) = filter_hint {
+                            eprintln!("no tests matched --filter `{f}`");
+                        } else {
+                            eprintln!("no tests found");
+                        }
+                    }
                     if report.failed_count() == 0 && !report.results.is_empty() {
                         ExitCode::SUCCESS
                     } else {
@@ -538,11 +570,12 @@ async fn main() -> ExitCode {
                     _ => "none".to_string(),
                 };
                 println!(
-                    "OK: `{}` v{} — {} routes, {} streams, {} jobs, {} crons, {} workflows, cluster={}, state={}, sql={}",
+                    "OK: `{}` v{} — {} routes, {} streams, {} ws, {} jobs, {} crons, {} workflows, cluster={}, state={}, sql={}",
                     compiled.app.name,
                     compiled.app.version,
                     compiled.unsworn_project.routes.len(),
                     compiled.streams.len(),
+                    compiled.ws_routes.len(),
                     compiled.jobs.len(),
                     compiled.crons.len(),
                     compiled.workflows.len(),
@@ -606,6 +639,17 @@ async fn main() -> ExitCode {
                         } else if let Some(ref tbl) = s.state_table {
                             println!("  SSE {} -> state_table `{tbl}` (dimedb)", s.path);
                         }
+                    }
+                }
+                if !compiled.ws_routes.is_empty() {
+                    println!("=== [[ws]] WebSocket routes ===");
+                    for ws in &compiled.ws_routes {
+                        println!(
+                            "  WS {} -> {} (auth={})",
+                            ws.path,
+                            ws.handler,
+                            ws.auth.as_deref().unwrap_or("inherit"),
+                        );
                     }
                 }
                 if !compiled.jobs.is_empty() {
@@ -883,7 +927,20 @@ async fn main() -> ExitCode {
                 };
 
                 let df_display = generated.dockerfile_path.display();
-                let tag = &generated.app_name;
+                let tag: String = generated
+                    .app_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_string();
+                let tag = if tag.is_empty() { "bebox-app" } else { &tag };
                 let env_flags = if generated.required_env_vars.is_empty() {
                     String::new()
                 } else {
@@ -1237,47 +1294,23 @@ async fn main() -> ExitCode {
                     }
                 }
             }
-            BackupAction::Now { url, token } => {
+            BackupAction::Now {
+                url,
+                token,
+                ca_cert,
+                insecure,
+            } => {
                 let endpoint = format!("{}/_bebox/backup/now", url.trim_end_matches('/'));
-                let mut builder = http::Request::builder().method("POST").uri(&endpoint);
-                if let Some(tok) = token {
-                    builder = builder.header("authorization", format!("Bearer {tok}"));
-                }
-                let req = match builder.body(Full::new(Bytes::new())) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                let client = match build_https_client(&[], false) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        eprintln!("failed to build HTTPS client: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match client.request(req).await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        let body = resp
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(|c| c.to_bytes())
-                            .unwrap_or_default();
-                        println!("{} {}", status.as_u16(), String::from_utf8_lossy(&body));
-                        if status.is_success() {
-                            ExitCode::SUCCESS
-                        } else {
-                            ExitCode::FAILURE
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("backup request failed: {e}");
-                        ExitCode::FAILURE
-                    }
-                }
+                return send_admin_branch_req(
+                    http::Method::POST,
+                    &endpoint,
+                    token.as_deref(),
+                    ca_cert.as_deref(),
+                    insecure,
+                    None,
+                    Bytes::new(),
+                )
+                .await;
             }
         },
         Command::Restore { to, out, force } => {
@@ -1347,6 +1380,21 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Command::Healthcheck {
+            host,
+            port,
+            path,
+            timeout_ms,
+        } => {
+            let port = port.unwrap_or(8080);
+            match run_healthcheck(&host, port, &path, timeout_ms) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("healthcheck failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Branch {
             action: Some(action),
             ..
@@ -1361,7 +1409,7 @@ async fn main() -> ExitCode {
         } => {
             let Some(name) = name else {
                 eprintln!(
-                    "error: specify a branch subcommand (`create`, `ls`, `inspect`, `diff`, `cartridge`, `advance-clock`, `rm`) or an offline PITR backup branch name"
+                    "error: specify a branch subcommand (`create`, `ls`, `inspect`, `diff`, `cartridge`, `advance-clock`, `promote`, `rm`) or an offline PITR backup branch name"
                 );
                 return ExitCode::FAILURE;
             };
@@ -1606,6 +1654,47 @@ async fn fetch_latest_release_tag(
         })
 }
 
+fn run_healthcheck(host: &str, port: u16, path: &str, timeout_ms: u64) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address found for {host}:{port}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("connect {host}:{port} failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let clean_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let req = format!("GET {clean_path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write failed: {e}"))?;
+    let mut buf = [0u8; 128];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let line = std::str::from_utf8(&buf[..n])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let code = line.split_whitespace().nth(1);
+    if code == Some("200") {
+        Ok(())
+    } else {
+        Err(format!("unexpected response `{line}`"))
+    }
+}
+
 async fn run_upgrade(
     version: Option<String>,
     install_dir: Option<PathBuf>,
@@ -1743,9 +1832,21 @@ async fn run_upgrade(
         }
     }
 
+    // Pin the installer script to the resolved release tag instead of floating `main`.
+    let pinned_script_url = if resolved_tag.starts_with('v')
+        && resolved_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        format!("https://raw.githubusercontent.com/j4crev/bebox/{resolved_tag}/install.sh")
+    } else {
+        eprintln!("error: refusing to fetch installer for invalid release tag `{resolved_tag}`");
+        return ExitCode::FAILURE;
+    };
+
     let req = match http::Request::builder()
         .method(http::Method::GET)
-        .uri(GITHUB_INSTALL_SCRIPT_URL)
+        .uri(&pinned_script_url)
         .header("user-agent", &user_agent)
         .body(Full::new(Bytes::new()))
     {
@@ -1759,19 +1860,19 @@ async fn run_upgrade(
         Ok(resp) if resp.status().is_success() => match resp.into_body().collect().await {
             Ok(c) => c.to_bytes(),
             Err(e) => {
-                eprintln!("failed reading installer script from {GITHUB_INSTALL_SCRIPT_URL}: {e}");
+                eprintln!("failed reading installer script from {pinned_script_url}: {e}");
                 return ExitCode::FAILURE;
             }
         },
         Ok(resp) => {
             eprintln!(
-                "failed downloading installer script from {GITHUB_INSTALL_SCRIPT_URL}: HTTP {}",
+                "failed downloading installer script from {pinned_script_url}: HTTP {}",
                 resp.status().as_u16()
             );
             return ExitCode::FAILURE;
         }
         Err(e) => {
-            eprintln!("failed downloading installer script from {GITHUB_INSTALL_SCRIPT_URL}: {e}");
+            eprintln!("failed downloading installer script from {pinned_script_url}: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -1830,6 +1931,7 @@ async fn run_branch_action(action: BranchAction) -> ExitCode {
             insecure,
             count,
             from_branch,
+            from_branch_token,
             ttl,
             max_overlay_mb,
             outbound,
@@ -1859,6 +1961,7 @@ async fn run_branch_action(action: BranchAction) -> ExitCode {
             let payload = serde_json::json!({
                 "count": count.max(1),
                 "from_branch": from_branch,
+                "from_branch_token": from_branch_token,
                 "ttl_secs": ttl,
                 "max_overlay_mb": max_overlay_mb,
                 "outbound": outbound,
@@ -2081,29 +2184,7 @@ fn parse_file_overrides(
     Ok(map)
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
+use bebox_abi::encode_base64;
 
 async fn send_admin_branch_req(
     method: http::Method,

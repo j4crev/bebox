@@ -5,21 +5,28 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use tokio::sync::mpsc;
 
 /// Global upper bound on concurrent live WebSocket connections per process.
 pub const MAX_ACTIVE_WS_CONNECTIONS: usize = 8_192;
 /// Default per-IP concurrent WebSocket connection cap.
 pub const DEFAULT_MAX_WS_CONNECTIONS_PER_IP: usize = 64;
+/// Global upper bound on distinct active WebSocket rooms.
+pub const MAX_WS_ROOMS: usize = 16_384;
+/// Maximum number of rooms a single connection may join concurrently.
+pub const MAX_WS_ROOMS_PER_CONN: usize = 128;
+/// Maximum number of connections allowed in a single room.
+pub const MAX_WS_ROOM_MEMBERS: usize = 4_096;
 /// Per-connection outbound frame queue capacity (prevents slow consumers from exhausting RAM).
 pub const WS_OUTBOUND_QUEUE_CAP: usize = 256;
 
 /// Outbound command queued for a live WebSocket connection task.
 #[derive(Debug, Clone)]
 pub enum WsOutboundCommand {
-    Text(String),
-    Binary(Vec<u8>),
-    Close { code: u16, reason: String },
+    Text(Arc<str>),
+    Binary(Bytes),
+    Close { code: u16, reason: Arc<str> },
 }
 
 #[derive(Default)]
@@ -65,6 +72,18 @@ impl BeboxWsHub {
     }
 
     pub fn next_connection_id(&self) -> String {
+        use ring::rand::SecureRandom;
+        let mut bytes = [0u8; 12];
+        if ring::rand::SystemRandom::new().fill(&mut bytes).is_ok() {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(27);
+            out.push_str("ws_");
+            for b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            return out;
+        }
         let seq = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         format!("ws_{seq}")
     }
@@ -77,7 +96,7 @@ impl BeboxWsHub {
     ) -> Result<WsPermit, (u16, String)> {
         let canonical = client_ip.to_canonical();
         let cap = per_ip_limit.clamp(1, MAX_ACTIVE_WS_CONNECTIONS);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.total_conns >= MAX_ACTIVE_WS_CONNECTIONS {
             return Err((
                 503,
@@ -102,7 +121,7 @@ impl BeboxWsHub {
     /// Registers an upgraded WebSocket connection and returns its outbound command receiver.
     pub fn register(&self, conn_id: &str) -> mpsc::Receiver<WsOutboundCommand> {
         let (tx, rx) = mpsc::channel(WS_OUTBOUND_QUEUE_CAP);
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.connections.insert(conn_id.to_string(), tx);
         st.conn_rooms.entry(conn_id.to_string()).or_default();
         rx
@@ -110,7 +129,7 @@ impl BeboxWsHub {
 
     /// Unregisters a disconnected WebSocket connection and removes it from every room.
     pub fn unregister(&self, conn_id: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.connections.remove(conn_id);
         if let Some(joined) = st.conn_rooms.remove(conn_id) {
             for room in joined {
@@ -124,10 +143,28 @@ impl BeboxWsHub {
         }
     }
 
-    /// Joins `conn_id` to `room`.
+    /// Joins `conn_id` to `room`, enforcing global/per-connection/per-room caps.
     pub fn join(&self, conn_id: &str, room: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.connections.contains_key(conn_id) {
+            return false;
+        }
+        let already_in = st
+            .conn_rooms
+            .get(conn_id)
+            .is_some_and(|rooms| rooms.contains(room));
+        if already_in {
+            return true;
+        }
+        let conn_room_count = st.conn_rooms.get(conn_id).map_or(0, BTreeSet::len);
+        if conn_room_count >= MAX_WS_ROOMS_PER_CONN {
+            return false;
+        }
+        if let Some(members) = st.rooms.get(room) {
+            if members.len() >= MAX_WS_ROOM_MEMBERS {
+                return false;
+            }
+        } else if st.rooms.len() >= MAX_WS_ROOMS {
             return false;
         }
         st.conn_rooms
@@ -143,7 +180,7 @@ impl BeboxWsHub {
 
     /// Removes `conn_id` from `room`.
     pub fn leave(&self, conn_id: &str, room: &str) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = false;
         if let Some(rooms) = st.conn_rooms.get_mut(conn_id) {
             removed |= rooms.remove(room);
@@ -160,7 +197,7 @@ impl BeboxWsHub {
     /// Sends a single command to `conn_id` without blocking.
     pub fn send(&self, conn_id: &str, cmd: WsOutboundCommand) -> bool {
         let tx = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.connections.get(conn_id).cloned()
         };
         tx.is_some_and(|sender| sender.try_send(cmd).is_ok())
@@ -174,7 +211,7 @@ impl BeboxWsHub {
         exclude_conn_id: Option<&str>,
     ) -> usize {
         let recipients: Vec<mpsc::Sender<WsOutboundCommand>> = {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(members) = st.rooms.get(room) else {
                 return 0;
             };
@@ -185,24 +222,38 @@ impl BeboxWsHub {
                 .collect()
         };
         let mut delivered = 0usize;
+        let mut lagged = 0usize;
         for tx in recipients {
-            if tx.try_send(cmd.clone()).is_ok() {
-                delivered += 1;
+            match tx.try_send(cmd.clone()) {
+                Ok(()) => delivered += 1,
+                Err(mpsc::error::TrySendError::Full(_)) => lagged += 1,
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
+        }
+        if lagged > 0 {
+            tracing::warn!(
+                room,
+                lagged,
+                delivered,
+                "WebSocket broadcast dropped frames for slow consumer(s)"
+            );
         }
         delivered
     }
 
     /// Returns the number of active upgraded WebSocket connections.
     pub fn active_connections(&self) -> usize {
-        self.state.lock().unwrap().total_conns
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_conns
     }
 
     /// Returns the number of members in `room`.
     pub fn room_size(&self, room: &str) -> usize {
         self.state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .rooms
             .get(room)
             .map_or(0, BTreeSet::len)

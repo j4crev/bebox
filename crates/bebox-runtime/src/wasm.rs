@@ -295,6 +295,9 @@ impl WasmHandlerRuntime {
     ) -> Result<PooledInstance, String> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(self.config.max_memory_bytes)
+            .tables(16)
+            .table_elements(100_000)
+            .instances(16)
             .build();
         let mut store = Store::new(
             &self.engine,
@@ -587,7 +590,13 @@ fn build_shared_linker(engine: &Engine) -> Result<Linker<GuestState>, String> {
                 };
 
                 let bytes = serde_json::to_vec(&response_json).unwrap_or_default();
-                write_guest_allocated(&mut caller, &bytes).unwrap_or(0)
+                match write_guest_allocated(&mut caller, &bytes) {
+                    Ok(packed) => packed,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed writing host_call response to Wasm guest memory");
+                        0
+                    }
+                }
             },
         )
         .map_err(|e| e.to_string())?;

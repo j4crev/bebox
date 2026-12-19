@@ -3,7 +3,7 @@
 //! Compile a Zig handler to `wasm32-freestanding`:
 //! ```sh
 //! zig build-exe -target wasm32-freestanding -O ReleaseSmall -fno-entry \
-//!     --export=bebox_alloc --export=bebox_handle handler.zig
+//!     --export=bebox_alloc --export=bebox_reset --export=bebox_handle handler.zig
 //! ```
 
 const std = @import("std");

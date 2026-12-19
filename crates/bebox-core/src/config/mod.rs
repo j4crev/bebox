@@ -660,6 +660,24 @@ fn compile_project_inner(
                 stream.path
             ));
         }
+        if !stream.path.starts_with('/') {
+            return Err(format!(
+                "`[[stream]]` path `{}` must start with `/`",
+                stream.path
+            ));
+        }
+        if stream.state_table.as_deref() == Some("") {
+            return Err(format!(
+                "`[[stream]]` `{}` sets empty `state_table`",
+                stream.path
+            ));
+        }
+        if stream.sql_table.as_deref() == Some("") {
+            return Err(format!(
+                "`[[stream]]` `{}` sets empty `sql_table`",
+                stream.path
+            ));
+        }
         if let Some(ref stbl) = stream.sql_table {
             #[cfg(feature = "sql")]
             {
@@ -1203,6 +1221,8 @@ fn compile_project_inner(
         &jobs,
         &crons,
         &workflows,
+        &ws_routes,
+        &blobs,
     )?;
 
     Ok(CompiledBebox {

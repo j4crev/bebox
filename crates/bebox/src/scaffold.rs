@@ -313,10 +313,14 @@ export function onAuditJob(
 ): HandlerResponse {
   const itemId = Number(req.body.item_id);
   const detail = String(req.body.detail);
-  ctx.sql.exec(
-    "INSERT INTO audit_events (id, item_id, detail) VALUES (?, ?, ?)",
-    [itemId, itemId, detail],
-  );
+  ctx.sql.tx((tx) => {
+    const maxRes = tx.query("SELECT COALESCE(MAX(id), 0) AS max_id FROM audit_events", []);
+    const nextId = Number((maxRes.rows[0] && maxRes.rows[0].max_id) || 0) + 1;
+    tx.exec(
+      "INSERT INTO audit_events (id, item_id, detail) VALUES (?, ?, ?)",
+      [nextId, itemId, detail],
+    );
+  });
   return { status: 200, json: { recorded: true } };
 }
 

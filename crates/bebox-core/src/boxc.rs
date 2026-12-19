@@ -11,8 +11,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use unsworn_core::project::Action;
-
 use crate::config::{ProjectSource, compile_project_symbolic, pack_cartridge};
 #[cfg(feature = "state")]
 use crate::tier0::{can_fuse_tier0, generate_tier0_state_module};
@@ -215,40 +213,8 @@ pub fn generate_native_crate_with_source(
         }
     };
 
-    for route in &compiled.unsworn_project.routes {
-        if let Action::Handler(h) = &route.action {
-            inspect_handler(&h.file, h.name.as_deref());
-        }
-        if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
-            for b in list {
-                inspect_handler(&b.file, b.name.as_deref());
-            }
-        }
-        if let Some(unsworn_core::config::OrOff::On(list)) = &route.high.before {
-            for b in list {
-                inspect_handler(&b.file, b.name.as_deref());
-            }
-        }
-    }
-    for func in compiled.unsworn_project.functions.values() {
-        inspect_handler(&func.handler.file, func.handler.name.as_deref());
-    }
-    for job in &compiled.jobs {
-        if let Ok((file, export)) = crate::config::split_handler_ref(&job.handler) {
-            inspect_handler(&file, Some(&export));
-        }
-    }
-    for cron in &compiled.crons {
-        if let Some(ref h) = cron.handler
-            && let Ok((file, export)) = crate::config::split_handler_ref(h)
-        {
-            inspect_handler(&file, Some(&export));
-        }
-    }
-    for wf in &compiled.workflows {
-        if let Ok((file, export)) = crate::config::split_handler_ref(&wf.handler) {
-            inspect_handler(&file, Some(&export));
-        }
+    for (file, export) in compiled.all_handler_refs() {
+        inspect_handler(&file, export.as_deref());
     }
 
     // Build-time asset optimization:
@@ -322,13 +288,21 @@ pub fn generate_native_crate_with_source(
     std::fs::write(src_dir.join("embedded.cartridge"), &cartridge_bytes)
         .map_err(|e| format!("failed to write embedded.cartridge: {e}"))?;
 
-    // Copy each unique `.rs` file with `#![forbid(unsafe_code)]`.
+    // Copy each unique `.rs` file with `#![forbid(unsafe_code)]`, disambiguating colliding sanitized names.
     let mut file_to_mod: BTreeMap<String, String> = BTreeMap::new();
+    let mut used_mod_idents: BTreeSet<String> = BTreeSet::new();
     for (file, _) in &native_refs {
         if file_to_mod.contains_key(file) {
             continue;
         }
-        let mod_ident = sanitize_mod_ident(file);
+        let base_ident = sanitize_mod_ident(file);
+        let mut mod_ident = base_ident.clone();
+        let mut suffix = 2usize;
+        while used_mod_idents.contains(&mod_ident) {
+            mod_ident = format!("{base_ident}_{suffix}");
+            suffix += 1;
+        }
+        used_mod_idents.insert(mod_ident.clone());
         let raw_rs = source
             .read_text(file)
             .ok_or_else(|| format!("could not read Tier 2 native handler `{file}`"))?;
@@ -385,7 +359,8 @@ pub fn generate_native_crate_with_source(
     // Tier 0 fusion: when `[state]` uses declarative rules/presets, compile the schema
     // straight into native Rust `#[derive(Tables)]` + `Program` + `Engine<Tier0Program>`.
     #[cfg(feature = "state")]
-    let tier0_fused = if let Some(ref schema) = compiled.state_schema
+    let tier0_fused = if compiled.cluster.is_none()
+        && let Some(ref schema) = compiled.state_schema
         && can_fuse_tier0(schema)
     {
         let tier0_src = generate_tier0_state_module(schema)?;
@@ -482,14 +457,17 @@ pub fn generate_native_crate_with_source(
                         false,
                     )?
                 }
-                Err(_) => BeboxEngine::open_from_source(
-                    &source,
-                    "bebox.toml",
-                    Arc::new(SystemClock::new()),
-                    Arc::new(SystemRng::new()),
-                    outbound,
-                    false,
-                )?,
+                Err(e) => {{
+                    eprintln!("warning: Tier 0 state engine open failed ({e}); falling back to dynamic engine");
+                    BeboxEngine::open_from_source(
+                        &source,
+                        "bebox.toml",
+                        Arc::new(SystemClock::new()),
+                        Arc::new(SystemRng::new()),
+                        outbound,
+                        false,
+                    )?
+                }}
             }
         }
         _ => BeboxEngine::open_from_source(
@@ -599,6 +577,31 @@ fn register_native(engine: &BeboxEngine) {{
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {{
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--healthcheck") {{
+        use std::io::{{Read, Write}};
+        use std::net::{{SocketAddr, TcpStream}};
+        use std::time::Duration;
+        let port: u16 = std::env::var("PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8080);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        stream.write_all(b"GET /_bebox/health HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf)?;
+        let line = std::str::from_utf8(&buf[..n])
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        if line.split_whitespace().nth(1) == Some("200") {{
+            return Ok(());
+        }}
+        return Err(format!("healthcheck failed: {{line}}").into());
+    }}
     let cartridge = Cartridge::from_bytes(EMBEDDED_CARTRIDGE)?;
     let source = CartridgeSource::new_embedded(&cartridge);
 

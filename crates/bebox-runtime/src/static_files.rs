@@ -2,9 +2,10 @@
 //! live filesystem directories (`bebox serve` / `bebox dev`) and self-contained
 //! bundled assets inside `.cartridge` deploys, `boxc` standalone binaries, and `bebox-sim`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use bebox_core::config::{ProjectSource, is_hidden_static_path};
 use bytes::Bytes;
@@ -16,6 +17,25 @@ use unsworn_core::pipeline::{
 use unsworn_core::project::{Action, Project};
 
 const SMALL_FILE_THRESHOLD: u64 = 2 * 1024 * 1024;
+const MAX_ETAG_CACHE_ENTRIES: usize = 4_096;
+
+type EtagCacheKey = (PathBuf, u64, u128);
+
+fn cached_disk_etag(path: &Path, len: u64, mtime_ns: u128, bytes: &[u8]) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<EtagCacheKey, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (path.to_path_buf(), len, mtime_ns);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let etag = compute_etag(bytes);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= MAX_ETAG_CACHE_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, etag.clone());
+    etag
+}
 
 /// Response body returned by [`serve_static_asset`], enabling zero-copy streaming of
 /// arbitrarily large disk-backed static files without buffering them into RAM.
@@ -26,7 +46,10 @@ pub enum StaticStreamBody {
 }
 
 enum ResolvedAsset {
-    InMemory(Bytes),
+    InMemory {
+        bytes: Bytes,
+        etag: Option<String>,
+    },
     LargeDisk {
         path: PathBuf,
         len: u64,
@@ -120,17 +143,21 @@ impl StaticAssetSource {
                 if !meta.is_file() {
                     return None;
                 }
-                if meta.len() <= SMALL_FILE_THRESHOLD {
+                let len = meta.len();
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                if len <= SMALL_FILE_THRESHOLD {
                     let bytes = std::fs::read(&canon_target).ok()?;
-                    Some(ResolvedAsset::InMemory(Bytes::from(bytes)))
+                    let etag = cached_disk_etag(&canon_target, len, mtime_ns, &bytes);
+                    Some(ResolvedAsset::InMemory {
+                        bytes: Bytes::from(bytes),
+                        etag: Some(etag),
+                    })
                 } else {
-                    let len = meta.len();
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
                     let etag = format!("W/\"{:x}-{:x}\"", len, mtime_ns);
                     Some(ResolvedAsset::LargeDisk {
                         path: canon_target,
@@ -141,7 +168,9 @@ impl StaticAssetSource {
             }
             Self::Bundled(map) => {
                 let key = join_key(&clean_dir, &clean_rel);
-                map.get(&key).cloned().map(ResolvedAsset::InMemory)
+                map.get(&key)
+                    .cloned()
+                    .map(|bytes| ResolvedAsset::InMemory { bytes, etag: None })
             }
         }
     }
@@ -200,7 +229,10 @@ pub fn serve_static_asset(
     };
 
     let (etag, total_len) = match &asset {
-        ResolvedAsset::InMemory(b) => (compute_etag(b), b.len() as u64),
+        ResolvedAsset::InMemory { bytes: b, etag } => (
+            etag.clone().unwrap_or_else(|| compute_etag(b)),
+            b.len() as u64,
+        ),
         ResolvedAsset::LargeDisk { len, etag, .. } => (etag.clone(), *len),
     };
     let content_type = guess_mime(&served_path);
@@ -220,9 +252,16 @@ pub fn serve_static_asset(
 
     let is_head = req.method == "HEAD";
 
-    // Handle single-range byte requests (`Range: bytes=start-end`) honoring `If-Range`.
+    // Handle single-range byte requests (`Range: bytes=start-end`) honoring `If-Range`
+    // (RFC 9110 §13.1.5 requires strong validators for `If-Range`).
     let apply_range = match req.headers.get(header::IF_RANGE) {
-        Some(cond) => cond.to_str().ok().is_some_and(|s| s.trim() == etag),
+        Some(cond) => {
+            !etag.starts_with("W/")
+                && cond
+                    .to_str()
+                    .ok()
+                    .is_some_and(|s| !s.trim().starts_with("W/") && s.trim() == etag)
+        }
         None => true,
     };
 
@@ -237,7 +276,7 @@ pub fn serve_static_asset(
                     Body::Empty
                 } else {
                     match &asset {
-                        ResolvedAsset::InMemory(b) => {
+                        ResolvedAsset::InMemory { bytes: b, .. } => {
                             Body::Bytes(b.slice((start as usize)..=(end as usize)))
                         }
                         ResolvedAsset::LargeDisk { path, .. } => {
@@ -291,7 +330,7 @@ pub fn serve_static_asset(
         Body::Empty
     } else {
         match asset {
-            ResolvedAsset::InMemory(b) => Body::Bytes(b),
+            ResolvedAsset::InMemory { bytes: b, .. } => Body::Bytes(b),
             ResolvedAsset::LargeDisk { path, len, .. } => Body::Host(StaticStreamBody::DiskFile {
                 path,
                 start: 0,
@@ -374,13 +413,18 @@ fn compute_etag(bytes: &[u8]) -> String {
 }
 
 fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let etag_opaque = etag.strip_prefix("W/").unwrap_or(etag);
     for val in headers.get_all(header::IF_NONE_MATCH) {
         let Ok(s) = val.to_str() else {
             continue;
         };
         for item in s.split(',') {
             let trimmed = item.trim();
-            if trimmed == "*" || trimmed == etag || trimmed.strip_prefix("W/") == Some(etag) {
+            if trimmed == "*" {
+                return true;
+            }
+            let item_opaque = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+            if item_opaque == etag_opaque {
                 return true;
             }
         }

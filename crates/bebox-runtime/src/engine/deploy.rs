@@ -237,7 +237,18 @@ impl BeboxEngine {
             _ => true,
         };
         if need_cmdlog_history {
-            self.state_wal_history.lock().unwrap().push(frame.clone());
+            const MAX_STATE_WAL_HISTORY: usize = 50_000;
+            let mut hist = self.state_wal_history.lock().unwrap();
+            if hist.len() >= MAX_STATE_WAL_HISTORY {
+                let drop_n = hist.len() - MAX_STATE_WAL_HISTORY + 1;
+                hist.drain(0..drop_n);
+                tracing::warn!(
+                    dropped = drop_n,
+                    max = MAX_STATE_WAL_HISTORY,
+                    "trimmed oldest in-memory state_wal_history entries; enable backups to snapshot regularly"
+                );
+            }
+            hist.push(frame.clone());
         }
         self.state_wal_buffer.lock().unwrap().push(frame);
     }
@@ -763,51 +774,57 @@ impl BeboxEngine {
             CartridgeOp::Deploy(cartridge) => {
                 let version = cartridge.manifest.version;
                 let slot = self.compile_cartridge(&cartridge, raft_index)?;
-                #[cfg(feature = "state")]
-                if let (Some(state), Some(rules)) = (&self.state, &slot.compiled.state_rules_wasm) {
-                    state.hot_swap(rules)?;
-                }
-                if let (Some(sql), Some(ddl)) = (&self.sql, slot.compiled.sql_schema_sql.as_deref())
-                {
-                    let _ = sql.apply_schema_sql(ddl)?;
-                }
-                let next_mirrors = slot
-                    .compiled
-                    .sql_config
-                    .as_ref()
-                    .map(|c| c.mirrors.clone())
-                    .unwrap_or_default();
-                self.active_mirrors.store(Arc::new(next_mirrors));
-                self.sync_blob_stores(&slot.compiled)?;
+                let receipt = {
+                    let _wg = self.gen_write_lock.lock().unwrap();
+                    if let (Some(sql), Some(ddl)) =
+                        (&self.sql, slot.compiled.sql_schema_sql.as_deref())
+                    {
+                        let _ = sql.apply_schema_sql(ddl)?;
+                    }
+                    self.sync_blob_stores(&slot.compiled)?;
+                    #[cfg(feature = "state")]
+                    if let (Some(state), Some(rules)) =
+                        (&self.state, &slot.compiled.state_rules_wasm)
+                    {
+                        state.hot_swap(rules)?;
+                    }
+                    let next_mirrors = slot
+                        .compiled
+                        .sql_config
+                        .as_ref()
+                        .map(|c| c.mirrors.clone())
+                        .unwrap_or_default();
+                    self.active_mirrors.store(Arc::new(next_mirrors));
+                    self.ensure_mirror_running()?;
+                    if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
+                        let _ = self.system_db.store_cartridge(version, raw_bytes, true);
+                    }
+                    let cur = self.generations.load();
+                    let mut next_slots = cur.slots.clone();
+                    next_slots.insert(version, slot);
+                    let protected = self.system_db.protected_cartridge_versions();
+                    prune_slots(&mut next_slots, version, cur.shadow_version, &protected);
+                    let next = GenerationSnapshot::build(version, cur.shadow_version, next_slots);
+                    let durable_rl = next.active_slot.compiled.durable_rate_limits;
+                    let loaded_versions = next.slots.keys().copied().collect();
+                    let shadow_version = next.shadow_version;
+                    self.generations.store(next);
+                    self.cache.set_durable_rate_limits(durable_rl);
+                    self.cache.clear();
+                    DeployReceipt {
+                        active_version: version,
+                        shadow_version,
+                        loaded_versions,
+                        raft_index,
+                        compile_us: t0.elapsed().as_micros() as u64,
+                    }
+                };
                 self.reconcile_mirrors_now();
-                self.ensure_mirror_running()?;
-                if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
-                    let _ = self.system_db.store_cartridge(version, raw_bytes, true);
-                }
-                let _wg = self.gen_write_lock.lock().unwrap();
-                let cur = self.generations.load();
-                let mut next_slots = cur.slots.clone();
-                next_slots.insert(version, slot);
-                let protected = self.system_db.protected_cartridge_versions();
-                prune_slots(&mut next_slots, version, cur.shadow_version, &protected);
-                let next = GenerationSnapshot::build(version, cur.shadow_version, next_slots);
-                let durable_rl = next.active_slot.compiled.durable_rate_limits;
-                let loaded_versions = next.slots.keys().copied().collect();
-                let shadow_version = next.shadow_version;
-                self.generations.store(next);
-                self.cache.set_durable_rate_limits(durable_rl);
-                self.cache.clear();
-                Ok(DeployReceipt {
-                    active_version: version,
-                    shadow_version,
-                    loaded_versions,
-                    raft_index,
-                    compile_us: t0.elapsed().as_micros() as u64,
-                })
+                Ok(receipt)
             }
             CartridgeOp::Stage(cartridge) => {
                 let version = cartridge.manifest.version;
-                let slot = self.compile_cartridge(&cartridge, raft_index)?;
+                let slot = self.compile_cartridge_with_seal(&cartridge, raft_index, false)?;
                 if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
                     let _ = self.system_db.store_cartridge(version, raw_bytes, false);
                 }
@@ -838,44 +855,53 @@ impl BeboxEngine {
                 })
             }
             CartridgeOp::Activate { version } => {
-                let _wg = self.gen_write_lock.lock().unwrap();
-                let cur = self.generations.load();
-                let Some(target_slot) = cur.slots.get(&version) else {
-                    return Err(format!("cartridge version {version} is not loaded"));
+                let receipt = {
+                    let _wg = self.gen_write_lock.lock().unwrap();
+                    let cur = self.generations.load();
+                    let Some(target_slot) = cur.slots.get(&version) else {
+                        return Err(format!("cartridge version {version} is not loaded"));
+                    };
+                    if let (Some(sql), Some(ddl)) =
+                        (&self.sql, target_slot.compiled.sql_schema_sql.as_deref())
+                    {
+                        let _ = sql.apply_schema_sql(ddl)?;
+                    }
+                    self.sync_blob_stores(&target_slot.compiled)?;
+                    #[cfg(feature = "state")]
+                    if let (Some(state), Some(rules)) =
+                        (&self.state, &target_slot.compiled.state_rules_wasm)
+                    {
+                        state.hot_swap(rules)?;
+                    }
+                    let next_mirrors = target_slot
+                        .compiled
+                        .sql_config
+                        .as_ref()
+                        .map(|c| c.mirrors.clone())
+                        .unwrap_or_default();
+                    self.active_mirrors.store(Arc::new(next_mirrors));
+                    self.ensure_mirror_running()?;
+                    let next =
+                        GenerationSnapshot::build(version, cur.shadow_version, cur.slots.clone());
+                    let durable_rl = next.active_slot.compiled.durable_rate_limits;
+                    let shadow_version = next.shadow_version;
+                    let loaded_versions = next.slots.keys().copied().collect();
+                    self.generations.store(next);
+                    self.cache.set_durable_rate_limits(durable_rl);
+                    self.cache.clear();
+                    if persist_to_system_db {
+                        let _ = self.system_db.set_active_cartridge(version);
+                    }
+                    DeployReceipt {
+                        active_version: version,
+                        shadow_version,
+                        loaded_versions,
+                        raft_index,
+                        compile_us: t0.elapsed().as_micros() as u64,
+                    }
                 };
-                if let (Some(sql), Some(ddl)) =
-                    (&self.sql, target_slot.compiled.sql_schema_sql.as_deref())
-                {
-                    let _ = sql.apply_schema_sql(ddl)?;
-                }
-                let next_mirrors = target_slot
-                    .compiled
-                    .sql_config
-                    .as_ref()
-                    .map(|c| c.mirrors.clone())
-                    .unwrap_or_default();
-                self.active_mirrors.store(Arc::new(next_mirrors));
-                self.sync_blob_stores(&target_slot.compiled)?;
                 self.reconcile_mirrors_now();
-                self.ensure_mirror_running()?;
-                let next =
-                    GenerationSnapshot::build(version, cur.shadow_version, cur.slots.clone());
-                let durable_rl = next.active_slot.compiled.durable_rate_limits;
-                let shadow_version = next.shadow_version;
-                let loaded_versions = next.slots.keys().copied().collect();
-                self.generations.store(next);
-                self.cache.set_durable_rate_limits(durable_rl);
-                self.cache.clear();
-                if persist_to_system_db {
-                    let _ = self.system_db.set_active_cartridge(version);
-                }
-                Ok(DeployReceipt {
-                    active_version: version,
-                    shadow_version,
-                    loaded_versions,
-                    raft_index,
-                    compile_us: t0.elapsed().as_micros() as u64,
-                })
+                Ok(receipt)
             }
             CartridgeOp::SetShadow { version } => {
                 let _wg = self.gen_write_lock.lock().unwrap();
@@ -924,6 +950,15 @@ impl BeboxEngine {
         cartridge: &Cartridge,
         raft_index: u64,
     ) -> Result<Arc<CartridgeSlot>, String> {
+        self.compile_cartridge_with_seal(cartridge, raft_index, true)
+    }
+
+    pub(super) fn compile_cartridge_with_seal(
+        &self,
+        cartridge: &Cartridge,
+        raft_index: u64,
+        seal_unversioned: bool,
+    ) -> Result<Arc<CartridgeSlot>, String> {
         let src =
             CartridgeSource::new(cartridge).with_env_fallback(self.dev_env.load().as_ref().clone());
         CartridgeSlot::build_from_source(
@@ -933,7 +968,7 @@ impl BeboxEngine {
             raft_index,
             Arc::clone(&self.keys),
             &self.pku,
-            true,
+            seal_unversioned,
         )
     }
 

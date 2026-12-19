@@ -1,6 +1,6 @@
 //! Ephemeral Copy-on-Write branch creation, candidate Cartridge hot-swapping, and branch request dispatch.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,8 +15,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::branch::{
-    BeboxBranch, BranchOutboundPolicy, BranchOutbox, BranchSummary, CreateBranchRequest,
-    OverlayProjectSource,
+    BeboxBranch, BranchCartridgeState, BranchOutboundPolicy, BranchOutbox, BranchSummary,
+    CreateBranchRequest, OverlayProjectSource,
 };
 use crate::js::BranchJsPool;
 use crate::wasm::BranchWasmPool;
@@ -106,13 +106,10 @@ impl BeboxEngine {
                 })
                 .collect();
             let active_ver = self.active_version();
-            let persisted_cart = self
-                .system_db
-                .load_persisted_cartridges()
-                .1
-                .into_iter()
-                .find(|(v, _)| *v == active_ver)
-                .and_then(|(_, bytes)| Cartridge::from_bytes(&bytes).ok());
+            let persisted_cart = match self.system_db.load_active_cartridge() {
+                (Some((v, bytes)), _) if v == active_ver => Cartridge::from_bytes(&bytes).ok(),
+                _ => None,
+            };
             let (src, cfg_file) = if let Some(cart) = persisted_cart {
                 (
                     OverlayProjectSource::from_cartridge(cart, overrides, dev_env),
@@ -186,13 +183,21 @@ impl BeboxEngine {
         let outbound_name = req.outbound.as_deref().unwrap_or(&cfg.default_outbound);
         let outbound_policy = BranchOutboundPolicy::from_name(outbound_name, req.mocks)?;
 
-        // Resolve optional parent branch (for nested branch-of-a-branch).
+        // Resolve optional parent branch (for nested branch-of-a-branch) and verify its token.
         let parent_branch = match &req.from_branch {
-            Some(pid) => Some(
-                self.branches
+            Some(pid) => {
+                let parent = self
+                    .branches
                     .get(pid, now_ms)
-                    .ok_or_else(|| format!("parent branch `{pid}` not found or expired"))?,
-            ),
+                    .ok_or_else(|| format!("parent branch `{pid}` not found or expired"))?;
+                let tok = req.from_branch_token.as_deref().ok_or_else(|| {
+                    "forking from `from_branch` requires `from_branch_token`".to_string()
+                })?;
+                if !parent.verify_token(tok) {
+                    return Err("invalid `from_branch_token` for parent branch".to_string());
+                }
+                Some(parent)
+            }
             None => None,
         };
 
@@ -212,11 +217,12 @@ impl BeboxEngine {
                     .ok_or_else(|| format!("cartridge version {ver} is not loaded"))?;
                 (s, format!("version:v{ver}"), None, None)
             } else if let Some(ref parent) = parent_branch {
+                let g = parent.cartridge.read().unwrap();
                 (
-                    parent.cartridge_slot(),
-                    parent.cartridge_label.read().unwrap().clone(),
+                    Arc::clone(&g.slot),
+                    g.label.clone(),
                     None,
-                    parent.candidate_cartridge(),
+                    g.candidate.clone(),
                 )
             } else {
                 (
@@ -289,8 +295,28 @@ impl BeboxEngine {
             let init_state_bytes = 0usize;
             let init_sql_bytes = sql_branch.as_ref().map_or(0, |s| s.overlay_bytes());
 
-            let id = self.branches.generate_branch_id();
-            let token = self.branches.generate_branch_token();
+            if init_state_bytes.saturating_add(init_sql_bytes) > max_overlay_bytes {
+                return Err(format!(
+                    "initial branch overlay exceeds max_overlay_mb ({} > {max_overlay_bytes} bytes)",
+                    init_state_bytes.saturating_add(init_sql_bytes)
+                ));
+            }
+            let max_total_bytes = cfg.max_total_overlay_mb.saturating_mul(1024 * 1024);
+            if max_total_bytes > 0 {
+                let projected_total = self
+                    .branches
+                    .total_overlay_bytes()
+                    .saturating_add(init_state_bytes)
+                    .saturating_add(init_sql_bytes);
+                if projected_total > max_total_bytes {
+                    return Err(format!(
+                        "node-wide branch overlay cap exceeded ({projected_total} > {max_total_bytes} bytes)"
+                    ));
+                }
+            }
+
+            let id = self.branches.generate_branch_id()?;
+            let token = self.branches.generate_branch_token()?;
             let clock_off = parent_branch
                 .as_ref()
                 .map_or(0, |p| p.clock_offset_ms.load(Ordering::Relaxed));
@@ -314,9 +340,11 @@ impl BeboxEngine {
                 max_overlay_bytes,
                 outbound: outbound_policy.clone(),
                 allow_workers: req.allow_workers,
-                cartridge: RwLock::new(Arc::clone(&slot)),
-                cartridge_label: RwLock::new(cartridge_label.clone()),
-                candidate_cartridge: RwLock::new(candidate_cartridge.clone()),
+                cartridge: RwLock::new(BranchCartridgeState {
+                    slot: Arc::clone(&slot),
+                    label: cartridge_label.clone(),
+                    candidate: candidate_cartridge.clone(),
+                }),
                 js_pool: BranchJsPool::new(),
                 wasm_pool: BranchWasmPool::new(),
                 #[cfg(feature = "state")]
@@ -324,6 +352,7 @@ impl BeboxEngine {
                 sql: sql_branch.map(Mutex::new),
                 outbox: Mutex::new(BranchOutbox::default()),
                 idempotency: Mutex::new(BTreeMap::new()),
+                inflight_idem: Mutex::new(HashSet::new()),
                 rate_limits: Mutex::new(HashMap::new()),
                 blob_overlay: Mutex::new(init_blob_overlay),
                 state_overlay_bytes: AtomicUsize::new(init_state_bytes),

@@ -19,12 +19,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --user-group --create-home bebox \
     && install -d -o root -g root -m 755 /app \
-    && install -d -o bebox -g bebox -m 755 /data
+    && install -d -o bebox -g bebox -m 750 /data
 COPY --from=build /src/target/dist/bebox /usr/local/bin/bebox
 WORKDIR /app
+VOLUME ["/data"]
 USER bebox
 ENV BEBOX_CONTAINER=1
 EXPOSE 8080
 STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["bebox", "healthcheck"]
 ENTRYPOINT ["bebox"]
 CMD ["serve"]

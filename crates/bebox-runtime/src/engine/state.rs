@@ -496,14 +496,13 @@ impl CartridgeSlot {
             }
             upsert_res?;
         }
-        // If any subsequent step (handler compile, static load, etc.) fails on a
-        // candidate Cartridge, immediately roll back its `v{version}:` PKU entries.
-        let mut pku_rollback =
-            (!seal_unversioned && has_versioned_secrets).then(|| PkuVersionRollbackGuard {
-                pku: pku.as_ref(),
-                version,
-                armed: true,
-            });
+        // If any subsequent step (handler compile, static load, etc.) fails,
+        // immediately roll back this Cartridge's `v{version}:` PKU entries.
+        let mut pku_rollback = has_versioned_secrets.then(|| PkuVersionRollbackGuard {
+            pku: pku.as_ref(),
+            version,
+            armed: true,
+        });
 
         let mut max_body = compiled_raw.unsworn_project.server.max_body;
         for route in &compiled_raw.unsworn_project.routes {
@@ -619,7 +618,7 @@ impl CartridgeSlot {
         if let Some(ref mut guard) = pku_rollback {
             guard.armed = false;
         }
-        let pku_cleanup = (!seal_unversioned && has_versioned_secrets).then(|| Arc::clone(pku));
+        let pku_cleanup = has_versioned_secrets.then(|| Arc::clone(pku));
 
         Ok(Arc::new(Self {
             version,
@@ -878,8 +877,18 @@ where
         if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
             tokio::task::block_in_place(|| handle.block_on(fut))
         } else {
-            let h = handle.clone();
-            std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+            // Avoid deadlocking the single-threaded Tokio driver waiting on itself.
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("failed to build fallback tokio runtime for cluster call")
+                        .block_on(fut)
+                })
+                .join()
+                .unwrap()
+            })
         }
     } else {
         tokio::runtime::Builder::new_current_thread()
@@ -1030,14 +1039,20 @@ impl AppState {
                     .name("bebox-change-feed".into())
                     .spawn(move || {
                         let mut last_seq = 0u64;
+                        let mut backoff_ms = 5u64;
                         loop {
+                            let mut saw_event = false;
                             while let Some(ev) = sub.recv() {
+                                saw_event = true;
                                 last_seq = ev.seq;
                                 let Some(cache) = cache_weak.upgrade() else {
                                     return;
                                 };
                                 cache.invalidate_change(&ev);
                                 let _ = tx.send(ev);
+                            }
+                            if saw_event {
+                                backoff_ms = 5;
                             }
                             let Some(eng) = state_weak.upgrade() else {
                                 break;
@@ -1050,6 +1065,10 @@ impl AppState {
                                 break;
                             };
                             cache.clear();
+                            if !saw_event {
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                                backoff_ms = (backoff_ms * 2).min(250);
+                            }
                             sub = eng
                                 .subscribe_changes_from(last_seq.saturating_add(1))
                                 .unwrap_or_else(|_| eng.subscribe_changes());

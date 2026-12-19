@@ -281,17 +281,10 @@ mod imp {
                 if let Some(rep) = replicator {
                     match tx.prepare_replication_frame() {
                         Ok((frame, rs)) => {
-                            let wal_out = if capture_wal && !frame.is_empty() {
-                                let cloned = frame.clone();
+                            if !frame.is_empty() {
                                 rep.propose_sql_frame(frame)?;
-                                Some((self.published_seq(), cloned))
-                            } else {
-                                if !frame.is_empty() {
-                                    rep.propose_sql_frame(frame)?;
-                                }
-                                None
-                            };
-                            return Ok((query_result_to_json(&res), rs, touched, wal_out));
+                            }
+                            return Ok((query_result_to_json(&res), rs, touched, None));
                         }
                         Err(e) if is_ssi_conflict_err(&e) && attempt + 1 < MAX_SSI_RETRIES => {
                             continue;
@@ -305,13 +298,22 @@ mod imp {
                             if frame.is_empty() {
                                 return Ok((query_result_to_json(&res), rs, touched, None));
                             }
-                            let seq = self.apply_replication_frame(0, &frame)?;
-                            return Ok((
-                                query_result_to_json(&res),
-                                rs,
-                                touched,
-                                Some((seq, frame)),
-                            ));
+                            match self.apply_replication_frame(0, &frame) {
+                                Ok(seq) => {
+                                    return Ok((
+                                        query_result_to_json(&res),
+                                        rs,
+                                        touched,
+                                        Some((seq, frame)),
+                                    ));
+                                }
+                                Err(e)
+                                    if is_ssi_conflict_err(&e) && attempt + 1 < MAX_SSI_RETRIES =>
+                                {
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                         Err(e) if is_ssi_conflict_err(&e) && attempt + 1 < MAX_SSI_RETRIES => {
                             continue;
@@ -428,7 +430,7 @@ mod imp {
             cache: Arc<ReadSetCache>,
             tx: broadcast::Sender<SqlStreamEvent>,
         ) -> Result<(), String> {
-            let sub = match self.as_ref() {
+            let mut sub = match self.as_ref() {
                 AppSql::File(s) => s.subscribe_changes(),
                 AppSql::Sim(s) => s.subscribe_changes(),
             };
@@ -437,42 +439,64 @@ mod imp {
             std::thread::Builder::new()
                 .name("bebox-sql-feed".into())
                 .spawn(move || {
-                    while let Some(ev) = sub.recv() {
-                        let Some(cache) = cache_weak.upgrade() else {
+                    let mut backoff_ms = 5u64;
+                    loop {
+                        let mut saw_event = false;
+                        while let Some(ev) = sub.recv() {
+                            saw_event = true;
+                            let Some(cache) = cache_weak.upgrade() else {
+                                return;
+                            };
+                            cache.invalidate_sql_change_at_seq(ev.seq, &ev.touched_raw_keys);
+                            let cat_opt = sql_weak.upgrade().map(|s| s.catalog());
+                            for ch in &ev.changes {
+                                if ch.table == OUTBOX_TABLE {
+                                    continue;
+                                }
+                                let kind = match ch.kind {
+                                    RowChangeKind::Put => "put",
+                                    RowChangeKind::Delete => "delete",
+                                };
+                                let table_schema =
+                                    cat_opt.as_ref().and_then(|c| c.table(&ch.table).ok());
+                                let key_json = table_schema.and_then(|ts| {
+                                    ch.new_row
+                                        .as_ref()
+                                        .or(ch.old_row.as_ref())
+                                        .and_then(|r| extract_pk_json(ts, r))
+                                });
+                                let row_json = ch.new_row.as_ref().map(|r| match table_schema {
+                                    Some(ts) => row_to_named_json(ts, r),
+                                    None => JsonVal::Array(
+                                        r.values.iter().map(rode_value_to_json).collect(),
+                                    ),
+                                });
+                                let _ = tx.send(SqlStreamEvent {
+                                    seq: ev.seq,
+                                    table: ch.table.clone(),
+                                    kind: kind.to_string(),
+                                    key: key_json,
+                                    row: row_json,
+                                });
+                            }
+                        }
+                        if saw_event {
+                            backoff_ms = 5;
+                        }
+                        let (Some(sql), Some(cache)) = (sql_weak.upgrade(), cache_weak.upgrade())
+                        else {
                             break;
                         };
-                        cache.invalidate_sql_change_at_seq(ev.seq, &ev.touched_raw_keys);
-                        let cat_opt = sql_weak.upgrade().map(|s| s.catalog());
-                        for ch in &ev.changes {
-                            if ch.table == OUTBOX_TABLE {
-                                continue;
-                            }
-                            let kind = match ch.kind {
-                                RowChangeKind::Put => "put",
-                                RowChangeKind::Delete => "delete",
-                            };
-                            let table_schema =
-                                cat_opt.as_ref().and_then(|c| c.table(&ch.table).ok());
-                            let key_json = table_schema.and_then(|ts| {
-                                ch.new_row
-                                    .as_ref()
-                                    .or(ch.old_row.as_ref())
-                                    .and_then(|r| extract_pk_json(ts, r))
-                            });
-                            let row_json = ch.new_row.as_ref().map(|r| match table_schema {
-                                Some(ts) => row_to_named_json(ts, r),
-                                None => JsonVal::Array(
-                                    r.values.iter().map(rode_value_to_json).collect(),
-                                ),
-                            });
-                            let _ = tx.send(SqlStreamEvent {
-                                seq: ev.seq,
-                                table: ch.table.clone(),
-                                kind: kind.to_string(),
-                                key: key_json,
-                                row: row_json,
-                            });
+                        // Subscriber closed or lagged: drop stale SQL cache entries and reconnect.
+                        cache.clear();
+                        if !saw_event {
+                            std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                            backoff_ms = (backoff_ms * 2).min(250);
                         }
+                        sub = match sql.as_ref() {
+                            AppSql::File(s) => s.subscribe_changes(),
+                            AppSql::Sim(s) => s.subscribe_changes(),
+                        };
                     }
                 })
                 .map(|_| ())
@@ -484,8 +508,9 @@ mod imp {
         /// backfill, newly hot-deployed mirrors, and `RecvError::Lagged` recovery).
         ///
         /// Atomically upserts all live rows, deletes stale rows no longer present in `[state]`,
-        /// and advances both `"dimedb_applied_seq"` and the per-mirror watermark inside
-        /// one auto-retrying SSI transaction.
+        /// and advances that mirror's per-table watermark (`dimedb_mirror_seq:<table>`) inside
+        /// one auto-retrying SSI transaction (without advancing the shared `"dimedb_applied_seq"`
+        /// ahead of other mirrors that may not have reconciled yet).
         #[cfg(feature = "state")]
         pub fn reconcile_mirror_table(
             &self,
@@ -493,7 +518,6 @@ mod imp {
             live_rows: &[(JsonVal, JsonVal)],
             target_seq: u64,
         ) -> Result<usize, String> {
-            let global_wm = "dimedb_applied_seq";
             let mirror_wm = format!("dimedb_mirror_seq:{}", mirror.to);
 
             let live_key_canon: std::collections::HashSet<String> = live_rows
@@ -531,11 +555,7 @@ mod imp {
                     let r_val = RodeValue::Json(json_to_rode_json(r_json));
                     tx.query_sql(&upsert_sql, &[k_val, r_val])?;
                 }
-                let cur_global = tx.get_watermark(global_wm)?;
                 let cur_mirror = tx.get_watermark(&mirror_wm)?;
-                if target_seq > cur_global {
-                    tx.set_watermark(global_wm, target_seq);
-                }
                 if target_seq > cur_mirror {
                     tx.set_watermark(&mirror_wm, target_seq);
                 }
@@ -549,8 +569,9 @@ mod imp {
         }
 
         /// Applies one committed `[state]` (`dimedb`) `DynamicChangeEvent` to all matching
-        /// declarative `[[sql.mirror]]` tables in ONE atomic `rodedb` transaction
-        /// alongside updating the `"dimedb_applied_seq"` watermark.
+        /// declarative `[[sql.mirror]]` tables in ONE atomic `rodedb` transaction, checking
+        /// and advancing each mirror's per-table watermark (`dimedb_mirror_seq:<table>`)
+        /// alongside the monotonic `"dimedb_applied_seq"` summary watermark.
         #[cfg(feature = "state")]
         pub fn apply_state_mirror(
             &self,
@@ -560,10 +581,7 @@ mod imp {
             if mirrors.is_empty() {
                 return Ok(());
             }
-            let wm_name = "dimedb_applied_seq";
-            if self.get_watermark(wm_name)? >= ev.seq {
-                return Ok(());
-            }
+            let global_wm = "dimedb_applied_seq";
 
             let mut matching = Vec::new();
             for ch in &ev.changes {
@@ -577,12 +595,38 @@ mod imp {
                 return Ok(());
             }
 
-            let apply_fn = |tx: &mut AppTx| -> Result<(), String> {
-                let cur_wm = tx.get_watermark(wm_name)?;
-                if cur_wm >= ev.seq {
-                    return Ok(());
+            // Fast pre-check: skip only if every matching mirror already applied >= ev.seq.
+            let mut needs_any = false;
+            let mut seen_targets = std::collections::HashSet::new();
+            for (mirror, _) in &matching {
+                if seen_targets.insert(mirror.to.as_str()) {
+                    let wm_key = format!("dimedb_mirror_seq:{}", mirror.to);
+                    if self.get_watermark(&wm_key)? < ev.seq {
+                        needs_any = true;
+                        break;
+                    }
                 }
+            }
+            if !needs_any {
+                return Ok(());
+            }
+
+            let apply_fn = |tx: &mut AppTx| -> Result<(), String> {
+                let mut target_wms = std::collections::HashMap::<&str, u64>::new();
+                let mut updated_targets = std::collections::HashSet::<&str>::new();
                 for (mirror, ch) in &matching {
+                    let mirror_wm_key = format!("dimedb_mirror_seq:{}", mirror.to);
+                    let cur_wm = match target_wms.get(mirror.to.as_str()) {
+                        Some(&v) => v,
+                        None => {
+                            let v = tx.get_watermark(&mirror_wm_key)?;
+                            target_wms.insert(mirror.to.as_str(), v);
+                            v
+                        }
+                    };
+                    if cur_wm >= ev.seq {
+                        continue;
+                    }
                     let key_val = json_to_rode_value(&ch.key);
                     match &ch.row {
                         Some(row_json) => {
@@ -607,8 +651,18 @@ mod imp {
                             tx.query_sql(&sql, &[key_val])?;
                         }
                     }
+                    updated_targets.insert(mirror.to.as_str());
                 }
-                tx.set_watermark(wm_name, ev.seq);
+                if updated_targets.is_empty() {
+                    return Ok(());
+                }
+                for target in updated_targets {
+                    tx.set_watermark(&format!("dimedb_mirror_seq:{target}"), ev.seq);
+                }
+                let cur_global = tx.get_watermark(global_wm)?;
+                if ev.seq > cur_global {
+                    tx.set_watermark(global_wm, ev.seq);
+                }
                 Ok(())
             };
 
@@ -690,7 +744,8 @@ mod imp {
             Ok(entries)
         }
 
-        /// Removes flushed outbox entries from `__bebox_outbox` (replicated via Raft when clustered).
+        /// Removes flushed outbox entries from `__bebox_outbox` in a single transaction/proposal
+        /// (replicated via Raft when clustered).
         pub fn delete_outbox(
             &self,
             ids: &[String],
@@ -699,15 +754,13 @@ mod imp {
             if ids.is_empty() || self.catalog().table(OUTBOX_TABLE).is_err() {
                 return Ok(());
             }
-            let sql = format!("DELETE FROM {OUTBOX_TABLE} WHERE id = $1");
-            for id in ids {
-                let _ = self.run_sql_json_replicated(
-                    &sql,
-                    &[JsonVal::String(id.clone())],
-                    false,
-                    replicator,
-                )?;
-            }
+            let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("${i}")).collect();
+            let sql = format!(
+                "DELETE FROM {OUTBOX_TABLE} WHERE id IN ({})",
+                placeholders.join(", ")
+            );
+            let params: Vec<JsonVal> = ids.iter().map(|id| JsonVal::String(id.clone())).collect();
+            let _ = self.run_sql_json_replicated(&sql, &params, false, replicator)?;
             Ok(())
         }
     }
@@ -998,6 +1051,9 @@ mod imp {
             JsonVal::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     RodeJson::Int(i)
+                } else if let Some(u) = n.as_u64() {
+                    // `RodeJson` has no unsigned integer variant; store > i64::MAX losslessly as string.
+                    RodeJson::String(u.to_string())
                 } else {
                     RodeJson::Float(n.as_f64().unwrap_or(0.0))
                 }
@@ -1249,6 +1305,13 @@ mod imp {
 }
 
 #[cfg(feature = "sql")]
+pub(crate) use imp::is_ssi_conflict_err;
+#[cfg(not(feature = "sql"))]
+pub(crate) fn is_ssi_conflict_err(_err: &str) -> bool {
+    false
+}
+
+#[cfg(feature = "sql")]
 pub use imp::{
     AppSql, AppSqlBranch, AppSqlBranchSnapshot, AppTx, merge_rode_read_set, rode_value_to_json,
 };
@@ -1399,7 +1462,7 @@ mod stub {
             Err(SQL_DISABLED_ERR.to_string())
         }
 
-        pub fn install_snapshot_bytes(&self, _bytes: &[u8]) -> Result<(), String> {
+        pub fn install_snapshot_bytes(&self, _bytes: &[u8]) -> Result<u64, String> {
             Err(SQL_DISABLED_ERR.to_string())
         }
 
@@ -1415,7 +1478,7 @@ mod stub {
             self: &Arc<Self>,
             _cache: Arc<ReadSetCache>,
             _tx: broadcast::Sender<SqlStreamEvent>,
-        ) -> Result<std::thread::JoinHandle<()>, String> {
+        ) -> Result<(), String> {
             Err(SQL_DISABLED_ERR.to_string())
         }
 

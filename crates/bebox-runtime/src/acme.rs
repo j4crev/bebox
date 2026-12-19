@@ -39,9 +39,20 @@ impl CertInfo {
     pub fn covers_domains(&self, required: &[String]) -> bool {
         required.iter().all(|req| {
             let needle = req.trim().to_ascii_lowercase();
-            self.san_dns_names
-                .iter()
-                .any(|san| san.eq_ignore_ascii_case(&needle))
+            self.san_dns_names.iter().any(|san| {
+                let s = san.to_ascii_lowercase();
+                if s == needle {
+                    return true;
+                }
+                // RFC 6125 single-label wildcard matching (`*.example.com`).
+                if let Some(suffix) = s.strip_prefix("*.")
+                    && let Some(idx) = needle.find('.')
+                {
+                    let rest = &needle[idx + 1..];
+                    return !rest.is_empty() && rest == suffix && !needle[..idx].is_empty();
+                }
+                false
+            })
         })
     }
 
@@ -210,7 +221,7 @@ impl AcmeManager {
             && info.is_fresh_at(now, renew_before_secs)
         {
             if self.tls.resolver.active_cert_pem() != cached_pem {
-                let _ = self.tls.swap_pem(&cached_pem, &cached_key);
+                self.tls.swap_pem(&cached_pem, &cached_key)?;
             }
             let mut st = self.status.write().unwrap();
             st.last_check_unix = Some(now);
@@ -255,10 +266,20 @@ impl AcmeManager {
             }
         };
 
-        // 3. Validate, hot-swap live into TLS + HTTP/3, and persist atomically to cache_dir.
+        // 3. Validate domain coverage, persist atomically to cache_dir, then hot-swap live.
         let info = inspect_leaf_cert_pem(&cert_pem)?;
-        self.tls.swap_pem(&cert_pem, &key_pem)?;
+        if !info.covers_domains(&self.cfg.domains) {
+            let err = format!(
+                "issued ACME certificate SANs {:?} do not cover configured domains {:?}",
+                info.san_dns_names, self.cfg.domains
+            );
+            let mut st = self.status.write().unwrap();
+            st.last_check_unix = Some(now_unix_secs());
+            st.last_error = Some(err.clone());
+            return Err(err);
+        }
         persist_cert_pair_atomic(&cache_dir, &cert_pem, &key_pem)?;
+        self.tls.swap_pem(&cert_pem, &key_pem)?;
 
         let finished = now_unix_secs();
         {
@@ -439,9 +460,13 @@ impl AcmeClient {
         if domains.is_empty() {
             return Err("cannot issue ACME certificate for empty domain list".into());
         }
+        validate_acme_url(&self.directory_url)?;
 
         // 1. Fetch ACME directory.
         let dir = self.fetch_directory().await?;
+        validate_acme_url(&dir.new_nonce)?;
+        validate_acme_url(&dir.new_account)?;
+        validate_acme_url(&dir.new_order)?;
 
         // 2. Register or retrieve existing ACME account (`kid`).
         let kid = self.ensure_account(&dir, email).await?;
@@ -464,8 +489,10 @@ impl AcmeClient {
         }
         let order_url = header_str(&order_resp.headers, "location")
             .ok_or_else(|| "ACME newOrder response missing `Location` header".to_string())?;
+        validate_acme_url(&order_url)?;
         let mut order: AcmeOrder = serde_json::from_slice(&order_resp.body)
             .map_err(|e| format!("failed parsing ACME order response: {e}"))?;
+        validate_acme_url(&order.finalize)?;
 
         // 4. Fulfill HTTP-01 authorizations with RAII token cleanup.
         {
@@ -473,6 +500,7 @@ impl AcmeClient {
             let thumbprint = self.account_key.jwk_thumbprint();
 
             for authz_url in &order.authorizations {
+                validate_acme_url(authz_url)?;
                 let authz_resp = self
                     .signed_post(&dir.new_nonce, authz_url, Some(&kid), None)
                     .await?;
@@ -497,6 +525,7 @@ impl AcmeClient {
                     .ok_or_else(|| {
                         format!("ACME authorization `{authz_url}` offered no `http-01` challenge")
                     })?;
+                validate_acme_url(&http01.url)?;
 
                 let key_auth = format!("{}.{thumbprint}", http01.token);
                 cleanup.install(http01.token.clone(), key_auth);
@@ -583,10 +612,12 @@ impl AcmeClient {
 
         // 6. Poll order URL until certificate URL is ready.
         let deadline = tokio::time::Instant::now() + self.poll_timeout;
+        let mut last_wait = self.poll_interval;
         let cert_url = loop {
             if order.status == "valid"
                 && let Some(ref url) = order.certificate
             {
+                validate_acme_url(url)?;
                 break url.clone();
             }
             if order.status == "invalid" {
@@ -604,13 +635,14 @@ impl AcmeClient {
                     order.status
                 ));
             }
-            tokio::time::sleep(self.poll_interval).await;
+            tokio::time::sleep(last_wait).await;
             let poll = self
                 .signed_post(&dir.new_nonce, &order_url, Some(&kid), None)
                 .await?;
             if !poll.status.is_success() {
                 return Err(format_acme_error("order poll", &poll));
             }
+            last_wait = retry_after_duration(&poll.headers, self.poll_interval);
             order = serde_json::from_slice(&poll.body)
                 .map_err(|e| format!("failed parsing polled ACME order: {e}"))?;
         };
@@ -636,6 +668,7 @@ impl AcmeClient {
     }
 
     async fn fetch_directory(&mut self) -> Result<AcmeDirectory, String> {
+        validate_acme_url(&self.directory_url)?;
         let req = http::Request::builder()
             .method(http::Method::GET)
             .uri(&self.directory_url)
@@ -1150,6 +1183,9 @@ fn parse_x509_time(input: &[u8]) -> Result<(u64, &[u8]), String> {
     let s = s
         .strip_suffix('Z')
         .ok_or_else(|| format!("X.509 time missing trailing Z: `{s}`"))?;
+    if !s.is_ascii() {
+        return Err(format!("non-ASCII X.509 time `{s}`"));
+    }
     let (year, tail) = match tag {
         0x17 => {
             // UTCTime: YYMMDDHHMMSSZ
@@ -1185,9 +1221,48 @@ fn parse_x509_time(input: &[u8]) -> Result<(u64, &[u8]), String> {
     Ok((unix, rest))
 }
 
+/// Rejects plaintext `http://` ACME URLs except for loopback addresses (`127.0.0.1`, `localhost`, `[::1]`)
+/// used by local mock ACME servers in tests.
+fn validate_acme_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = lower.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        let host = if authority.starts_with('[') {
+            authority
+                .split(']')
+                .next()
+                .map(|h| h.trim_start_matches('['))
+                .unwrap_or("")
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "refusing insecure non-HTTPS ACME URL `{trimmed}` (only `https://` or loopback `http://` allowed)"
+    ))
+}
+
 /// Howard Hinnant's exact civil-date to Unix days algorithm (1970-01-01 = 0).
 fn days_from_civil(year: i64, month: u32, day: u32) -> Result<i64, String> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) {
+        return Err(format!("invalid date {year}-{month:02}-{day:02}"));
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => unreachable!(),
+    };
+    if day < 1 || day > max_day {
         return Err(format!("invalid date {year}-{month:02}-{day:02}"));
     }
     let y = if month <= 2 { year - 1 } else { year };

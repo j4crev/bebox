@@ -524,7 +524,8 @@ handler = "handlers/ping.ts#ping"
     assert!(df_ts.contains("FROM debian:bookworm-slim"));
     assert!(df_ts.contains("COPY --from=ghcr.io/example/bebox:test /usr/local/bin/bebox"));
     assert!(df_ts.contains("ENV BEBOX_CONTAINER=1"));
-    assert!(df_ts.contains("/_bebox/health"));
+    assert!(df_ts.contains("CMD [\"bebox\", \"healthcheck\"]"));
+    assert!(!df_ts.contains("/dev/tcp"));
     assert!(!df_ts.contains("node:"));
     assert!(!df_ts.contains("python:"));
     let ignore_ts = std::fs::read_to_string(&gen_ts.dockerignore_path).unwrap();

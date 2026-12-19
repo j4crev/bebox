@@ -310,6 +310,7 @@ fn evaluate_due_crons(
     engine: &Arc<BeboxEngine>,
     slot: &Arc<CartridgeSlot>,
     now_ms: u64,
+    max_direct_crons: usize,
 ) -> (usize, Vec<DirectCronInvocation>) {
     let mut fired = 0usize;
     let mut direct_handlers = Vec::new();
@@ -342,6 +343,11 @@ fn evaluate_due_crons(
                             .system_db
                             .advance_cron(&cron.name, now_ms, next_future, false, None)
                     });
+                    continue;
+                }
+
+                if cron.handler.is_some() && direct_handlers.len() >= max_direct_crons {
+                    // Defer claiming until a cron execution permit is available.
                     continue;
                 }
 
@@ -424,7 +430,7 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
     let now_ms = engine.clock.now_ms();
 
     // 2. Evaluate `[[cron]]` schedules.
-    let (crons_fired, direct_crons) = evaluate_due_crons(engine, &slot, now_ms);
+    let (crons_fired, direct_crons) = evaluate_due_crons(engine, &slot, now_ms, usize::MAX);
     report.crons_fired = crons_fired;
     for inv in direct_crons {
         execute_cron_handler(engine, &slot, inv);
@@ -547,7 +553,11 @@ pub fn spawn_background_scheduler_with_shutdown(
             let slot = engine.active_slot();
             let now_ms = engine.clock.now_ms();
 
-            // Refresh per-queue semaphores if a Cartridge hot-swap changed job concurrency.
+            // Refresh per-queue semaphores if a Cartridge hot-swap changed job concurrency,
+            // and prune removed queues.
+            let active_queues: std::collections::HashSet<&str> =
+                slot.compiled.jobs.iter().map(|j| j.name.as_str()).collect();
+            queue_sems.retain(|name, _| active_queues.contains(name.as_str()));
             for jcfg in &slot.compiled.jobs {
                 let target = jcfg.concurrency.max(1);
                 let replace = queue_sems
@@ -571,12 +581,14 @@ pub fn spawn_background_scheduler_with_shutdown(
                 }
             }
             let wf_avail = wf_sem.available_permits();
+            let cron_avail = cron_sem.available_permits();
 
             let eng_claim = Arc::clone(&engine);
             let slot_claim = Arc::clone(&slot);
             let claim_res = tokio::task::spawn_blocking(move || {
                 let _ = eng_claim.drain_sql_outbox();
-                let (_, direct_crons) = evaluate_due_crons(&eng_claim, &slot_claim, now_ms);
+                let (_, direct_crons) =
+                    evaluate_due_crons(&eng_claim, &slot_claim, now_ms, cron_avail);
 
                 let mut claimed_jobs: Vec<(JobConfig, JobRow)> = Vec::new();
                 for (jcfg, avail) in queue_budgets {

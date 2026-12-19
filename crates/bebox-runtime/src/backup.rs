@@ -170,7 +170,67 @@ pub struct BackupManager {
     snapshot_interval_ms: u64,
     encryption_key: Option<[u8; 32]>,
     store: Arc<dyn ObjectStore>,
+    /// Serializes snapshot creation, WAL flushing, and manifest read-modify-write.
+    op_lock: Mutex<()>,
     state: Mutex<ManagerState>,
+}
+
+fn max_snap_seq(manifest: &BackupManifest) -> u64 {
+    manifest
+        .snapshots
+        .iter()
+        .filter_map(|s| s.snap_id.rsplit('_').next()?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .max(manifest.snapshots.len() as u64)
+}
+
+fn create_private_temp_dir(parent: &Path, label: &str) -> Result<TempDirGuard, String> {
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed creating temp parent `{}`: {e}", parent.display()))?;
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = parent.join(format!(".bebox-{label}-{}-{ns}-{seq}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(TempDirGuard(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed creating temp dir `{}`: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique temp dir under `{}`",
+        parent.display()
+    ))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl BackupManager {
@@ -190,32 +250,34 @@ impl BackupManager {
             .filter(|s| !s.is_empty())
             .map(derive_encryption_key);
 
-        engine.enable_backup_wal_capture();
-
         // Adopt any existing manifest from the object store (e.g. after restart or Raft failover).
+        // Only treat `Ok(None)` as a fresh empty manifest; fail closed on transient store errors
+        // or corrupt JSON so prior backup history is never silently orphaned/overwritten.
         let manifest_key = format!("{prefix}/{MANIFEST_FILE}");
         let manifest = match store.get(&manifest_key) {
-            Ok(Some(bytes)) => {
-                serde_json::from_slice::<BackupManifest>(&bytes).unwrap_or(BackupManifest {
-                    version: 1,
-                    app_name: app_name.clone(),
-                    updated_at_ms: 0,
-                    snapshots: Vec::new(),
-                })
-            }
-            _ => BackupManifest {
+            Ok(Some(bytes)) => serde_json::from_slice::<BackupManifest>(&bytes)
+                .map_err(|e| format!("corrupt backup manifest `{manifest_key}`: {e}"))?,
+            Ok(None) => BackupManifest {
                 version: 1,
                 app_name,
                 updated_at_ms: 0,
                 snapshots: Vec::new(),
             },
+            Err(e) => {
+                return Err(format!(
+                    "failed loading backup manifest `{manifest_key}`: {e}"
+                ));
+            }
         };
+
+        engine.enable_backup_wal_capture();
+
         let last_snap = manifest
             .snapshots
             .last()
             .map(|s| s.created_at_ms)
             .unwrap_or(0);
-        let snap_seq = manifest.snapshots.len() as u64;
+        let snap_seq = max_snap_seq(&manifest);
 
         Ok(Arc::new(Self {
             engine,
@@ -225,6 +287,7 @@ impl BackupManager {
             snapshot_interval_ms,
             encryption_key,
             store,
+            op_lock: Mutex::new(()),
             state: Mutex::new(ManagerState {
                 manifest,
                 last_snapshot_at_ms: last_snap,
@@ -346,6 +409,11 @@ impl BackupManager {
     /// Takes an immediate consistent multi-engine base snapshot across `SystemDb`, `[state]`,
     /// and `[sql]`, updates `manifest.json`, and prunes snapshots outside `retention_days`.
     pub fn take_snapshot_now(&self) -> Result<(SnapshotMeta, usize), String> {
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.take_snapshot_locked()
+    }
+
+    fn take_snapshot_locked(&self) -> Result<(SnapshotMeta, usize), String> {
         if !self.engine.is_cluster_leader() {
             return Err("backup snapshot may only run on the Raft leader".to_string());
         }
@@ -356,7 +424,7 @@ impl BackupManager {
         // Flush pending WAL onto the previous snapshot (if any) before rotating to a new base snapshot.
         let has_prev = !self.state.lock().unwrap().manifest.snapshots.is_empty();
         if has_prev {
-            let _ = self.flush_wal_now();
+            self.flush_wal_locked()?;
         }
 
         let now_ms = self.engine.clock.now_ms();
@@ -382,14 +450,12 @@ impl BackupManager {
         #[cfg(feature = "state")]
         let (state_seq, state_format) = if let Some(ref app_state) = self.engine.state {
             let seq = app_state.published_seq();
-            let tmp_dir = std::env::temp_dir()
-                .join(format!("bebox-state-snap-{}-{snap_id}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let tmp_guard = create_private_temp_dir(&std::env::temp_dir(), "state-snap")?;
+            let tmp_dir = tmp_guard.path().join("data");
             let used_dir_backup = self.engine.backup_state_dir(&tmp_dir)?;
             if used_dir_backup {
-                let archive_bytes = DirArchive::pack_dir(&tmp_dir);
-                let _ = std::fs::remove_dir_all(&tmp_dir);
-                let raw = archive_bytes?;
+                let raw = DirArchive::pack_dir(&tmp_dir)?;
+                drop(tmp_guard);
                 let env =
                     encode_envelope(&raw, self.encryption_key.as_ref(), self.next_nonce(now_ms))?;
                 self.store
@@ -397,7 +463,7 @@ impl BackupManager {
                 self.engine.prune_state_wal_history(seq);
                 (Some(seq), Some("dir".to_string()))
             } else {
-                let _ = std::fs::remove_dir_all(&tmp_dir);
+                drop(tmp_guard);
                 let history = self.engine.snapshot_state_wal_history();
                 let raw = serde_json::to_vec(&history).map_err(|e| e.to_string())?;
                 let env =
@@ -518,6 +584,11 @@ impl BackupManager {
     /// Flushes all pending incremental WAL frames for `SystemDb`, `[state]`, and `[sql]`
     /// onto the active base snapshot. Re-queues frames cleanly on transient S3/R2 errors.
     pub fn flush_wal_now(&self) -> Result<usize, String> {
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.flush_wal_locked()
+    }
+
+    fn flush_wal_locked(&self) -> Result<usize, String> {
         if !self.engine.is_cluster_leader() {
             return Ok(0);
         }
@@ -528,7 +599,7 @@ impl BackupManager {
             st.manifest.snapshots.last().map(|s| s.snap_id.clone())
         };
         let Some(snap_id) = active_snap_id else {
-            let _ = self.take_snapshot_now()?;
+            let _ = self.take_snapshot_locked()?;
             return Ok(0);
         };
 
@@ -659,13 +730,24 @@ impl BackupManager {
             && let Ok(remote) = serde_json::from_slice::<BackupManifest>(&bytes)
         {
             let mut st = self.state.lock().unwrap();
-            if remote.updated_at_ms > st.manifest.updated_at_ms {
+            let same_ts_changed = remote.updated_at_ms == st.manifest.updated_at_ms
+                && (remote.snapshots.len() != st.manifest.snapshots.len()
+                    || remote
+                        .snapshots
+                        .last()
+                        .map(|s| (s.snap_id.as_str(), s.wal_segments.len()))
+                        != st
+                            .manifest
+                            .snapshots
+                            .last()
+                            .map(|s| (s.snap_id.as_str(), s.wal_segments.len())));
+            if remote.updated_at_ms > st.manifest.updated_at_ms || same_ts_changed {
                 st.last_snapshot_at_ms = remote
                     .snapshots
                     .last()
                     .map(|s| s.created_at_ms)
                     .unwrap_or(st.last_snapshot_at_ms);
-                st.snap_seq = st.snap_seq.max(remote.snapshots.len() as u64);
+                st.snap_seq = st.snap_seq.max(max_snap_seq(&remote));
                 st.manifest = remote;
             }
         }
@@ -798,14 +880,13 @@ pub fn restore_to_fs(
         }
     }
 
-    let stage_root = std::env::temp_dir().join(format!(
-        "bebox-restore-{}-{}",
-        std::process::id(),
-        snap.snap_id
-    ));
-    let _ = std::fs::remove_dir_all(&stage_root);
-    std::fs::create_dir_all(&stage_root)
-        .map_err(|e| format!("failed creating restore staging dir: {e}"))?;
+    let stage_parent = target_sys_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage_guard = create_private_temp_dir(stage_parent, "restore")?;
+    let stage_root = stage_guard.path();
 
     let stage_sys = stage_root.join("system");
     let stage_state = stage_root.join("state");
@@ -823,6 +904,7 @@ pub fn restore_to_fs(
         sys_db.restore_snapshot_bytes(&plain)?;
 
         let mut replayed = 0usize;
+        let mut last_seq = snap.system_seq;
         let mut segs: Vec<&WalSegmentMeta> = snap
             .wal_segments
             .iter()
@@ -842,7 +924,7 @@ pub fn restore_to_fs(
             let frames: Vec<SystemWalFrame> = serde_json::from_slice(&wplain)
                 .map_err(|e| format!("corrupt system WAL `{}`: {e}", seg.key))?;
             for f in frames {
-                if f.seq <= snap.system_seq {
+                if f.seq <= last_seq {
                     continue;
                 }
                 if let Some(target) = target_time_ms
@@ -851,6 +933,7 @@ pub fn restore_to_fs(
                     continue;
                 }
                 sys_db.replay_wal_frame(&f.cmd_bytes)?;
+                last_seq = f.seq;
                 replayed += 1;
             }
         }
@@ -903,6 +986,7 @@ pub fn restore_to_fs(
             let _ = dyn_eng.call_json(&f.command, f.request_id, &f.args)?;
         }
 
+        let mut last_seq = state_seq;
         let mut segs: Vec<&WalSegmentMeta> = snap
             .wal_segments
             .iter()
@@ -922,7 +1006,7 @@ pub fn restore_to_fs(
             let frames: Vec<StateWalFrame> = serde_json::from_slice(&wplain)
                 .map_err(|e| format!("corrupt state WAL `{}`: {e}", seg.key))?;
             for f in frames {
-                if f.seq <= state_seq {
+                if f.seq <= last_seq {
                     continue;
                 }
                 if let Some(target) = target_time_ms
@@ -931,6 +1015,7 @@ pub fn restore_to_fs(
                     continue;
                 }
                 let _ = dyn_eng.call_json(&f.command, f.request_id, &f.args)?;
+                last_seq = f.seq;
                 state_wal_replayed += 1;
             }
         }
@@ -959,6 +1044,7 @@ pub fn restore_to_fs(
         )?;
         let _ = app_sql.install_snapshot_bytes(&plain)?;
 
+        let mut last_seq = sql_seq;
         let mut segs: Vec<&WalSegmentMeta> = snap
             .wal_segments
             .iter()
@@ -978,7 +1064,7 @@ pub fn restore_to_fs(
             let frames: Vec<SqlWalFrame> = serde_json::from_slice(&wplain)
                 .map_err(|e| format!("corrupt sql WAL `{}`: {e}", seg.key))?;
             for f in frames {
-                if f.seq <= sql_seq {
+                if f.seq <= last_seq {
                     continue;
                 }
                 if let Some(target) = target_time_ms
@@ -987,6 +1073,7 @@ pub fn restore_to_fs(
                     continue;
                 }
                 let _ = app_sql.apply_replication_frame(0, &f.frame)?;
+                last_seq = f.seq;
                 sql_wal_replayed += 1;
             }
         }
@@ -1005,7 +1092,7 @@ pub fn restore_to_fs(
         replace_dir(&stage_sql, dest)?;
     }
     replace_dir(&stage_sys, &target_sys_dir)?;
-    let _ = std::fs::remove_dir_all(&stage_root);
+    drop(stage_guard);
 
     Ok(RestoreReport {
         snap_id: snap.snap_id.clone(),
@@ -1052,6 +1139,7 @@ where
         sys_db.restore_snapshot_bytes(&plain)?;
 
         let mut replayed = 0usize;
+        let mut last_seq = snap.system_seq;
         let mut segs: Vec<&WalSegmentMeta> = snap
             .wal_segments
             .iter()
@@ -1071,7 +1159,7 @@ where
             let frames: Vec<SystemWalFrame> = serde_json::from_slice(&wplain)
                 .map_err(|e| format!("corrupt system WAL `{}`: {e}", seg.key))?;
             for f in frames {
-                if f.seq <= snap.system_seq {
+                if f.seq <= last_seq {
                     continue;
                 }
                 if let Some(target) = target_time_ms
@@ -1080,6 +1168,7 @@ where
                     continue;
                 }
                 sys_db.replay_wal_frame(&f.cmd_bytes)?;
+                last_seq = f.seq;
                 replayed += 1;
             }
         }
@@ -1117,6 +1206,7 @@ where
             let _ = dyn_eng.call_json(&f.command, f.request_id, &f.args)?;
         }
 
+        let mut last_seq = state_seq;
         let mut segs: Vec<&WalSegmentMeta> = snap
             .wal_segments
             .iter()
@@ -1136,7 +1226,7 @@ where
             let frames: Vec<StateWalFrame> = serde_json::from_slice(&wplain)
                 .map_err(|e| format!("corrupt state WAL `{}`: {e}", seg.key))?;
             for f in frames {
-                if f.seq <= state_seq {
+                if f.seq <= last_seq {
                     continue;
                 }
                 if let Some(target) = target_time_ms
@@ -1145,6 +1235,7 @@ where
                     continue;
                 }
                 let _ = dyn_eng.call_json(&f.command, f.request_id, &f.args)?;
+                last_seq = f.seq;
                 state_wal_replayed += 1;
             }
         }
@@ -1174,6 +1265,7 @@ where
         )?;
         let _ = app_sql.install_snapshot_bytes(&plain)?;
 
+        let mut last_seq = sql_seq;
         let mut segs: Vec<&WalSegmentMeta> = snap
             .wal_segments
             .iter()
@@ -1193,7 +1285,7 @@ where
             let frames: Vec<SqlWalFrame> = serde_json::from_slice(&wplain)
                 .map_err(|e| format!("corrupt sql WAL `{}`: {e}", seg.key))?;
             for f in frames {
-                if f.seq <= sql_seq {
+                if f.seq <= last_seq {
                     continue;
                 }
                 if let Some(target) = target_time_ms
@@ -1202,6 +1294,7 @@ where
                     continue;
                 }
                 let _ = app_sql.apply_replication_frame(0, &f.frame)?;
+                last_seq = f.seq;
                 sql_wal_replayed += 1;
             }
         }
@@ -1315,11 +1408,22 @@ pub fn parse_pitr_timestamp_ms(raw: &str) -> Result<u64, String> {
     let day: u32 = dparts[2]
         .parse()
         .map_err(|_| format!("invalid day in `{raw}`"))?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return Err(format!("out-of-range date in `{raw}`")),
+    };
+    if day < 1 || day > max_day {
         return Err(format!("out-of-range date in `{raw}`"));
     }
 
     let (hms, frac_ms) = if let Some((l, r)) = time_part.split_once('.') {
+        if !r.is_ascii() {
+            return Err(format!("invalid fractional seconds in `{raw}`"));
+        }
         let padded = format!("{:0<3}", &r[..r.len().min(3)]);
         let ms: u64 = padded
             .parse()
@@ -1375,34 +1479,63 @@ fn dir_has_data(dir: &Path) -> bool {
 }
 
 fn replace_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent `{}`: {e}", parent.display()))?;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed creating parent `{}`: {e}", parent.display()))?;
+
+    // Stage on `dst`'s parent filesystem so the final swap is an atomic rename
+    // (avoiding destructive deletion of `dst` before verifying the copy succeeded).
+    let stage_guard = create_private_temp_dir(parent, "swap")?;
+    let staged = stage_guard.path().join("next");
+    if std::fs::rename(src, &staged).is_err() {
+        std::fs::create_dir_all(&staged)
+            .map_err(|e| format!("failed creating `{}`: {e}", staged.display()))?;
+        copy_dir_contents(src, &staged)?;
     }
-    if dst.exists() {
-        // Preserve nested `__bebox_system` if `dst` is also its parent!
-        for entry in std::fs::read_dir(dst)
-            .map_err(|e| format!("failed reading `{}`: {e}", dst.display()))?
-        {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let name = entry.file_name();
-            if name == "__bebox_system" {
-                continue;
-            }
-            let p = entry.path();
-            if p.is_dir() {
-                std::fs::remove_dir_all(&p)
-                    .map_err(|e| format!("failed clearing `{}`: {e}", p.display()))?;
-            } else {
-                std::fs::remove_file(&p)
-                    .map_err(|e| format!("failed removing `{}`: {e}", p.display()))?;
-            }
-        }
+
+    if !dst.exists() {
+        std::fs::rename(&staged, dst).map_err(|e| {
+            format!(
+                "failed moving `{}` -> `{}`: {e}",
+                staged.display(),
+                dst.display()
+            )
+        })?;
+        return Ok(());
+    }
+
+    // Preserve nested `__bebox_system` if `dst` is also its parent.
+    let nested_sys = dst.join("__bebox_system");
+    let staged_nested_sys = staged.join("__bebox_system");
+    let moved_nested = if nested_sys.exists() {
+        std::fs::rename(&nested_sys, &staged_nested_sys)
+            .map_err(|e| format!("failed preserving `{}`: {e}", nested_sys.display()))?;
+        true
     } else {
-        std::fs::create_dir_all(dst)
-            .map_err(|e| format!("failed creating `{}`: {e}", dst.display()))?;
+        false
+    };
+
+    let backup = stage_guard.path().join("old");
+    if let Err(e) = std::fs::rename(dst, &backup) {
+        if moved_nested {
+            let _ = std::fs::rename(&staged_nested_sys, &nested_sys);
+        }
+        return Err(format!("failed moving old `{}` aside: {e}", dst.display()));
     }
-    copy_dir_contents(src, dst)
+    if let Err(e) = std::fs::rename(&staged, dst) {
+        let _ = std::fs::rename(&backup, dst);
+        if moved_nested {
+            let _ = std::fs::rename(&staged_nested_sys, &nested_sys);
+        }
+        return Err(format!(
+            "failed swapping staged dir into `{}`: {e}",
+            dst.display()
+        ));
+    }
+    Ok(())
 }
 
 fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {

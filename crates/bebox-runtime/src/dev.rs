@@ -106,10 +106,11 @@ impl DevReloader {
         }
     }
 
-    /// Spawns a background live-reload task on the Tokio runtime. Returns a stop handle.
-    pub fn spawn(mut self, interval: Duration) -> Arc<AtomicBool> {
+    /// Spawns a background live-reload task running scans/compilation off the async worker threads.
+    pub fn spawn(self, interval: Duration) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let reloader = Arc::new(std::sync::Mutex::new(self));
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -118,7 +119,18 @@ impl DevReloader {
                 if stop_bg.load(Ordering::Acquire) {
                     break;
                 }
-                match self.check_once() {
+                let r = Arc::clone(&reloader);
+                let Ok((outcome, active_version)) = tokio::task::spawn_blocking(move || {
+                    let mut g = r.lock().unwrap_or_else(|e| e.into_inner());
+                    let out = g.check_once();
+                    let ver = g.engine.active_version();
+                    (out, ver)
+                })
+                .await
+                else {
+                    continue;
+                };
+                match outcome {
                     ReloadOutcome::Unchanged => {}
                     ReloadOutcome::Reloaded(receipt) => {
                         tracing::info!(
@@ -130,7 +142,7 @@ impl DevReloader {
                     ReloadOutcome::Error(err) => {
                         tracing::warn!(
                             error = %err,
-                            active_version = self.engine.active_version(),
+                            active_version,
                             "bebox dev reload failed; keeping previous healthy cartridge"
                         );
                     }

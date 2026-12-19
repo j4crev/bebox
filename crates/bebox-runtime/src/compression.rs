@@ -7,6 +7,8 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 
 /// Minimum uncompressed payload size (1 KiB) below which compression overhead outweighs savings.
 pub const MIN_COMPRESS_BYTES: usize = 1024;
+/// Maximum payload size (16 MiB) eligible for automatic in-process response compression.
+pub const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentEncoding {
@@ -51,8 +53,10 @@ pub fn negotiate_encoding(accept_encoding: Option<&str>) -> Option<ContentEncodi
             let p = param.trim();
             if let Some(val) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q="))
                 && let Ok(parsed) = val.trim().parse::<f32>()
+                && parsed.is_finite()
+                && (0.0..=1.0).contains(&parsed)
             {
-                q = parsed.clamp(0.0, 1.0);
+                q = parsed;
             }
         }
         match token.as_str() {
@@ -122,32 +126,29 @@ pub fn is_compressible_mime(content_type: Option<&str>) -> bool {
 
 /// Appends `token` to a comma-separated `Vary` header without creating duplicates.
 pub fn append_vary_header(headers: &mut HeaderMap, token: &str) {
-    let existing = headers
-        .get(header::VARY)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    match existing {
-        Some(val) => {
-            if val
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case(token) || part.trim() == "*")
-            {
-                return;
+    let mut parts: Vec<String> = Vec::new();
+    let mut already_present = false;
+    for hv in headers.get_all(header::VARY) {
+        let Ok(val) = hv.to_str() else {
+            continue;
+        };
+        for part in val.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-            let merged = if val.trim().is_empty() {
-                token.to_string()
-            } else {
-                format!("{}, {token}", val.trim())
-            };
-            if let Ok(hv) = HeaderValue::from_str(&merged) {
-                headers.insert(header::VARY, hv);
+            if trimmed.eq_ignore_ascii_case(token) || trimmed == "*" {
+                already_present = true;
             }
+            parts.push(trimmed.to_string());
         }
-        None => {
-            if let Ok(hv) = HeaderValue::from_str(token) {
-                headers.insert(header::VARY, hv);
-            }
-        }
+    }
+    if already_present {
+        return;
+    }
+    parts.push(token.to_string());
+    if let Ok(hv) = HeaderValue::from_str(&parts.join(", ")) {
+        headers.insert(header::VARY, hv);
     }
 }
 
@@ -191,6 +192,7 @@ pub fn maybe_compress_response(
         || status == StatusCode::PARTIAL_CONTENT
         || status == StatusCode::NOT_MODIFIED
         || body.len() < MIN_COMPRESS_BYTES
+        || body.len() > MAX_COMPRESS_BYTES
     {
         return body;
     }

@@ -766,7 +766,7 @@ impl BeboxEngine {
         // apply its streamed status, headers, and buffered bytes onto the returned `HandledResponse`.
         {
             let mut sink = stream_sink.lock().unwrap();
-            if sink.started && !sink.buffered.is_empty() || sink.started {
+            if sink.started {
                 if let Ok(st) = StatusCode::from_u16(sink.status) {
                     resp_parts.status = st;
                 }
@@ -823,6 +823,12 @@ impl BeboxEngine {
                             br.idempotency_bytes
                                 .fetch_sub(prev_bytes - new_bytes, Ordering::Relaxed);
                         }
+                    } else {
+                        tracing::warn!(
+                            branch = %br.id,
+                            delta,
+                            "branch idempotency entry skipped: overlay budget exceeded"
+                        );
                     }
                 } else {
                     let row = StoredHttpRow {
@@ -980,7 +986,7 @@ fn url_decode_component(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub(super) fn decode_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
+pub(crate) fn decode_query_pairs(query: Option<&str>) -> Vec<(String, String)> {
     let Some(q) = query.filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -1083,12 +1089,17 @@ pub(super) fn revoked_handled_response(
 
 pub(super) struct InflightIdemGuard {
     pub(super) engine: Arc<BeboxEngine>,
+    pub(super) branch: Option<Arc<BeboxBranch>>,
     pub(super) key: String,
 }
 
 impl Drop for InflightIdemGuard {
     fn drop(&mut self) {
-        self.engine.inflight_idem.lock().unwrap().remove(&self.key);
+        if let Some(ref br) = self.branch {
+            br.inflight_idem.lock().unwrap().remove(&self.key);
+        } else {
+            self.engine.inflight_idem.lock().unwrap().remove(&self.key);
+        }
     }
 }
 
@@ -1361,9 +1372,8 @@ impl BeboxEngine {
                 tracing::warn!(
                     queue = %entry.queue,
                     outbox_id = %entry.id,
-                    "skipping outbox entry for unknown [[job]] queue"
+                    "retaining outbox entry for unknown [[job]] queue (may be registered after deploy/rollback)"
                 );
-                drained_ids.push(entry.id.clone());
                 continue;
             };
             let payload_bytes = serde_json::to_vec(&entry.payload).map_err(|e| e.to_string())?;

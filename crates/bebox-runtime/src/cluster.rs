@@ -142,11 +142,13 @@ pub struct BeboxClusterNode {
     node_id: NodeId,
     forward_to_leader: bool,
     forward_hmac_key: Option<[u8; 32]>,
+    forward_replay: Mutex<HashMap<String, u64>>,
     peer_urls: HashMap<NodeId, String>,
     sys_consensus: Arc<ConsensusNode<SystemProgram>>,
     #[cfg(feature = "state")]
     app_cluster: Option<Arc<DynamicClusterNode>>,
     has_sql: bool,
+    apply_failed: Arc<AtomicBool>,
     last_applied: Arc<Mutex<Vec<DeployReceipt>>>,
     align_guard: AlignThreadGuard,
 }
@@ -191,6 +193,26 @@ impl BeboxClusterNode {
             ));
         }
         let forward_hmac_key = derive_forward_hmac_key(cfg);
+        for peer in &cfg.peers {
+            let trimmed = peer.url.trim().to_ascii_lowercase();
+            if let Some(rest) = trimmed.strip_prefix("http://") {
+                let host = rest
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .split(':')
+                    .next()
+                    .unwrap_or("");
+                let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+                if !is_loopback {
+                    tracing::warn!(
+                        peer_id = peer.id,
+                        peer_url = %peer.url,
+                        "non-loopback cluster peer URL uses plaintext http://; configure https:// to protect forwarded traffic"
+                    );
+                }
+            }
+        }
         let read_consistency = match cfg.read_consistency.as_str() {
             "local" => ReadConsistency::Local,
             _ => ReadConsistency::Linearizable,
@@ -241,6 +263,8 @@ impl BeboxClusterNode {
         // so `on_app_blob` applies Raft-committed Cartridges directly to the live `BeboxEngine`.
         let engine_slot: Arc<OnceLock<Weak<BeboxEngine>>> = Arc::new(OnceLock::new());
         let engine_slot_cb = Arc::clone(&engine_slot);
+        let apply_failed = Arc::new(AtomicBool::new(false));
+        let apply_failed_sys = Arc::clone(&apply_failed);
         let last_applied = Arc::new(Mutex::new(Vec::new()));
         let last_applied_cb = Arc::clone(&last_applied);
 
@@ -276,6 +300,7 @@ impl BeboxClusterNode {
             if BeboxEngine::is_sql_raft_blob(bytes) {
                 if let Some(ref st) = sys_sql_for_blob {
                     if let Err(e) = st.apply_replication_frame(raft_index, bytes) {
+                        apply_failed_sys.store(true, Ordering::Release);
                         tracing::error!(
                             raft_index,
                             error = %e,
@@ -288,6 +313,7 @@ impl BeboxClusterNode {
                 }
                 if let Some(eng) = engine_slot_cb.get().and_then(Weak::upgrade) {
                     if let Err(e) = eng.apply_sql_raft_frame(raft_index, bytes) {
+                        apply_failed_sys.store(true, Ordering::Release);
                         tracing::error!(
                             raft_index,
                             error = %e,
@@ -311,6 +337,7 @@ impl BeboxClusterNode {
                         last_applied_cb.lock().unwrap().push(receipt);
                     }
                     Err(e) => {
+                        apply_failed_sys.store(true, Ordering::Release);
                         tracing::error!(raft_index, error = %e, "failed to apply Raft AppBlob");
                     }
                 }
@@ -353,12 +380,14 @@ impl BeboxClusterNode {
                     Some(st) => {
                         let st_blob = Arc::clone(st);
                         let engine_slot_sql_blob = Arc::clone(&engine_slot);
+                        let apply_failed_app = Arc::clone(&apply_failed);
                         let blob_cb: dimedb_consensus::AppBlobHandler =
                             Arc::new(move |raft_index: u64, bytes: &[u8]| {
                                 if BeboxEngine::is_sql_raft_blob(bytes) {
                                     if let Err(e) =
                                         st_blob.apply_replication_frame(raft_index, bytes)
                                     {
+                                        apply_failed_app.store(true, Ordering::Release);
                                         tracing::error!(
                                             raft_index,
                                             error = %e,
@@ -519,11 +548,13 @@ impl BeboxClusterNode {
             node_id: cfg.node_id,
             forward_to_leader: cfg.forward_to_leader,
             forward_hmac_key,
+            forward_replay: Mutex::new(HashMap::new()),
             peer_urls,
             sys_consensus,
             #[cfg(feature = "state")]
             app_cluster,
             has_sql,
+            apply_failed,
             last_applied,
             align_guard: AlignThreadGuard {
                 stop: align_stop,
@@ -626,6 +657,89 @@ impl BeboxClusterNode {
             diff |= a ^ b;
         }
         (diff == 0).then_some(parsed_ip)
+    }
+
+    /// Signs a follower -> leader admin forward binding `(scope, method, path, query, client_ip,
+    /// ts_secs, nonce, body SHA-256)`. Returns `(ts, nonce, sig)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_admin_forward(
+        &self,
+        scope: &str,
+        method: &str,
+        path: &str,
+        query: &str,
+        client_ip: IpAddr,
+        body: &[u8],
+        ts_secs: u64,
+    ) -> Option<(String, String, String)> {
+        use ring::rand::SecureRandom;
+        let key = self.forward_hmac_key.as_ref()?;
+        let mut nonce_bytes = [0u8; 16];
+        ring::rand::SystemRandom::new()
+            .fill(&mut nonce_bytes)
+            .ok()?;
+        let nonce = hex_bytes(&nonce_bytes);
+        let ts_s = ts_secs.to_string();
+        let sig = compute_admin_forward_sig(
+            key, scope, method, path, query, client_ip, body, &ts_s, &nonce,
+        );
+        Some((ts_s, nonce, sig))
+    }
+
+    /// Verifies a follower -> leader admin forward signature bound to the request body
+    /// and rejects replayed nonces within the freshness window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_admin_forward(
+        &self,
+        scope: &str,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &http::HeaderMap,
+        body: &[u8],
+        now_secs: u64,
+    ) -> Option<IpAddr> {
+        let key = self.forward_hmac_key.as_ref()?;
+        let sig = headers.get("x-bebox-forwarded-sig")?.to_str().ok()?;
+        let ts_str = headers.get("x-bebox-forwarded-ts")?.to_str().ok()?;
+        let nonce = headers.get("x-bebox-forwarded-nonce")?.to_str().ok()?;
+        if nonce.len() < 16 || nonce.len() > 128 {
+            return None;
+        }
+        let ts: u64 = ts_str.parse().ok()?;
+        if now_secs.abs_diff(ts) > Self::FORWARD_SIG_MAX_SKEW_SECS {
+            return None;
+        }
+        let ip_str = headers.get("x-bebox-client-ip")?.to_str().ok()?;
+        let parsed_ip: IpAddr = ip_str.parse().ok()?;
+        let expected = compute_admin_forward_sig(
+            key, scope, method, path, query, parsed_ip, body, ts_str, nonce,
+        );
+        if sig.len() != expected.len() {
+            return None;
+        }
+        let mut diff = 0u8;
+        for (&a, &b) in sig.as_bytes().iter().zip(expected.as_bytes().iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return None;
+        }
+        // Reject nonce replays within the freshness window.
+        let mut replay = self
+            .forward_replay
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = now_secs.saturating_sub(Self::FORWARD_SIG_MAX_SKEW_SECS.saturating_mul(2));
+        replay.retain(|_, &mut seen_ts| seen_ts >= cutoff);
+        if replay.contains_key(nonce) {
+            return None;
+        }
+        if replay.len() >= 16_384 {
+            return None;
+        }
+        replay.insert(nonce.to_string(), now_secs);
+        Some(parsed_ip)
     }
 
     pub fn node_id(&self) -> NodeId {
@@ -804,6 +918,11 @@ impl BeboxClusterNode {
         false
     }
 
+    /// Returns `true` if any Raft `on_app_blob` apply callback failed on this node.
+    pub fn has_apply_failed(&self) -> bool {
+        self.apply_failed.load(Ordering::Acquire)
+    }
+
     /// Triggers a one-shot leadership transfer of `sys_consensus` onto `app_cluster`'s
     /// leader if this node currently holds `sys_consensus` leadership while another node
     /// leads `app_cluster`. Anchoring on the data-plane `app_cluster` avoids stepping down
@@ -892,6 +1011,53 @@ fn is_strict_loopback(addr: &str) -> bool {
     false
 }
 
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_admin_forward_sig(
+    key: &[u8; 32],
+    scope: &str,
+    method: &str,
+    path: &str,
+    query: &str,
+    client_ip: IpAddr,
+    body: &[u8],
+    ts_s: &str,
+    nonce: &str,
+) -> String {
+    let ip_s = client_ip.to_string();
+    let body_digest: [u8; 32] = Sha256::digest(body).into();
+    let mac = hmac_sha256(
+        key,
+        &[
+            scope.as_bytes(),
+            b"\n",
+            method.as_bytes(),
+            b"\n",
+            path.as_bytes(),
+            b"\n",
+            query.as_bytes(),
+            b"\n",
+            ip_s.as_bytes(),
+            b"\n",
+            ts_s.as_bytes(),
+            b"\n",
+            nonce.as_bytes(),
+            b"\n",
+            &body_digest,
+        ],
+    );
+    hex_bytes(&mac)
+}
+
 fn derive_forward_hmac_key(cfg: &ClusterConfig) -> Option<[u8; 32]> {
     let tok = cfg
         .auth_token
@@ -905,20 +1071,13 @@ fn derive_forward_hmac_key(cfg: &ClusterConfig) -> Option<[u8; 32]> {
 }
 
 fn hmac_sha256(key: &[u8; 32], chunks: &[&[u8]]) -> [u8; 32] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..32 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
+    let mac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut ctx = ring::hmac::Context::with_key(&mac_key);
     for c in chunks {
-        inner.update(c);
+        ctx.update(c);
     }
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
+    let tag = ctx.sign();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
 }

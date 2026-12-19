@@ -52,8 +52,14 @@ struct DepState {
     sql_dep_entries: HashSet<String>,
     /// Highest committed `dimedb` `seq` observed per `(table, key)` on the change feed.
     row_last_seq: HashMap<ReadKey, u64>,
+    /// Conservative floor for `row_last_seq` entries evicted on cap overflow.
+    #[cfg(feature = "state")]
+    row_min_history_seq: u64,
     /// Highest committed `dimedb` `seq` observed per `table` on the change feed.
     table_last_seq: HashMap<String, u64>,
+    /// Conservative floor for `table_last_seq` entries evicted on cap overflow.
+    #[cfg(feature = "state")]
+    table_min_history_seq: u64,
     /// Bounded recent committed `rodedb` `(seq, touched_raw_keys)` log used to reject
     /// stale HTTP cache writes from in-flight reads that started before a concurrent commit.
     sql_history: VecDeque<(u64, Vec<Vec<u8>>)>,
@@ -258,58 +264,61 @@ impl ReadSetCache {
         let arc_val = Arc::new(value);
         let idx = shard_index(&key);
 
-        // Update dependency reverse index first so concurrent invalidations never miss.
-        // If either change feed already observed a newer commit (`seq > read_seq` or
-        // `sql_seq > sql_read_seq`) on any read dependency while this request was
-        // in flight, skip caching the stale value!
-        {
-            let mut st = self.deps.lock().unwrap();
-            if read_seq > 0 && !deps.is_empty() {
-                let stale_row = deps
-                    .rows
-                    .iter()
-                    .any(|rk| st.row_last_seq.get(rk).copied().unwrap_or(0) > read_seq);
-                let stale_tbl = deps
-                    .table_scans
-                    .iter()
-                    .any(|t| st.table_last_seq.get(t).copied().unwrap_or(0) > read_seq);
-                if stale_row || stale_tbl {
-                    return;
-                }
+        // Lock order is strictly `self.deps` -> `self.shards[idx].entries` across all
+        // cache mutators (`put_entry_at_seqs`, `invalidate_*`, `clear`). Holding `self.deps`
+        // across the staleness check, dep update, eviction, and shard insert makes cache
+        // population linearizable with invalidations (and `get_entry` never touches `deps`).
+        let mut st = self.deps.lock().unwrap();
+        if read_seq > 0 && !deps.is_empty() {
+            #[cfg(feature = "state")]
+            let floor_stale = (!deps.rows.is_empty() && read_seq < st.row_min_history_seq)
+                || (!deps.table_scans.is_empty() && read_seq < st.table_min_history_seq);
+            #[cfg(not(feature = "state"))]
+            let floor_stale = false;
+            let stale_row = deps
+                .rows
+                .iter()
+                .any(|rk| st.row_last_seq.get(rk).copied().unwrap_or(0) > read_seq);
+            let stale_tbl = deps
+                .table_scans
+                .iter()
+                .any(|t| st.table_last_seq.get(t).copied().unwrap_or(0) > read_seq);
+            if floor_stale || stale_row || stale_tbl {
+                return;
             }
-            let has_sql_deps = !deps.sql_keys.is_empty() || !deps.sql_ranges.is_empty();
-            if sql_read_seq > 0 && has_sql_deps {
-                if sql_read_seq < st.sql_min_history_seq {
-                    return;
-                }
-                let stale_sql = st.sql_history.iter().any(|(cseq, touched)| {
-                    *cseq > sql_read_seq && deps.intersects_sql_keys(touched)
-                });
-                if stale_sql {
-                    return;
-                }
+        }
+        let has_sql_deps = !deps.sql_keys.is_empty() || !deps.sql_ranges.is_empty();
+        if sql_read_seq > 0 && has_sql_deps {
+            if sql_read_seq < st.sql_min_history_seq {
+                return;
             }
-            Self::remove_deps_locked(&mut st, &key);
-            if !deps.is_empty() {
-                for row in &deps.rows {
-                    st.row_deps
-                        .entry(row.clone())
-                        .or_default()
-                        .insert(key.clone());
-                }
-                for tbl in &deps.table_scans {
-                    st.scan_deps
-                        .entry(tbl.clone())
-                        .or_default()
-                        .insert(key.clone());
-                }
-                if has_sql_deps {
-                    st.sql_dep_entries.insert(key.clone());
-                }
-                st.entry_deps
-                    .insert(key.clone(), (read_seq, sql_read_seq, deps));
+            let stale_sql = st
+                .sql_history
+                .iter()
+                .any(|(cseq, touched)| *cseq > sql_read_seq && deps.intersects_sql_keys(touched));
+            if stale_sql {
+                return;
             }
-            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
+        }
+        Self::remove_deps_locked(&mut st, &key);
+        if !deps.is_empty() {
+            for row in &deps.rows {
+                st.row_deps
+                    .entry(row.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            for tbl in &deps.table_scans {
+                st.scan_deps
+                    .entry(tbl.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            if has_sql_deps {
+                st.sql_dep_entries.insert(key.clone());
+            }
+            st.entry_deps
+                .insert(key.clone(), (read_seq, sql_read_seq, deps));
         }
 
         let mut shard = self.shards[idx].entries.write().unwrap();
@@ -318,15 +327,10 @@ impl ReadSetCache {
             && let Some(evict_key) = shard.keys().next().cloned()
         {
             shard.remove(&evict_key);
-            drop(shard);
             self.entry_count.fetch_sub(1, Ordering::Release);
-            {
-                let mut st = self.deps.lock().unwrap();
-                Self::remove_deps_locked(&mut st, &evict_key);
-                self.dep_count.store(st.entry_deps.len(), Ordering::Release);
-            }
-            shard = self.shards[idx].entries.write().unwrap();
+            Self::remove_deps_locked(&mut st, &evict_key);
         }
+        self.dep_count.store(st.entry_deps.len(), Ordering::Release);
         let prev = shard.insert(key, arc_val);
         if prev.is_none() {
             self.entry_count.fetch_add(1, Ordering::Release);
@@ -337,58 +341,59 @@ impl ReadSetCache {
     /// table mutated in `event` whose `read_seq < event.seq`.
     #[cfg(feature = "state")]
     pub fn invalidate_change(&self, event: &DynamicChangeEvent) -> usize {
-        let doomed: Vec<String> = {
-            let mut st = self.deps.lock().unwrap();
-            let mut candidates: HashSet<String> = HashSet::new();
-            for ch in &event.changes {
-                let rk = ReadKey::new(&ch.table, &ch.key);
-                if st.row_last_seq.len() >= MAX_SEQ_HISTORY && !st.row_last_seq.contains_key(&rk) {
-                    st.row_last_seq.clear();
-                }
-                st.row_last_seq
-                    .entry(rk.clone())
-                    .and_modify(|s| *s = (*s).max(event.seq))
-                    .or_insert(event.seq);
-                if st.table_last_seq.len() >= MAX_SEQ_HISTORY
-                    && !st.table_last_seq.contains_key(&ch.table)
-                {
-                    st.table_last_seq.clear();
-                }
-                st.table_last_seq
-                    .entry(ch.table.clone())
-                    .and_modify(|s| *s = (*s).max(event.seq))
-                    .or_insert(event.seq);
+        let mut st = self.deps.lock().unwrap();
+        let mut candidates: HashSet<String> = HashSet::new();
+        for ch in &event.changes {
+            let rk = ReadKey::new(&ch.table, &ch.key);
+            if st.row_last_seq.len() >= MAX_SEQ_HISTORY && !st.row_last_seq.contains_key(&rk) {
+                let floor = st.row_last_seq.values().copied().max().unwrap_or(0);
+                st.row_min_history_seq = st.row_min_history_seq.max(floor);
+                st.row_last_seq.clear();
+            }
+            st.row_last_seq
+                .entry(rk.clone())
+                .and_modify(|s| *s = (*s).max(event.seq))
+                .or_insert(event.seq);
+            if st.table_last_seq.len() >= MAX_SEQ_HISTORY
+                && !st.table_last_seq.contains_key(&ch.table)
+            {
+                let floor = st.table_last_seq.values().copied().max().unwrap_or(0);
+                st.table_min_history_seq = st.table_min_history_seq.max(floor);
+                st.table_last_seq.clear();
+            }
+            st.table_last_seq
+                .entry(ch.table.clone())
+                .and_modify(|s| *s = (*s).max(event.seq))
+                .or_insert(event.seq);
 
-                if !st.entry_deps.is_empty() {
-                    if let Some(keys) = st.row_deps.get(&rk) {
-                        candidates.extend(keys.iter().cloned());
-                    }
-                    if let Some(keys) = st.scan_deps.get(&ch.table) {
-                        candidates.extend(keys.iter().cloned());
-                    }
+            if !st.entry_deps.is_empty() {
+                if let Some(keys) = st.row_deps.get(&rk) {
+                    candidates.extend(keys.iter().cloned());
+                }
+                if let Some(keys) = st.scan_deps.get(&ch.table) {
+                    candidates.extend(keys.iter().cloned());
                 }
             }
-            if candidates.is_empty() {
-                return 0;
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut doomed = Vec::new();
+        for k in candidates {
+            let is_older = st
+                .entry_deps
+                .get(&k)
+                .map(|(rseq, _, _)| *rseq == 0 || *rseq < event.seq)
+                .unwrap_or(true);
+            if is_older {
+                Self::remove_deps_locked(&mut st, &k);
+                doomed.push(k);
             }
-            let mut evicted = Vec::new();
-            for k in candidates {
-                let is_older = st
-                    .entry_deps
-                    .get(&k)
-                    .map(|(rseq, _, _)| *rseq == 0 || *rseq < event.seq)
-                    .unwrap_or(true);
-                if is_older {
-                    Self::remove_deps_locked(&mut st, &k);
-                    evicted.push(k);
-                }
-            }
-            if evicted.is_empty() {
-                return 0;
-            }
-            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
-            evicted
-        };
+        }
+        if doomed.is_empty() {
+            return 0;
+        }
+        self.dep_count.store(st.entry_deps.len(), Ordering::Release);
 
         let mut removed = 0usize;
         for key in &doomed {
@@ -426,37 +431,34 @@ impl ReadSetCache {
         if seq == 0 && self.dep_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
-        let doomed: Vec<String> = {
-            let mut st = self.deps.lock().unwrap();
-            if seq > 0 {
-                st.sql_history.push_back((seq, touched_raw_keys.to_vec()));
-                while st.sql_history.len() > MAX_SQL_HISTORY {
-                    if let Some((evicted_seq, _)) = st.sql_history.pop_front() {
-                        st.sql_min_history_seq = st.sql_min_history_seq.max(evicted_seq);
-                    }
+        let mut st = self.deps.lock().unwrap();
+        if seq > 0 {
+            st.sql_history.push_back((seq, touched_raw_keys.to_vec()));
+            while st.sql_history.len() > MAX_SQL_HISTORY {
+                if let Some((evicted_seq, _)) = st.sql_history.pop_front() {
+                    st.sql_min_history_seq = st.sql_min_history_seq.max(evicted_seq);
                 }
             }
-            if st.sql_dep_entries.is_empty() {
-                return 0;
+        }
+        if st.sql_dep_entries.is_empty() {
+            return 0;
+        }
+        let mut doomed = Vec::new();
+        for cache_key in &st.sql_dep_entries {
+            if let Some((_, sql_rseq, rs)) = st.entry_deps.get(cache_key)
+                && (seq == 0 || *sql_rseq == 0 || *sql_rseq < seq)
+                && rs.intersects_sql_keys(touched_raw_keys)
+            {
+                doomed.push(cache_key.clone());
             }
-            let mut evicted = Vec::new();
-            for cache_key in &st.sql_dep_entries {
-                if let Some((_, sql_rseq, rs)) = st.entry_deps.get(cache_key)
-                    && (seq == 0 || *sql_rseq == 0 || *sql_rseq < seq)
-                    && rs.intersects_sql_keys(touched_raw_keys)
-                {
-                    evicted.push(cache_key.clone());
-                }
-            }
-            if evicted.is_empty() {
-                return 0;
-            }
-            for k in &evicted {
-                Self::remove_deps_locked(&mut st, k);
-            }
-            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
-            evicted
-        };
+        }
+        if doomed.is_empty() {
+            return 0;
+        }
+        for k in &doomed {
+            Self::remove_deps_locked(&mut st, k);
+        }
+        self.dep_count.store(st.entry_deps.len(), Ordering::Release);
 
         let mut removed = 0usize;
         for key in &doomed {
@@ -485,28 +487,25 @@ impl ReadSetCache {
         if self.dep_count.load(Ordering::Acquire) == 0 {
             return 0;
         }
-        let doomed: Vec<String> = {
-            let mut st = self.deps.lock().unwrap();
-            if st.entry_deps.is_empty() {
-                return 0;
-            }
-            let rk = ReadKey::new(table, key);
-            let mut set: HashSet<String> = HashSet::new();
-            if let Some(keys) = st.row_deps.get(&rk) {
-                set.extend(keys.iter().cloned());
-            }
-            if let Some(keys) = st.scan_deps.get(table) {
-                set.extend(keys.iter().cloned());
-            }
-            if set.is_empty() {
-                return 0;
-            }
-            for k in &set {
-                Self::remove_deps_locked(&mut st, k);
-            }
-            self.dep_count.store(st.entry_deps.len(), Ordering::Release);
-            set.into_iter().collect()
-        };
+        let mut st = self.deps.lock().unwrap();
+        if st.entry_deps.is_empty() {
+            return 0;
+        }
+        let rk = ReadKey::new(table, key);
+        let mut doomed: HashSet<String> = HashSet::new();
+        if let Some(keys) = st.row_deps.get(&rk) {
+            doomed.extend(keys.iter().cloned());
+        }
+        if let Some(keys) = st.scan_deps.get(table) {
+            doomed.extend(keys.iter().cloned());
+        }
+        if doomed.is_empty() {
+            return 0;
+        }
+        for k in &doomed {
+            Self::remove_deps_locked(&mut st, k);
+        }
+        self.dep_count.store(st.entry_deps.len(), Ordering::Release);
 
         let mut removed = 0usize;
         for k in &doomed {
@@ -554,11 +553,9 @@ impl ReadSetCache {
     /// Flushes all cached HTTP responses and dependency state (invoked after Raft
     /// `InstallSnapshot` or change-feed lag recovery so stale entries cannot linger).
     pub fn clear(&self) {
-        {
-            let mut st = self.deps.lock().unwrap();
-            *st = DepState::default();
-            self.dep_count.store(0, Ordering::Release);
-        }
+        let mut st = self.deps.lock().unwrap();
+        *st = DepState::default();
+        self.dep_count.store(0, Ordering::Release);
         let mut cleared = 0usize;
         for shard in self.shards.iter() {
             let mut g = shard.entries.write().unwrap();

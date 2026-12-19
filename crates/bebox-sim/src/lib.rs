@@ -50,7 +50,17 @@ impl SimClock {
     }
 
     pub fn advance_ms(&self, delta: u64) -> u64 {
-        self.now_ms.fetch_add(delta, Ordering::SeqCst) + delta
+        let mut cur = self.now_ms.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(delta);
+            match self
+                .now_ms
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 

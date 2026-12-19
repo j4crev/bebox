@@ -160,6 +160,33 @@ fn append_terminal_workflow_prunes(
     }
 }
 
+fn first_composite_segment(key: &str) -> Option<&str> {
+    let (len_str, rest) = key.split_once(':')?;
+    let len: usize = len_str.parse().ok()?;
+    rest.get(..len)
+}
+
+fn is_active_workflow_journal_key(key: &str, workflows: &Table<String, WorkflowRow>) -> bool {
+    let Some(scope) = first_composite_segment(key) else {
+        return false;
+    };
+    let Some(wf_id) = scope.strip_prefix("wf:") else {
+        return false;
+    };
+    workflows
+        .get(&wf_id.to_string())
+        .is_some_and(|w| !is_terminal_workflow(w.status))
+}
+
+fn is_active_workflow_version_key(key: &str, workflows: &Table<String, WorkflowRow>) -> bool {
+    let wf_id = first_composite_segment(key)
+        .and_then(|s| s.strip_prefix("wf:"))
+        .or_else(|| key.strip_prefix("wf:"));
+    wf_id
+        .and_then(|id| workflows.get(&id.to_string()))
+        .is_some_and(|w| !is_terminal_workflow(w.status))
+}
+
 /// Default `dimedb` retry window for `SystemDb` (5 minutes).
 ///
 /// `SystemDb` stamps every internal command with a fresh UUIDv7-layout timestamped
@@ -777,7 +804,10 @@ impl Program for SystemProgram {
                 let mut writes = vec![meta_write];
                 if !state.journal.contains_key(key)
                     && state.journal.len() >= MAX_SYSTEM_ROWS
-                    && let Some((evict_k, _)) = state.journal.iter().next()
+                    && let Some((evict_k, _)) = state
+                        .journal
+                        .iter()
+                        .find(|(k, _)| !is_active_workflow_journal_key(k, &state.workflows))
                 {
                     writes.push(SystemWrite::Journal(Row::Delete(evict_k.clone())));
                 }
@@ -810,7 +840,10 @@ impl Program for SystemProgram {
                 }
                 let mut writes = vec![meta_write];
                 if state.workflow_versions.len() >= MAX_SYSTEM_ROWS
-                    && let Some((evict_k, _)) = state.workflow_versions.iter().next()
+                    && let Some((evict_k, _)) = state
+                        .workflow_versions
+                        .iter()
+                        .find(|(k, _)| !is_active_workflow_version_key(k, &state.workflows))
                 {
                     writes.push(SystemWrite::WorkflowVersions(Row::Delete(evict_k.clone())));
                 }
@@ -846,13 +879,18 @@ impl Program for SystemProgram {
                 }
                 Verdict::Accept(writes, SystemReply::Ok)
             }
-            SystemCommand::ActivateCartridge { version } => Verdict::Accept(
-                vec![
-                    meta_write,
-                    SystemWrite::ActiveCartridge(Row::Put((), *version)),
-                ],
-                SystemReply::Ok,
-            ),
+            SystemCommand::ActivateCartridge { version } => {
+                if !state.cartridges.contains_key(version) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
+                Verdict::Accept(
+                    vec![
+                        meta_write,
+                        SystemWrite::ActiveCartridge(Row::Put((), *version)),
+                    ],
+                    SystemReply::Bool(true),
+                )
+            }
             SystemCommand::EnqueueJob { row } => {
                 if let Some(ref dk) = row.dedupe_key {
                     let dkey = encode_composite_key(&[&row.queue, dk]);
@@ -933,7 +971,10 @@ impl Program for SystemProgram {
                 let Some(existing) = state.jobs.get(id) else {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 };
-                if existing.status == JobStatus::Cancelled {
+                if matches!(
+                    existing.status,
+                    JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
+                ) {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 }
                 let mut updated = existing.clone();
@@ -950,7 +991,10 @@ impl Program for SystemProgram {
                 let Some(existing) = state.jobs.get(id) else {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 };
-                if existing.status == JobStatus::Cancelled {
+                if matches!(
+                    existing.status,
+                    JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
+                ) {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 }
                 let mut updated = existing.clone();
@@ -1037,10 +1081,13 @@ impl Program for SystemProgram {
                         SystemReply::Bool(true),
                     )
                 } else {
+                    let monotonic_next = prev
+                        .map(|p| p.next_run_ms.max(*next_run_ms))
+                        .unwrap_or(*next_run_ms);
                     let row = CronStateRow {
                         name: name.clone(),
                         last_fired_ms: prev.map(|p| p.last_fired_ms).unwrap_or(0),
-                        next_run_ms: *next_run_ms,
+                        next_run_ms: monotonic_next,
                         runs: prev.map(|p| p.runs).unwrap_or(0),
                         last_error: error
                             .clone()
@@ -1183,7 +1230,10 @@ impl Program for SystemProgram {
                 let Some(existing) = state.workflows.get(id) else {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 };
-                if existing.status == WorkflowStatus::Cancelled {
+                if matches!(
+                    existing.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+                ) {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 }
                 let mut updated = existing.clone();
@@ -1204,7 +1254,10 @@ impl Program for SystemProgram {
                 let Some(existing) = state.workflows.get(id) else {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 };
-                if existing.status == WorkflowStatus::Cancelled {
+                if matches!(
+                    existing.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+                ) {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
                 }
                 let mut updated = existing.clone();
@@ -1240,14 +1293,21 @@ impl Program for SystemProgram {
                 payload,
                 now_ms,
             } => {
+                let Some(existing) = state.workflows.get(id) else {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                };
+                if matches!(
+                    existing.status,
+                    WorkflowStatus::Completed | WorkflowStatus::Failed | WorkflowStatus::Cancelled
+                ) {
+                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+                }
                 let ev_key = encode_composite_key(&[id, event]);
                 let mut writes = vec![
                     meta_write,
                     SystemWrite::WorkflowEvents(Row::Put(ev_key, payload.clone())),
                 ];
-                let mut woke = false;
-                if let Some(existing) = state.workflows.get(id)
-                    && existing.status == WorkflowStatus::WaitingEvent
+                if existing.status == WorkflowStatus::WaitingEvent
                     && existing.waiting_event.as_deref() == Some(event.as_str())
                 {
                     let mut updated = existing.clone();
@@ -1257,12 +1317,8 @@ impl Program for SystemProgram {
                     updated.lease_until_ms = 0;
                     updated.updated_at_ms = *now_ms;
                     writes.push(SystemWrite::Workflows(Row::Put(id.clone(), updated)));
-                    woke = true;
                 }
-                Verdict::Accept(
-                    writes,
-                    SystemReply::Bool(woke || state.workflows.contains_key(id)),
-                )
+                Verdict::Accept(writes, SystemReply::Bool(true))
             }
             SystemCommand::TakeWorkflowEvent { id, event } => {
                 let ev_key = encode_composite_key(&[id, event]);
@@ -1393,6 +1449,8 @@ pub struct SystemDb {
     next_op_id: AtomicU64,
     /// Authoritative fast-path flag for `SystemBackend::Local` when zero keys are revoked.
     local_has_revocations: AtomicBool,
+    /// Serializes `revoke_key`/`unrevoke_key` fast-path updates so `unrevoke_key` cannot mask a concurrent revoke.
+    revocation_lock: Mutex<()>,
     wal_capture: AtomicBool,
     wal_clock: OnceLock<Arc<dyn Fn() -> u64 + Send + Sync>>,
     wal_buffer: Mutex<Vec<SystemWalFrame>>,
@@ -1444,6 +1502,7 @@ impl SystemDb {
             node_id: 0,
             next_op_id: AtomicU64::new(recovered_seq.saturating_add(1)),
             local_has_revocations: AtomicBool::new(has_revoked),
+            revocation_lock: Mutex::new(()),
             wal_capture: AtomicBool::new(false),
             wal_clock: OnceLock::new(),
             wal_buffer: Mutex::new(Vec::new()),
@@ -1462,6 +1521,7 @@ impl SystemDb {
             node_id,
             next_op_id: AtomicU64::new(recovered_seq.saturating_add(1)),
             local_has_revocations: AtomicBool::new(true),
+            revocation_lock: Mutex::new(()),
             wal_capture: AtomicBool::new(false),
             wal_clock: OnceLock::new(),
             wal_buffer: Mutex::new(Vec::new()),
@@ -1504,11 +1564,18 @@ impl SystemDb {
                 if let Some(cmd_bytes) = encoded_cmd {
                     let meta_seq = self.published_meta_seq();
                     let time_ms = self.wal_clock.get().map(|f| f()).unwrap_or(0);
-                    self.wal_buffer.lock().unwrap().push(SystemWalFrame {
+                    let mut buf = self.wal_buffer.lock().unwrap();
+                    let frame = SystemWalFrame {
                         seq: meta_seq,
                         time_ms,
                         cmd_bytes,
-                    });
+                    };
+                    if buf.last().is_some_and(|last| last.seq > meta_seq) {
+                        let pos = buf.partition_point(|f| f.seq <= meta_seq);
+                        buf.insert(pos, frame);
+                    } else {
+                        buf.push(frame);
+                    }
                 }
                 Ok(reply)
             }
@@ -1732,6 +1799,10 @@ impl SystemDb {
         at_ms: u64,
         reason: impl Into<String>,
     ) -> Result<(), String> {
+        let _rev_guard = self
+            .revocation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.local_has_revocations.store(true, Ordering::Release);
         self.call_cmd(SystemCommand::RevokeKey {
             key: key.to_string(),
@@ -1744,6 +1815,10 @@ impl SystemDb {
 
     /// Re-enables a previously revoked API key or token identifier.
     pub fn unrevoke_key(&self, key: &str) -> Result<(), String> {
+        let _rev_guard = self
+            .revocation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.call_cmd(SystemCommand::UnrevokeKey {
             key: key.to_string(),
         })?;
@@ -1819,8 +1894,13 @@ impl SystemDb {
 
     /// Durably records the active Cartridge version.
     pub fn set_active_cartridge(&self, version: u64) -> Result<(), String> {
-        self.call_cmd(SystemCommand::ActivateCartridge { version })?;
-        Ok(())
+        match self.call_cmd(SystemCommand::ActivateCartridge { version })? {
+            SystemReply::Bool(true) | SystemReply::Ok => Ok(()),
+            SystemReply::Bool(false) => Err(format!(
+                "cartridge version {version} is not stored in SystemDb"
+            )),
+            other => Err(format!("unexpected activate_cartridge reply: {other:?}")),
+        }
     }
 
     /// Wait-free read of all persisted Cartridge versions and the last active version.

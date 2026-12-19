@@ -75,7 +75,7 @@ class BeboxSdkTest(unittest.TestCase):
             if op == "sql.tx.commit":
                 commit_attempts += 1
                 if commit_attempts == 1:
-                    raise bebox.BeboxHostError("SSI serialization conflict")
+                    raise bebox.BeboxHostError("[SSI_CONFLICT] SSI serialization conflict")
                 return {"committed": True, "seq": 3}
             if op == "sql.tx.rollback":
                 return True

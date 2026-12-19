@@ -324,6 +324,7 @@ impl SimCluster {
                     RaftPayload::MultiCommit { batch, app_blob } => {
                         // Single-Cluster Mode: apply BOTH `[state]` (`dimedb`) commands AND `[sql]`
                         // (`rodedb`) `ReplicationFrame` atomically at the same Raft log index!
+                        let mut state_committed = true;
                         if let Some(ref state) = node.box_node.engine.state
                             && !batch.payload.is_empty()
                         {
@@ -340,9 +341,13 @@ impl SimCluster {
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(entry.index as u128);
                             let args = v.get("args").unwrap_or(&Value::Null);
-                            state.call_json(name, req_id, args)?;
+                            let outcome = state.call_json(name, req_id, args)?;
+                            state_committed = outcome
+                                .get("outcome")
+                                .and_then(Value::as_str)
+                                .is_none_or(|o| o == "done");
                         }
-                        if !app_blob.is_empty() {
+                        if state_committed && !app_blob.is_empty() {
                             if BeboxEngine::is_sql_raft_blob(&app_blob) {
                                 node.box_node
                                     .engine

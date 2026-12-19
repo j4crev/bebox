@@ -104,6 +104,14 @@ impl HandlerResponse {
         }
     }
 
+    pub fn bytes_with_content_type(
+        status: u16,
+        content_type: impl Into<String>,
+        body: &[u8],
+    ) -> Self {
+        Self::bytes(status, body).header("content-type", content_type)
+    }
+
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
         self
@@ -260,16 +268,38 @@ impl BeboxContext {
         path: &str,
         body: Option<&Value>,
     ) -> Result<OutboundResponse, String> {
-        let v = host_call(
-            "fetch",
-            &json!({
-                "service": service,
-                "method": method,
-                "path": path,
-                "headers": {},
-                "body": body,
-            }),
-        )?;
+        self.fetch_with_options(service, method, path, &BTreeMap::new(), body, None, None)
+    }
+
+    /// Calls a declared `[outbound.<service>]` endpoint with optional custom headers
+    /// and JSON, raw text, or base64 binary request body.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_with_options(
+        &self,
+        service: &str,
+        method: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&Value>,
+        body_text: Option<&str>,
+        body_base64: Option<&str>,
+    ) -> Result<OutboundResponse, String> {
+        let mut req = json!({
+            "service": service,
+            "method": method,
+            "path": path,
+            "headers": headers,
+            "body": body,
+        });
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(t) = body_text {
+                obj.insert("body_text".to_string(), Value::String(t.to_string()));
+            }
+            if let Some(b64) = body_base64 {
+                obj.insert("body_base64".to_string(), Value::String(b64.to_string()));
+            }
+        }
+        let v = host_call("fetch", &req)?;
         serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
@@ -409,7 +439,7 @@ impl SqlClient<'_> {
                     Ok(_) => return Ok(out),
                     Err(e) => {
                         let _ = host_call("sql.tx.rollback", &json!({ "tx_id": tx_id }));
-                        if e.to_ascii_lowercase().contains("conflict") && attempt < 7 {
+                        if e.contains("[SSI_CONFLICT]") && attempt < 7 {
                             continue;
                         }
                         return Err(e);
@@ -417,7 +447,7 @@ impl SqlClient<'_> {
                 },
                 Err(e) => {
                     let _ = host_call("sql.tx.rollback", &json!({ "tx_id": tx_id }));
-                    if e.to_ascii_lowercase().contains("conflict") && attempt < 7 {
+                    if e.contains("[SSI_CONFLICT]") && attempt < 7 {
                         continue;
                     }
                     return Err(e);
@@ -686,6 +716,24 @@ impl WsClient<'_> {
                 "room": room,
                 "data": data,
                 "is_binary": false,
+                "exclude_self": exclude_self,
+            }),
+        )?;
+        Ok(v.as_u64().unwrap_or(0) as usize)
+    }
+
+    pub fn broadcast_bytes(
+        &self,
+        room: &str,
+        bytes: &[u8],
+        exclude_self: bool,
+    ) -> Result<usize, String> {
+        let v = host_call(
+            "ws.broadcast",
+            &json!({
+                "room": room,
+                "data": encode_base64(bytes),
+                "is_binary": true,
                 "exclude_self": exclude_self,
             }),
         )?;
