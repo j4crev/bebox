@@ -41,7 +41,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
   - **Location:** `crates/bebox-core/src/system_db.rs`
   - **Issue:** `CompleteJob`/`FailJob` and `CompleteWorkflow`/`FailWorkflow` only guarded against `Cancelled`, not already-terminal `Done`/`Dead`/`Completed`/`Failed`. `SignalWorkflow` unconditionally wrote `workflow_events` even for unknown/completed workflows.
   - **Fix:** Guarded `CompleteJob`/`FailJob` against `Done | Dead | Cancelled` and `CompleteWorkflow`/`FailWorkflow` against `Completed | Failed | Cancelled`; rejected `SignalWorkflow` for unknown or terminal workflows while keeping non-terminal pre-buffering intact.
-  - *Follow-up (kept separate):* adding `expected_attempts` / lease-generation fencing token (requires a `#[dimedb(tag = ...)]` wire-format bump/versioned command).
+  - *Note:* added backwards-compatible `CompleteJobFenced` (`tag = 26`) / `FailJobFenced` (`tag = 27`) with `expected_attempts: u32` in `crates/bebox-core/src/system_db.rs` and wired `scheduler.rs` to pass `job.attempts` (leaving legacy `tag = 11`/`12` untouched for WAL compatibility).
 
 - [x] **Non-`sql` feature build is broken (`stub::AppSql` signature mismatches)**
   - **Location:** `crates/bebox-runtime/src/sql_bridge.rs`
@@ -254,7 +254,8 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Deduplicate `encode_base64`, `decode_base64` and `hmac_sha256`**
   - **Location:** `crates/bebox/src/main.rs`, `crates/bebox-runtime/src/server.rs`, `cluster.rs`, `branch.rs`
   - **Fix:** Reused `bebox_abi::encode_base64` in `main.rs` and `server.rs`, re-exported `bebox_abi::decode_base64` in `branch.rs`, and replaced manual `hmac_sha256` in `cluster.rs` with `ring::hmac`.
-  - *Follow-up (kept separate):* switching `DirArchive` from JSON byte arrays to binary framing, deduplicating CLI admin HTTP helpers and `[[stream]]`/`[[ws]]` config resolution, and splitting `server.rs` (3,200+ lines) into submodules. *(Done: deduplicated `days_from_civil` into `backup.rs` and reused it in `acme.rs`.)*
+  - *Note:* `DirArchive` now writes compact little-endian binary framing (`BBXDIR01`) with backwards-compatible legacy JSON decoding (`backup.rs`), and `server.rs` (3,311 lines) has been split into `server/{mod,companion,admin,streams,ws}.rs`.
+  - *Follow-up (kept separate):* deduplicating CLI admin HTTP helpers and `[[stream]]`/`[[ws]]` config resolution.
 
 - [x] **Small UX/correctness polish**
   - Rejected empty `state_table = ""` / `sql_table = ""` and required `path.starts_with('/')` on `[[stream]]` (`config/mod.rs`).

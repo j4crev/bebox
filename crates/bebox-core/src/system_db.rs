@@ -117,6 +117,88 @@ fn append_terminal_job_prunes(
     }
 }
 
+fn apply_complete_job(
+    state: &SystemState,
+    id: &str,
+    now_ms: u64,
+    expected_attempts: Option<u32>,
+    result: &[u8],
+    meta_write: SystemWrite,
+) -> Verdict<SystemWrite, SystemReply> {
+    let Some(existing) = state.jobs.get(&id.to_string()) else {
+        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+    };
+    if matches!(
+        existing.status,
+        JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
+    ) {
+        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+    }
+    if let Some(exp) = expected_attempts
+        && existing.attempts != exp
+    {
+        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+    }
+    let mut updated = existing.clone();
+    updated.status = JobStatus::Done;
+    updated.lease_until_ms = 0;
+    updated.last_error = None;
+    updated.result = Some(result.to_vec());
+    updated.updated_at_ms = now_ms;
+    let mut writes = vec![
+        meta_write,
+        SystemWrite::Jobs(Row::Put(id.to_string(), updated)),
+    ];
+    append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
+    Verdict::Accept(writes, SystemReply::Bool(true))
+}
+
+fn apply_fail_job(
+    state: &SystemState,
+    id: &str,
+    now_ms: u64,
+    expected_attempts: Option<u32>,
+    error: &str,
+    meta_write: SystemWrite,
+) -> Verdict<SystemWrite, SystemReply> {
+    let Some(existing) = state.jobs.get(&id.to_string()) else {
+        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+    };
+    if matches!(
+        existing.status,
+        JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
+    ) {
+        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+    }
+    if let Some(exp) = expected_attempts
+        && existing.attempts != exp
+    {
+        return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
+    }
+    let mut updated = existing.clone();
+    updated.lease_until_ms = 0;
+    updated.last_error = Some(error.to_string());
+    updated.updated_at_ms = now_ms;
+    let became_dead = if updated.attempts <= updated.max_retries {
+        let delay =
+            compute_backoff_ms(updated.backoff_ms, updated.max_backoff_ms, updated.attempts);
+        updated.status = JobStatus::Pending;
+        updated.run_at_ms = now_ms.saturating_add(delay);
+        false
+    } else {
+        updated.status = JobStatus::Dead;
+        true
+    };
+    let mut writes = vec![
+        meta_write,
+        SystemWrite::Jobs(Row::Put(id.to_string(), updated)),
+    ];
+    if became_dead {
+        append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
+    }
+    Verdict::Accept(writes, SystemReply::Bool(true))
+}
+
 /// Computes `SystemWrite` deletes to keep terminal workflows bounded at `max_keep`,
 /// cleaning up any orphaned `workflow_events` or workflow `journal` keys.
 fn append_terminal_workflow_prunes(
@@ -671,6 +753,22 @@ pub enum SystemCommand {
     /// Atomically replaces all `SystemState` tables from a verified backup snapshot.
     #[dimedb(tag = 25)]
     RestoreSnapshot { snap: Box<SystemSnapshot> },
+    /// Attempt-fenced job completion (rejects stale workers whose lease was reclaimed).
+    #[dimedb(tag = 26)]
+    CompleteJobFenced {
+        id: String,
+        now_ms: u64,
+        expected_attempts: u32,
+        result: Vec<u8>,
+    },
+    /// Attempt-fenced job failure (rejects stale workers whose lease was reclaimed).
+    #[dimedb(tag = 27)]
+    FailJobFenced {
+        id: String,
+        now_ms: u64,
+        expected_attempts: u32,
+        error: String,
+    },
 }
 
 /// Complete serializable snapshot of all 13 `SystemState` tables for S3/R2 backups & PITR.
@@ -968,59 +1066,37 @@ impl Program for SystemProgram {
                 Verdict::Accept(writes, SystemReply::ClaimedIds(claimed))
             }
             SystemCommand::CompleteJob { id, now_ms, result } => {
-                let Some(existing) = state.jobs.get(id) else {
-                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
-                };
-                if matches!(
-                    existing.status,
-                    JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
-                ) {
-                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
-                }
-                let mut updated = existing.clone();
-                updated.status = JobStatus::Done;
-                updated.lease_until_ms = 0;
-                updated.last_error = None;
-                updated.result = Some(result.clone());
-                updated.updated_at_ms = *now_ms;
-                let mut writes = vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))];
-                append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
-                Verdict::Accept(writes, SystemReply::Bool(true))
+                apply_complete_job(state, id, *now_ms, None, result, meta_write)
             }
+            SystemCommand::CompleteJobFenced {
+                id,
+                now_ms,
+                expected_attempts,
+                result,
+            } => apply_complete_job(
+                state,
+                id,
+                *now_ms,
+                Some(*expected_attempts),
+                result,
+                meta_write,
+            ),
             SystemCommand::FailJob { id, now_ms, error } => {
-                let Some(existing) = state.jobs.get(id) else {
-                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
-                };
-                if matches!(
-                    existing.status,
-                    JobStatus::Done | JobStatus::Dead | JobStatus::Cancelled
-                ) {
-                    return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
-                }
-                let mut updated = existing.clone();
-                updated.lease_until_ms = 0;
-                updated.last_error = Some(error.clone());
-                updated.updated_at_ms = *now_ms;
-                // `max_retries` is retries AFTER the initial attempt (total attempts = 1 + max_retries).
-                let became_dead = if updated.attempts <= updated.max_retries {
-                    let delay = compute_backoff_ms(
-                        updated.backoff_ms,
-                        updated.max_backoff_ms,
-                        updated.attempts,
-                    );
-                    updated.status = JobStatus::Pending;
-                    updated.run_at_ms = now_ms.saturating_add(delay);
-                    false
-                } else {
-                    updated.status = JobStatus::Dead;
-                    true
-                };
-                let mut writes = vec![meta_write, SystemWrite::Jobs(Row::Put(id.clone(), updated))];
-                if became_dead {
-                    append_terminal_job_prunes(state, id, MAX_TERMINAL_JOBS, &mut writes);
-                }
-                Verdict::Accept(writes, SystemReply::Bool(true))
+                apply_fail_job(state, id, *now_ms, None, error, meta_write)
             }
+            SystemCommand::FailJobFenced {
+                id,
+                now_ms,
+                expected_attempts,
+                error,
+            } => apply_fail_job(
+                state,
+                id,
+                *now_ms,
+                Some(*expected_attempts),
+                error,
+                meta_write,
+            ),
             SystemCommand::CancelJob { id, now_ms } => {
                 let Some(existing) = state.jobs.get(id) else {
                     return Verdict::Accept(vec![meta_write], SystemReply::Bool(false));
@@ -1995,6 +2071,25 @@ impl SystemDb {
         }
     }
 
+    pub fn complete_job_fenced(
+        &self,
+        id: &str,
+        now_ms: u64,
+        expected_attempts: u32,
+        result: &Value,
+    ) -> Result<bool, String> {
+        let bytes = serde_json::to_vec(result).map_err(|e| e.to_string())?;
+        match self.call_cmd(SystemCommand::CompleteJobFenced {
+            id: id.to_string(),
+            now_ms,
+            expected_attempts,
+            result: bytes,
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected complete_job_fenced reply: {other:?}")),
+        }
+    }
+
     pub fn fail_job(
         &self,
         id: &str,
@@ -2008,6 +2103,24 @@ impl SystemDb {
         })? {
             SystemReply::Bool(b) => Ok(b),
             other => Err(format!("unexpected fail_job reply: {other:?}")),
+        }
+    }
+
+    pub fn fail_job_fenced(
+        &self,
+        id: &str,
+        now_ms: u64,
+        expected_attempts: u32,
+        error: impl Into<String>,
+    ) -> Result<bool, String> {
+        match self.call_cmd(SystemCommand::FailJobFenced {
+            id: id.to_string(),
+            now_ms,
+            expected_attempts,
+            error: error.into(),
+        })? {
+            SystemReply::Bool(b) => Ok(b),
+            other => Err(format!("unexpected fail_job_fenced reply: {other:?}")),
         }
     }
 
@@ -2689,5 +2802,44 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w, SystemWrite::Workflows(Row::Delete(k)) if k == "wf-2"))
         );
+    }
+
+    #[test]
+    fn fenced_job_completion_and_failure_reject_stale_attempts() {
+        let mut state = SystemState::default();
+        state.jobs.put(
+            "job-1".to_string(),
+            JobRow {
+                id: "job-1".to_string(),
+                queue: "q".to_string(),
+                payload: Vec::new(),
+                status: JobStatus::Running,
+                run_at_ms: 0,
+                attempts: 2,
+                max_retries: 3,
+                backoff_ms: 100,
+                max_backoff_ms: 1000,
+                lease_until_ms: 5000,
+                dedupe_key: None,
+                cartridge_version: 1,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+                last_error: None,
+                result: None,
+            },
+        );
+        let meta = SystemWrite::Meta(Row::Put((), 1));
+        match apply_complete_job(&state, "job-1", 10, Some(1), b"{}", meta.clone()) {
+            Verdict::Accept(_, SystemReply::Bool(ok)) => assert!(!ok),
+            other => panic!("expected rejected stale complete, got {other:?}"),
+        }
+        match apply_fail_job(&state, "job-1", 10, Some(1), "stale err", meta.clone()) {
+            Verdict::Accept(_, SystemReply::Bool(ok)) => assert!(!ok),
+            other => panic!("expected rejected stale fail, got {other:?}"),
+        }
+        match apply_complete_job(&state, "job-1", 10, Some(2), b"\"ok\"", meta) {
+            Verdict::Accept(_, SystemReply::Bool(ok)) => assert!(ok),
+            other => panic!("expected accepted fenced complete, got {other:?}"),
+        }
     }
 }
