@@ -39,9 +39,40 @@ pub(crate) fn admin_health_payload(engine: &BeboxEngine) -> serde_json::Value {
     })
 }
 
-pub(super) async fn serve_admin(
+pub(super) async fn serve_admin_incoming(
     state: Arc<ServerState>,
     req: http::Request<hyper::body::Incoming>,
+    peer_ip: IpAddr,
+    dedicated_admin_port: bool,
+) -> http::Response<BoxBody> {
+    let (parts, incoming) = req.into_parts();
+    let body_bytes = match Limited::new(incoming, 64 * 1024 * 1024).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(err) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                return json_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({ "error": "admin request body exceeds 64 MiB limit" }),
+                );
+            }
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "failed to read admin request body" }),
+            );
+        }
+    };
+    serve_admin(
+        state,
+        http::Request::from_parts(parts, body_bytes),
+        peer_ip,
+        dedicated_admin_port,
+    )
+    .await
+}
+
+pub(super) async fn serve_admin(
+    state: Arc<ServerState>,
+    req: http::Request<Bytes>,
     peer_ip: IpAddr,
     dedicated_admin_port: bool,
 ) -> http::Response<BoxBody> {
@@ -166,24 +197,7 @@ pub(super) async fn serve_admin(
         );
     }
 
-    let body_bytes = match Limited::new(req.into_body(), 64 * 1024 * 1024)
-        .collect()
-        .await
-    {
-        Ok(c) => c.to_bytes(),
-        Err(err) => {
-            if err.downcast_ref::<LengthLimitError>().is_some() {
-                return json_resp(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    serde_json::json!({ "error": "admin request body exceeds 64 MiB limit" }),
-                );
-            }
-            return json_resp(
-                StatusCode::BAD_REQUEST,
-                serde_json::json!({ "error": "failed to read admin request body" }),
-            );
-        }
-    };
+    let body_bytes = req.into_body();
 
     #[cfg(feature = "cluster")]
     let verified_forward_ip = if has_fwd_sig {

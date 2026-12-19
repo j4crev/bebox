@@ -5,11 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::StatusCode;
-use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use tokio::sync::mpsc;
 
-use super::BoxBody;
 use crate::engine::BeboxEngine;
 
 /// Spawns a live SSE producer channel backed by `dimedb` (`[state]`) or `rodedb` (`[sql]`)
@@ -161,20 +159,6 @@ pub(crate) fn build_sse_response_builder(
     rb
 }
 
-pub(super) fn serve_sse(
-    engine: Arc<BeboxEngine>,
-    stream_cfg: bebox_core::StreamRoute,
-    filter_key: Option<String>,
-    preflight_headers: &http::HeaderMap,
-    permit: crate::engine::StreamPermit,
-) -> http::Response<BoxBody> {
-    let rx_chunks = spawn_sse_channel(engine, stream_cfg, filter_key);
-    let stream = ReceiverStream(rx_chunks, permit);
-    build_sse_response_builder(preflight_headers)
-        .body(StreamBody::new(stream).boxed())
-        .unwrap()
-}
-
 pub(super) struct ChannelStream(pub(super) mpsc::Receiver<Bytes>);
 
 impl futures_core::Stream for ChannelStream {
@@ -223,9 +207,9 @@ pub(crate) fn spawn_disk_file_stream(
     rx
 }
 
-struct ReceiverStream(
-    mpsc::Receiver<Bytes>,
-    #[allow(dead_code)] crate::engine::StreamPermit,
+pub(super) struct ReceiverStream(
+    pub(super) mpsc::Receiver<Bytes>,
+    #[allow(dead_code)] pub(super) crate::engine::StreamPermit,
 );
 
 impl futures_core::Stream for ReceiverStream {

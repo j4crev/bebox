@@ -189,7 +189,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **`DynamicCertResolver` torn reads (HTTP/3 parity refactor tracked separately)**
   - **Location:** `crates/bebox-runtime/src/tls.rs`
   - **Fix:** Combined `CertifiedKey` and `cert_pem` under a single `RwLock<(Arc<CertifiedKey>, String)>` (poison-safe), and stripped `x-bebox-forwarded-nonce` in HTTP/3.
-  - *Follow-up (kept separate):* sharing full request handling (metrics, compression, Raft forward, branches, WS, graceful drain) between TCP and HTTP/3.
+  - *Note:* TCP (HTTP/1.1, HTTP/2) and HTTP/3 (QUIC) now share the single `server::serve_buffered_unified` pipeline (metrics, access logs, HSTS/`Alt-Svc`, compression, disk streaming, ACME HTTP-01, admin `/_bebox/*`, `X-Bebox-Branch` CoW routing & SSE/WS rejection, Raft follower→leader forwarding, and graceful shutdown), while `TlsRuntime::start_http3` stays backwards-compatible via `new_minimal_server_state`.
 
 - [x] **`X-Bebox-Branch` ignored on SSE/WS; silent SSE lag drop**
   - **Location:** `crates/bebox-runtime/src/server.rs`

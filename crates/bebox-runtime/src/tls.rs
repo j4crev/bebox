@@ -163,12 +163,24 @@ impl TlsRuntime {
         Ok(())
     }
 
-    /// Binds a live HTTP/3 (QUIC) UDP endpoint on `addr` and spawns its server loop
-    /// routing requests straight into [`BeboxEngine::handle_request`].
+    /// Binds a live HTTP/3 (QUIC) UDP endpoint on `addr` using a minimal [`ServerState`]
+    /// derived from `engine`, routing all requests through the shared TCP/HTTP/3 pipeline.
     pub fn start_http3(
         &self,
         addr: SocketAddr,
         engine: Arc<BeboxEngine>,
+    ) -> Result<quinn::Endpoint, String> {
+        let state = crate::server::new_minimal_server_state(engine, self.hsts);
+        self.start_http3_with_state(addr, state)
+    }
+
+    /// Binds a live HTTP/3 (QUIC) UDP endpoint on `addr` sharing the full [`ServerState`]
+    /// (metrics, access logs, HSTS/`Alt-Svc`, compression, Raft leader forwarding,
+    /// `X-Bebox-Branch` routing, ACME, admin control plane, and graceful drain) with TCP.
+    pub(crate) fn start_http3_with_state(
+        &self,
+        addr: SocketAddr,
+        state: Arc<crate::server::ServerState>,
     ) -> Result<quinn::Endpoint, String> {
         let Some(ref qcfg) = self.quic_server_config else {
             return Err("HTTP/3 is disabled in `[tls]`".into());
@@ -176,10 +188,22 @@ impl TlsRuntime {
         let endpoint = quinn::Endpoint::server(qcfg.clone(), addr)
             .map_err(|e| format!("failed to bind HTTP/3 UDP socket `{addr}`: {e}"))?;
         let ep_bg = endpoint.clone();
-        let hsts = self.hsts;
+        let mut shutdown_rx = state.shutdown_rx.clone();
         tokio::spawn(async move {
-            while let Some(incoming) = ep_bg.accept().await {
-                let eng = Arc::clone(&engine);
+            loop {
+                let incoming = tokio::select! {
+                    inc = ep_bg.accept() => match inc {
+                        Some(i) => i,
+                        None => break,
+                    },
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let st_conn = Arc::clone(&state);
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else {
                         return;
@@ -191,54 +215,19 @@ impl TlsRuntime {
                         return;
                     };
                     while let Ok(Some(resolver)) = server.accept().await {
-                        let eng_req = Arc::clone(&eng);
+                        let st_req = Arc::clone(&st_conn);
                         tokio::spawn(async move {
                             let Ok((req, mut stream)) = resolver.resolve_request().await else {
                                 return;
                             };
                             let path = req.uri().path().to_string();
-                            if path == "/_bebox/health"
-                                && (req.method() == http::Method::GET
-                                    || req.method() == http::Method::HEAD)
-                            {
-                                let body = if req.method() == http::Method::HEAD {
-                                    Bytes::new()
-                                } else {
-                                    Bytes::from(
-                                        serde_json::to_vec(&crate::server::public_health_payload())
-                                            .unwrap_or_default(),
-                                    )
-                                };
-                                let resp = http::Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .header("x-bebox-protocol", "h3")
-                                    .body(())
-                                    .unwrap();
-                                if stream.send_response(resp).await.is_ok() {
-                                    if !body.is_empty() {
-                                        let _ = stream.send_data(body).await;
-                                    }
-                                    let _ = stream.finish().await;
-                                }
-                                return;
-                            }
-                            if path.starts_with("/_bebox/") {
-                                let resp = http::Response::builder()
-                                    .status(StatusCode::FORBIDDEN)
-                                    .header("content-type", "application/json")
-                                    .header("x-bebox-protocol", "h3")
-                                    .body(())
-                                    .unwrap();
-                                if stream.send_response(resp).await.is_ok() {
-                                    let _ = stream
-                                        .send_data(Bytes::from_static(br#"{"error":"forbidden"}"#))
-                                        .await;
-                                    let _ = stream.finish().await;
-                                }
-                                return;
-                            }
-                            let max_body = eng_req.max_request_body_bytes();
+                            let is_admin_path =
+                                path.starts_with("/_bebox/") && path != "/_bebox/health";
+                            let max_body = if is_admin_path {
+                                64 * 1024 * 1024
+                            } else {
+                                st_req.engine.max_request_body_bytes()
+                            };
                             let mut body_buf = Vec::new();
                             let body_deadline =
                                 tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -292,194 +281,82 @@ impl TlsRuntime {
                                     chunk.advance(seg.len());
                                 }
                             }
-                            let (mut parts, _) = req.into_parts();
-                            parts.headers.remove("x-bebox-forwarded");
-                            parts.headers.remove("x-bebox-forwarded-sig");
-                            parts.headers.remove("x-bebox-forwarded-ts");
-                            parts.headers.remove("x-bebox-forwarded-nonce");
-                            parts.headers.remove("x-bebox-client-ip");
-                            if parts.method == http::Method::GET
-                                && let Some(stream_cfg) = eng_req
-                                    .compiled()
-                                    .streams
-                                    .iter()
-                                    .find(|s| s.path == path)
-                                    .cloned()
-                            {
-                                if !body_buf.is_empty() {
-                                    let resp = http::Response::builder()
-                                        .status(StatusCode::BAD_REQUEST)
-                                        .header("content-type", "application/json")
-                                        .header("x-bebox-protocol", "h3")
-                                        .body(())
-                                        .unwrap();
-                                    if stream.send_response(resp).await.is_ok() {
-                                        let _ = stream
-                                            .send_data(Bytes::from_static(
-                                                br#"{"error":"GET SSE stream request must not include a body"}"#,
-                                            ))
-                                            .await;
-                                        let _ = stream.finish().await;
+                            let (parts, _) = req.into_parts();
+                            let full_req = http::Request::from_parts(parts, Bytes::from(body_buf));
+                            let unified = crate::server::serve_buffered_unified(
+                                st_req, full_req, peer_ip, true, true,
+                            )
+                            .await;
+                            let mut rb = http::Response::builder().status(unified.status);
+                            for (k, v) in &unified.headers {
+                                rb = rb.header(k, v);
+                            }
+                            let resp = rb.body(()).unwrap_or_else(|_| {
+                                http::Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(())
+                                    .unwrap()
+                            });
+                            if stream.send_response(resp).await.is_err() {
+                                return;
+                            }
+                            match unified.body {
+                                crate::server::UnifiedBody::Full(body) => {
+                                    if !body.is_empty() {
+                                        let _ = stream.send_data(body).await;
                                     }
-                                    return;
                                 }
-                                let preflight_req = http::Request::from_parts(parts, Bytes::new());
-                                match eng_req
-                                    .authorize_stream_request(
-                                        &stream_cfg,
-                                        preflight_req,
-                                        peer_ip,
-                                        true,
-                                    )
-                                    .await
-                                {
-                                    Ok((filter_key, preflight_headers, _permit)) => {
-                                        let mut rx = crate::server::spawn_sse_channel(
-                                            Arc::clone(&eng_req),
-                                            stream_cfg,
-                                            filter_key,
-                                        );
-                                        let mut rb = crate::server::build_sse_response_builder(
-                                            &preflight_headers,
-                                        )
-                                        .header("x-bebox-protocol", "h3");
-                                        if hsts
-                                            && !preflight_headers
-                                                .contains_key("strict-transport-security")
-                                        {
-                                            rb = rb.header(
-                                                "strict-transport-security",
-                                                "max-age=31536000",
-                                            );
+                                crate::server::UnifiedBody::Stream(mut rx) => {
+                                    while let Some(chunk) = rx.recv().await {
+                                        if stream.send_data(chunk).await.is_err() {
+                                            break;
                                         }
-                                        if let Ok(resp) = rb.body(())
-                                            && stream.send_response(resp).await.is_ok()
-                                        {
-                                            let mut keepalive =
-                                                tokio::time::interval(Duration::from_secs(15));
-                                            keepalive.set_missed_tick_behavior(
-                                                tokio::time::MissedTickBehavior::Delay,
-                                            );
-                                            keepalive.tick().await;
-                                            loop {
-                                                tokio::select! {
-                                                    maybe_chunk = rx.recv() => {
-                                                        match maybe_chunk {
-                                                            Some(chunk) => {
-                                                                if stream.send_data(chunk).await.is_err() {
-                                                                    break;
-                                                                }
-                                                            }
-                                                            None => break,
-                                                        }
-                                                    }
-                                                    _ = keepalive.tick() => {
-                                                        if stream
-                                                            .send_data(Bytes::from_static(b": keepalive\n\n"))
-                                                            .await
-                                                            .is_err()
-                                                        {
+                                    }
+                                }
+                                crate::server::UnifiedBody::Sse { mut rx, permit: _ } => {
+                                    let mut keepalive =
+                                        tokio::time::interval(Duration::from_secs(15));
+                                    keepalive.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    keepalive.tick().await;
+                                    loop {
+                                        tokio::select! {
+                                            maybe_chunk = rx.recv() => {
+                                                match maybe_chunk {
+                                                    Some(chunk) => {
+                                                        if stream.send_data(chunk).await.is_err() {
                                                             break;
                                                         }
                                                     }
+                                                    None => break,
                                                 }
                                             }
-                                            let _ = stream.finish().await;
-                                        }
-                                    }
-                                    Err(handled) => {
-                                        let mut rb = http::Response::builder()
-                                            .status(handled.status)
-                                            .header("x-bebox-protocol", "h3");
-                                        for (k, v) in &handled.headers {
-                                            rb = rb.header(k, v);
-                                        }
-                                        if let Ok(resp) = rb.body(())
-                                            && stream.send_response(resp).await.is_ok()
-                                        {
-                                            if !handled.body.is_empty() {
-                                                let _ = stream.send_data(handled.body).await;
-                                            }
-                                            let _ = stream.finish().await;
-                                        }
-                                    }
-                                }
-                                return;
-                            }
-                            let full_req = http::Request::from_parts(parts, Bytes::from(body_buf));
-                            match eng_req.handle_request_live(full_req, peer_ip, true).await {
-                                crate::engine::LiveHandledResponse::Stream(mut live) => {
-                                    let mut rb = http::Response::builder()
-                                        .status(live.status)
-                                        .header("x-bebox-protocol", "h3");
-                                    let mut has_hsts = false;
-                                    for (k, v) in &live.headers {
-                                        if k.as_str()
-                                            .eq_ignore_ascii_case("strict-transport-security")
-                                        {
-                                            has_hsts = true;
-                                        }
-                                        rb = rb.header(k, v);
-                                    }
-                                    if hsts && !has_hsts {
-                                        rb = rb.header(
-                                            "strict-transport-security",
-                                            "max-age=31536000",
-                                        );
-                                    }
-                                    if let Ok(resp) = rb.body(())
-                                        && stream.send_response(resp).await.is_ok()
-                                    {
-                                        while let Some(chunk) = live.rx.recv().await {
-                                            if stream.send_data(chunk).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        let _ = stream.finish().await;
-                                    }
-                                }
-                                crate::engine::LiveHandledResponse::Buffered(handled) => {
-                                    let mut rb = http::Response::builder()
-                                        .status(handled.status)
-                                        .header("x-bebox-protocol", "h3");
-                                    let mut has_hsts = false;
-                                    for (k, v) in &handled.headers {
-                                        if k.as_str()
-                                            .eq_ignore_ascii_case("strict-transport-security")
-                                        {
-                                            has_hsts = true;
-                                        }
-                                        rb = rb.header(k, v);
-                                    }
-                                    if hsts && !has_hsts {
-                                        rb = rb.header(
-                                            "strict-transport-security",
-                                            "max-age=31536000",
-                                        );
-                                    }
-                                    let resp = rb.body(()).unwrap_or_else(|_| {
-                                        http::Response::builder()
-                                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                            .body(())
-                                            .unwrap()
-                                    });
-                                    if stream.send_response(resp).await.is_ok() {
-                                        if let Some((path, start, len)) = handled.disk_stream {
-                                            let mut rx = crate::server::spawn_disk_file_stream(
-                                                path, start, len,
-                                            );
-                                            while let Some(chunk) = rx.recv().await {
-                                                if stream.send_data(chunk).await.is_err() {
+                                            _ = keepalive.tick() => {
+                                                if stream
+                                                    .send_data(Bytes::from_static(b": keepalive\n\n"))
+                                                    .await
+                                                    .is_err()
+                                                {
                                                     break;
                                                 }
                                             }
-                                        } else if !handled.body.is_empty() {
-                                            let _ = stream.send_data(handled.body).await;
                                         }
-                                        let _ = stream.finish().await;
+                                    }
+                                }
+                                crate::server::UnifiedBody::Boxed(mut body) => {
+                                    use http_body_util::BodyExt as _;
+                                    while let Some(Ok(frame)) = body.frame().await {
+                                        if let Ok(data) = frame.into_data()
+                                            && !data.is_empty()
+                                            && stream.send_data(data).await.is_err()
+                                        {
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            let _ = stream.finish().await;
                         });
                     }
                 });

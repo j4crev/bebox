@@ -44,18 +44,98 @@ use crate::tls::{AcmeChallengeStore, TlsRuntime};
 
 #[cfg(feature = "cluster")]
 use admin::forward_http_to_leader;
-use admin::serve_admin;
 pub(crate) use admin::{admin_health_payload, public_health_payload};
+use admin::{serve_admin, serve_admin_incoming};
 pub use companion::{HttpCompanionHandle, HttpRedirectConfig};
 #[cfg(feature = "tls")]
 pub use companion::{
     resolve_http_listen_addr, serve_http_companion_parts, spawn_http_companion_listener,
 };
 pub(crate) use streams::spawn_disk_file_stream;
-use streams::{ChannelStream, serve_sse};
-#[cfg(feature = "tls")]
-pub(crate) use streams::{build_sse_response_builder, spawn_sse_channel};
+use streams::{ChannelStream, build_sse_response_builder, spawn_sse_channel};
 use ws::handle_ws_upgrade;
+
+pub(crate) enum UnifiedBody {
+    Full(Bytes),
+    Stream(tokio::sync::mpsc::Receiver<Bytes>),
+    Sse {
+        rx: tokio::sync::mpsc::Receiver<Bytes>,
+        #[allow(dead_code)]
+        permit: crate::engine::StreamPermit,
+    },
+    Boxed(BoxBody),
+}
+
+pub(crate) struct UnifiedResponse {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: http::HeaderMap,
+    pub(crate) body: UnifiedBody,
+}
+
+impl UnifiedResponse {
+    fn from_boxed(resp: http::Response<BoxBody>) -> Self {
+        let (parts, body) = resp.into_parts();
+        Self {
+            status: parts.status,
+            headers: parts.headers,
+            body: UnifiedBody::Boxed(body),
+        }
+    }
+
+    fn json(status: StatusCode, val: serde_json::Value) -> Self {
+        let bytes = serde_json::to_vec(&val).unwrap_or_default();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        Self {
+            status,
+            headers,
+            body: UnifiedBody::Full(Bytes::from(bytes)),
+        }
+    }
+
+    fn into_http(self) -> http::Response<BoxBody> {
+        let mut builder = http::Response::builder().status(self.status);
+        for (k, v) in &self.headers {
+            builder = builder.header(k, v);
+        }
+        match self.body {
+            UnifiedBody::Full(b) => builder.body(full_body(b)).unwrap(),
+            UnifiedBody::Stream(rx) => builder
+                .body(StreamBody::new(ChannelStream(rx)).boxed())
+                .unwrap(),
+            UnifiedBody::Sse { rx, permit } => builder
+                .body(StreamBody::new(streams::ReceiverStream(rx, permit)).boxed())
+                .unwrap(),
+            UnifiedBody::Boxed(body) => builder.body(body).unwrap(),
+        }
+    }
+}
+
+/// Builds a minimal [`ServerState`] for standalone `TlsRuntime::start_http3` callers.
+#[cfg(feature = "tls")]
+pub(crate) fn new_minimal_server_state(
+    engine: Arc<BeboxEngine>,
+    hsts_enabled: bool,
+) -> Arc<ServerState> {
+    let (_tx, rx) = watch::channel(false);
+    Arc::new(ServerState {
+        engine,
+        #[cfg(feature = "cluster")]
+        cluster: None,
+        backup: None,
+        client: crate::outbound::build_https_client(&[], false)
+            .expect("failed building minimal HTTP client"),
+        admin_on_main_port: false,
+        acme: AcmeChallengeStore::new(),
+        acme_manager: None,
+        hsts_enabled,
+        h3_alt_svc: None,
+        shutdown_rx: rx,
+    })
+}
 
 /// Type-erased HTTP response body supporting both buffered responses and live SSE streams.
 pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
@@ -70,8 +150,8 @@ pub type OptionalCluster = Option<Arc<BeboxClusterNode>>;
 #[cfg(not(feature = "cluster"))]
 pub type OptionalCluster = Option<()>;
 
-struct ServerState {
-    engine: Arc<BeboxEngine>,
+pub(crate) struct ServerState {
+    pub(crate) engine: Arc<BeboxEngine>,
     #[cfg(feature = "cluster")]
     cluster: Option<Arc<BeboxClusterNode>>,
     backup: Option<Arc<crate::backup::BackupManager>>,
@@ -84,7 +164,7 @@ struct ServerState {
     acme_manager: Option<Arc<AcmeManager>>,
     hsts_enabled: bool,
     h3_alt_svc: Option<String>,
-    shutdown_rx: watch::Receiver<bool>,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
 }
 
 /// Resolves the TCP/UDP bind address for `bebox serve` and `boxc` standalone binaries:
@@ -363,18 +443,10 @@ where
     };
 
     #[cfg(feature = "tls")]
-    let _h3_endpoint = match &tls_setup {
-        Some((t, tcfg, _)) if tcfg.http3 => {
-            let ep = t.start_http3(addr, Arc::clone(&engine))?;
-            tracing::info!(listen = %addr, "HTTP/3 (QUIC) UDP listener started");
-            Some(ep)
-        }
-        _ => None,
-    };
-    #[cfg(feature = "tls")]
-    let h3_alt_svc = _h3_endpoint
-        .as_ref()
-        .map(|_| format!("h3=\":{}\"; ma=86400", addr.port()));
+    let h3_alt_svc = tls_setup.as_ref().and_then(|(_, tcfg, _)| {
+        tcfg.http3
+            .then(|| format!("h3=\":{}\"; ma=86400", addr.port()))
+    });
     #[cfg(not(feature = "tls"))]
     let h3_alt_svc: Option<String> = None;
 
@@ -403,6 +475,16 @@ where
     });
     #[cfg(not(feature = "cluster"))]
     let _ = cluster;
+
+    #[cfg(feature = "tls")]
+    let _h3_endpoint = match &tls_setup {
+        Some((t, tcfg, _)) if tcfg.http3 => {
+            let ep = t.start_http3_with_state(addr, Arc::clone(&state))?;
+            tracing::info!(listen = %addr, "HTTP/3 (QUIC) UDP listener started");
+            Some(ep)
+        }
+        _ => None,
+    };
 
     // Optional dedicated admin control-plane listener (`[admin].listen`).
     let admin_accept_handle = if let Some(admin_addr_str) = dedicated_admin_listen {
@@ -439,7 +521,7 @@ where
                             let _permit = permit;
                             let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
                                 let st = Arc::clone(&st);
-                                async move { Ok::<_, Infallible>(serve_admin(st, req, peer_ip, true).await) }
+                                async move { Ok::<_, Infallible>(serve_admin_incoming(st, req, peer_ip, true).await) }
                             });
                             let builder = ConnBuilder::new(TokioExecutor::new());
                             let conn = builder.serve_connection(io, svc);
@@ -699,12 +781,14 @@ impl Drop for InFlightGuard {
     }
 }
 
-async fn serve_one(
+/// Shared request pipeline invoked identically by TCP (HTTP/1.1, HTTP/2) and HTTP/3 (QUIC).
+pub(crate) async fn serve_buffered_unified(
     state: Arc<ServerState>,
-    req: http::Request<hyper::body::Incoming>,
+    req: http::Request<Bytes>,
     peer_ip: IpAddr,
     is_tls: bool,
-) -> http::Response<BoxBody> {
+    is_h3: bool,
+) -> UnifiedResponse {
     let req_start = Instant::now();
     let _in_flight = InFlightGuard::new(Arc::clone(&state.engine));
     let method_str = req.method().as_str().to_string();
@@ -714,23 +798,32 @@ async fn serve_one(
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let mut resp = serve_one_inner(Arc::clone(&state), req, peer_ip, is_tls).await;
+    let mut resp = serve_unified_inner(Arc::clone(&state), req, peer_ip, is_tls, is_h3).await;
+    if is_h3 && !resp.headers.contains_key("x-bebox-protocol") {
+        resp.headers.insert(
+            http::header::HeaderName::from_static("x-bebox-protocol"),
+            http::HeaderValue::from_static("h3"),
+        );
+    }
     if is_tls {
-        let headers = resp.headers_mut();
-        if state.hsts_enabled && !headers.contains_key(http::header::STRICT_TRANSPORT_SECURITY) {
-            headers.insert(
+        if state.hsts_enabled
+            && !resp
+                .headers
+                .contains_key(http::header::STRICT_TRANSPORT_SECURITY)
+        {
+            resp.headers.insert(
                 http::header::STRICT_TRANSPORT_SECURITY,
                 http::HeaderValue::from_static("max-age=31536000"),
             );
         }
         if let Some(ref alt) = state.h3_alt_svc
-            && !headers.contains_key("alt-svc")
+            && !resp.headers.contains_key("alt-svc")
             && let Ok(val) = http::HeaderValue::from_str(alt)
         {
-            headers.insert("alt-svc", val);
+            resp.headers.insert("alt-svc", val);
         }
     }
-    let status = resp.status().as_u16();
+    let status = resp.status.as_u16();
     let latency_us = req_start.elapsed().as_micros() as u64;
     state.engine.metrics.record_http_request(status, latency_us);
     tracing::info!(
@@ -738,6 +831,7 @@ async fn serve_one(
         method = %method_str,
         path = %path,
         status,
+        protocol = if is_h3 { "h3" } else { "http" },
         latency_ms = (latency_us as f64) / 1000.0,
         peer_ip = %peer_ip,
         cartridge_version = state.engine.active_version(),
@@ -747,7 +841,7 @@ async fn serve_one(
     resp
 }
 
-async fn serve_one_inner(
+async fn serve_one(
     state: Arc<ServerState>,
     req: http::Request<hyper::body::Incoming>,
     peer_ip: IpAddr,
@@ -755,15 +849,135 @@ async fn serve_one_inner(
 ) -> http::Response<BoxBody> {
     let path = req.uri().path().to_string();
 
+    // Native `[[ws]]` WebSocket upgrade runs strictly over TCP (HTTP/1.1 RFC 6455).
+    if req.method() == http::Method::GET
+        && let Some((ws_cfg, ws_params)) = state
+            .engine
+            .compiled()
+            .ws_routes
+            .iter()
+            .find_map(|w| w.match_path(&path).map(|params| (w.clone(), params)))
+    {
+        let req_start = Instant::now();
+        let _in_flight = InFlightGuard::new(Arc::clone(&state.engine));
+        let traceparent = req
+            .headers()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let mut resp = if req.headers().contains_key("x-bebox-branch") {
+            json_resp(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "X-Bebox-Branch is not supported on [[ws]] WebSocket endpoints" }),
+            )
+        } else {
+            handle_ws_upgrade(Arc::clone(&state), ws_cfg, ws_params, req, peer_ip, is_tls).await
+        };
+        if is_tls {
+            let headers = resp.headers_mut();
+            if state.hsts_enabled && !headers.contains_key(http::header::STRICT_TRANSPORT_SECURITY)
+            {
+                headers.insert(
+                    http::header::STRICT_TRANSPORT_SECURITY,
+                    http::HeaderValue::from_static("max-age=31536000"),
+                );
+            }
+            if let Some(ref alt) = state.h3_alt_svc
+                && !headers.contains_key("alt-svc")
+                && let Ok(val) = http::HeaderValue::from_str(alt)
+            {
+                headers.insert("alt-svc", val);
+            }
+        }
+        let status = resp.status().as_u16();
+        let latency_us = req_start.elapsed().as_micros() as u64;
+        state.engine.metrics.record_http_request(status, latency_us);
+        tracing::info!(
+            target: "bebox::access",
+            method = "GET",
+            path = %path,
+            status,
+            protocol = "ws",
+            latency_ms = (latency_us as f64) / 1000.0,
+            peer_ip = %peer_ip,
+            cartridge_version = state.engine.active_version(),
+            traceparent = traceparent.as_deref().unwrap_or(""),
+            "http request"
+        );
+        return resp;
+    }
+
+    use hyper::body::Body as _;
+    let is_admin_path = path.starts_with("/_bebox/") && path != "/_bebox/health";
+    let body_limit = if is_admin_path {
+        64 * 1024 * 1024
+    } else {
+        state.engine.max_request_body_bytes()
+    };
+    let (parts, incoming) = req.into_parts();
+    let collected = if incoming.is_end_stream() {
+        Bytes::new()
+    } else {
+        match Limited::new(incoming, body_limit).collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(err) => {
+                let mut resp = if err.downcast_ref::<LengthLimitError>().is_some() {
+                    json_resp(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        serde_json::json!({ "error": "payload too large" }),
+                    )
+                } else {
+                    http::Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(full_body(Bytes::from_static(
+                            b"failed to read request body",
+                        )))
+                        .unwrap()
+                };
+                if is_tls && state.hsts_enabled {
+                    resp.headers_mut().insert(
+                        http::header::STRICT_TRANSPORT_SECURITY,
+                        http::HeaderValue::from_static("max-age=31536000"),
+                    );
+                }
+                return resp;
+            }
+        }
+    };
+    serve_buffered_unified(
+        state,
+        http::Request::from_parts(parts, collected),
+        peer_ip,
+        is_tls,
+        false,
+    )
+    .await
+    .into_http()
+}
+
+async fn serve_unified_inner(
+    state: Arc<ServerState>,
+    req: http::Request<Bytes>,
+    peer_ip: IpAddr,
+    is_tls: bool,
+    is_h3: bool,
+) -> UnifiedResponse {
+    let path = req.uri().path().to_string();
+
     // 1. ACME HTTP-01 challenge endpoint (`/.well-known/acme-challenge/{token}`).
     #[cfg(feature = "tls")]
     if let Some(token) = path.strip_prefix("/.well-known/acme-challenge/") {
         if req.method() != http::Method::GET && req.method() != http::Method::HEAD {
-            return http::Response::builder()
-                .status(StatusCode::METHOD_NOT_ALLOWED)
-                .header(http::header::ALLOW, "GET, HEAD")
-                .body(full_body(Bytes::new()))
-                .unwrap();
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::ALLOW,
+                http::HeaderValue::from_static("GET, HEAD"),
+            );
+            return UnifiedResponse {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                headers,
+                body: UnifiedBody::Full(Bytes::new()),
+            };
         }
         if let Some(key_auth) = state.acme.get(token) {
             let len = key_auth.len().to_string();
@@ -772,19 +986,27 @@ async fn serve_one_inner(
             } else {
                 Bytes::from(key_auth)
             };
-            return http::Response::builder()
-                .status(StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "text/plain")
-                .header(http::header::CACHE_CONTROL, "no-store")
-                .header(http::header::CONTENT_LENGTH, len)
-                .body(full_body(body))
-                .unwrap();
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("text/plain"),
+            );
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("no-store"),
+            );
+            if let Ok(lv) = http::HeaderValue::from_str(&len) {
+                headers.insert(http::header::CONTENT_LENGTH, lv);
+            }
+            return UnifiedResponse {
+                status: StatusCode::OK,
+                headers,
+                body: UnifiedBody::Full(body),
+            };
         }
     }
 
     // 2. Cloud load-balancer & container healthcheck (`GET /_bebox/health`).
-    //    Public callers receive a minimal liveness payload (`ok`, `status`);
-    //    verified admins receive runtime metadata (`app`, `active_version`, `bebox_version`).
     if path == "/_bebox/health"
         && (req.method() == http::Method::GET || req.method() == http::Method::HEAD)
     {
@@ -815,21 +1037,26 @@ async fn serve_one_inner(
             }
         }
         if req.method() == http::Method::HEAD {
-            return http::Response::builder()
-                .status(status)
-                .header("content-type", "application/json")
-                .body(full_body(Bytes::new()))
-                .unwrap();
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            return UnifiedResponse {
+                status,
+                headers,
+                body: UnifiedBody::Full(Bytes::new()),
+            };
         }
-        return json_resp(status, payload);
+        return UnifiedResponse::json(status, payload);
     }
 
     // 3. Authenticated `/_bebox/*` admin control plane.
     if path.starts_with("/_bebox/") {
         if state.admin_on_main_port {
-            return serve_admin(state, req, peer_ip, false).await;
+            return UnifiedResponse::from_boxed(serve_admin(state, req, peer_ip, false).await);
         }
-        return json_resp(
+        return UnifiedResponse::json(
             StatusCode::NOT_FOUND,
             serde_json::json!({ "error": "not found" }),
         );
@@ -847,103 +1074,71 @@ async fn serve_one_inner(
             .cloned()
     {
         if req.headers().contains_key("x-bebox-branch") {
-            return json_resp(
+            return UnifiedResponse::json(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({ "error": "X-Bebox-Branch is not supported on [[stream]] SSE endpoints" }),
             );
         }
-        use hyper::body::Body as _;
-        let (parts, incoming) = req.into_parts();
-        if !incoming.is_end_stream() {
-            match Limited::new(incoming, 1024).collect().await {
-                Ok(c) => {
-                    if !c.to_bytes().is_empty() {
-                        return json_resp(
-                            StatusCode::BAD_REQUEST,
-                            serde_json::json!({ "error": "GET SSE stream request must not include a body" }),
-                        );
-                    }
-                }
-                Err(_) => {
-                    return json_resp(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        serde_json::json!({ "error": "GET SSE stream request must not include a body" }),
-                    );
-                }
-            }
+        if !req.body().is_empty() {
+            return UnifiedResponse::json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "GET SSE stream request must not include a body" }),
+            );
         }
+        let (parts, _) = req.into_parts();
         let preflight_req = http::Request::from_parts(parts, Bytes::new());
         return match state
             .engine
             .authorize_stream_request(&stream_cfg, preflight_req, peer_ip, is_tls)
             .await
         {
-            Ok((filter_key, preflight_headers, permit)) => serve_sse(
-                Arc::clone(&state.engine),
-                stream_cfg,
-                filter_key,
-                &preflight_headers,
-                permit,
-            ),
-            Err(handled) => {
-                let mut builder = http::Response::builder().status(handled.status);
-                for (k, v) in &handled.headers {
-                    builder = builder.header(k, v);
+            Ok((filter_key, preflight_headers, permit)) => {
+                let rx = spawn_sse_channel(Arc::clone(&state.engine), stream_cfg, filter_key);
+                let builder = build_sse_response_builder(&preflight_headers);
+                let headers = builder.headers_ref().cloned().unwrap_or_default();
+                UnifiedResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body: UnifiedBody::Sse { rx, permit },
                 }
-                builder.body(full_body(handled.body)).unwrap()
             }
+            Err(handled) => UnifiedResponse {
+                status: handled.status,
+                headers: handled.headers,
+                body: UnifiedBody::Full(handled.body),
+            },
         };
     }
 
-    // 4b. Native `[[ws]]` WebSocket endpoints authorized through the full `unsworn`
-    //     preflight pipeline (auth, IP, CORS, rate-limit, revocation) before RFC 6455 upgrade.
-    if req.method() == http::Method::GET
-        && let Some((ws_cfg, ws_params)) = state
+    // 4b. Reject `[[ws]]` over HTTP/3 cleanly (TCP upgrade is handled in `serve_one`).
+    if is_h3
+        && req.method() == http::Method::GET
+        && state
             .engine
             .compiled()
             .ws_routes
             .iter()
-            .find_map(|w| w.match_path(&path).map(|params| (w.clone(), params)))
+            .any(|w| w.match_path(&path).is_some())
     {
         if req.headers().contains_key("x-bebox-branch") {
-            return json_resp(
+            return UnifiedResponse::json(
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({ "error": "X-Bebox-Branch is not supported on [[ws]] WebSocket endpoints" }),
             );
         }
-        return handle_ws_upgrade(state, ws_cfg, ws_params, req, peer_ip, is_tls).await;
+        return UnifiedResponse::json(
+            StatusCode::UPGRADE_REQUIRED,
+            serde_json::json!({ "error": "WebSocket upgrade requires HTTP/1.1 over TCP" }),
+        );
     }
 
-    use hyper::body::Body as _;
     let req_method = req.method().clone();
     let accept_encoding = req
         .headers()
         .get(http::header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let max_body = state.engine.max_request_body_bytes();
-    let (mut parts, incoming) = req.into_parts();
-    let collected = if incoming.is_end_stream() {
-        Bytes::new()
-    } else {
-        match Limited::new(incoming, max_body).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(err) => {
-                if err.downcast_ref::<LengthLimitError>().is_some() {
-                    return json_resp(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        serde_json::json!({ "error": "payload too large" }),
-                    );
-                }
-                return http::Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body(full_body(Bytes::from_static(
-                        b"failed to read request body",
-                    )))
-                    .unwrap();
-            }
-        }
-    };
+    let (mut parts, collected) = req.into_parts();
 
     // 5. Transparent follower -> leader / peer HTTP/HTTPS forwarding when clustered,
     //    plus Ephemeral CoW Branch routing (`X-Bebox-Branch`).
@@ -999,18 +1194,20 @@ async fn serve_one_inner(
                     Some(&collected),
                     now_secs,
                 );
-                return forward_http_to_leader(
-                    &state.client,
-                    &peer_url,
-                    &path,
-                    query_str,
-                    &parts.method,
-                    &parts.headers,
-                    peer_ip,
-                    sig.as_ref().map(|(ts, s)| (ts.as_str(), None, s.as_str())),
-                    collected,
-                )
-                .await;
+                return UnifiedResponse::from_boxed(
+                    forward_http_to_leader(
+                        &state.client,
+                        &peer_url,
+                        &path,
+                        query_str,
+                        &parts.method,
+                        &parts.headers,
+                        peer_ip,
+                        sig.as_ref().map(|(ts, s)| (ts.as_str(), None, s.as_str())),
+                        collected,
+                    )
+                    .await,
+                );
             }
         } else {
             let is_mutating = matches!(parts.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
@@ -1019,9 +1216,6 @@ async fn serve_one_inner(
                 && let Some(cluster) = &state.cluster
                 && cluster.forward_to_leader()
             {
-                // If dual-Raft groups are transiently split after failover, nudge leadership
-                // co-location and wait briefly for convergence so neither `SystemDb` nor
-                // `[state]`/`[sql]` writes fail with `NotLeader`.
                 if cluster.is_split_leader() {
                     cluster.align_leadership_once();
                     for _ in 0..20 {
@@ -1051,18 +1245,20 @@ async fn serve_one_inner(
                         Some(&collected),
                         now_secs,
                     );
-                    return forward_http_to_leader(
-                        &state.client,
-                        &leader_url,
-                        &path,
-                        query_str,
-                        &parts.method,
-                        &parts.headers,
-                        peer_ip,
-                        sig.as_ref().map(|(ts, s)| (ts.as_str(), None, s.as_str())),
-                        collected,
-                    )
-                    .await;
+                    return UnifiedResponse::from_boxed(
+                        forward_http_to_leader(
+                            &state.client,
+                            &leader_url,
+                            &path,
+                            query_str,
+                            &parts.method,
+                            &parts.headers,
+                            peer_ip,
+                            sig.as_ref().map(|(ts, s)| (ts.as_str(), None, s.as_str())),
+                            collected,
+                        )
+                        .await,
+                    );
                 }
             }
         }
@@ -1079,7 +1275,7 @@ async fn serve_one_inner(
     let handled = if let Some(bid) = branch_hdr {
         let now_ms = state.engine.clock.now_ms();
         let Some(branch) = state.engine.branches.get(&bid, now_ms) else {
-            return json_resp(
+            return UnifiedResponse::json(
                 StatusCode::NOT_FOUND,
                 serde_json::json!({ "error": format!("branch `{bid}` not found or expired") }),
             );
@@ -1094,7 +1290,7 @@ async fn serve_one_inner(
             .verify_admin_request_on_port(&parts.headers, effective_peer_ip, false)
             .is_ok();
         if !branch_token_ok && !admin_ok {
-            return json_resp(
+            return UnifiedResponse::json(
                 StatusCode::UNAUTHORIZED,
                 serde_json::json!({
                     "error": "branch request requires a valid `X-Bebox-Branch-Token` header or admin credentials"
@@ -1117,15 +1313,11 @@ async fn serve_one_inner(
     };
 
     match handled {
-        LiveHandledResponse::Stream(live) => {
-            let mut builder = http::Response::builder().status(live.status);
-            for (k, v) in &live.headers {
-                builder = builder.header(k, v);
-            }
-            builder
-                .body(StreamBody::new(ChannelStream(live.rx)).boxed())
-                .unwrap()
-        }
+        LiveHandledResponse::Stream(live) => UnifiedResponse {
+            status: live.status,
+            headers: live.headers,
+            body: UnifiedBody::Stream(live.rx),
+        },
         LiveHandledResponse::Buffered(mut handled) => {
             if handled.disk_stream.is_none()
                 && handled.body.len() >= crate::compression::MIN_COMPRESS_BYTES
@@ -1152,17 +1344,19 @@ async fn serve_one_inner(
                     handled.body = new_body;
                 }
             }
-            let mut builder = http::Response::builder().status(handled.status);
-            for (k, v) in &handled.headers {
-                builder = builder.header(k, v);
-            }
             if let Some((path, start, len)) = handled.disk_stream {
                 let rx = spawn_disk_file_stream(path, start, len);
-                builder
-                    .body(StreamBody::new(ChannelStream(rx)).boxed())
-                    .unwrap()
+                UnifiedResponse {
+                    status: handled.status,
+                    headers: handled.headers,
+                    body: UnifiedBody::Stream(rx),
+                }
             } else {
-                builder.body(full_body(handled.body)).unwrap()
+                UnifiedResponse {
+                    status: handled.status,
+                    headers: handled.headers,
+                    body: UnifiedBody::Full(handled.body),
+                }
             }
         }
     }
