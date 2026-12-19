@@ -48,15 +48,23 @@ struct DepState {
     scan_deps: HashMap<String, HashSet<String>>,
     /// Reverse index: `cache_key` -> `(state_read_seq, sql_read_seq, ReadSet)`.
     entry_deps: HashMap<String, (u64, u64, ReadSet)>,
-    /// Cache keys that depend on `[sql]` (`rodedb`) point keys or `SqlRangeDep`s.
-    sql_dep_entries: HashSet<String>,
+    /// Inverted index: raw `[sql]` (`rodedb`) point key -> cache keys depending on it.
+    sql_key_deps: HashMap<Vec<u8>, HashSet<String>>,
+    /// Cache keys that depend on `[sql]` (`rodedb`) `SqlRangeDep` intervals (must be scanned).
+    sql_range_dep_entries: HashSet<String>,
     /// Highest committed `dimedb` `seq` observed per `(table, key)` on the change feed.
     row_last_seq: HashMap<ReadKey, u64>,
+    /// Insertion order for smooth FIFO eviction of `row_last_seq` without wiping all entries.
+    #[cfg(feature = "state")]
+    row_seq_order: VecDeque<ReadKey>,
     /// Conservative floor for `row_last_seq` entries evicted on cap overflow.
     #[cfg(feature = "state")]
     row_min_history_seq: u64,
     /// Highest committed `dimedb` `seq` observed per `table` on the change feed.
     table_last_seq: HashMap<String, u64>,
+    /// Insertion order for smooth FIFO eviction of `table_last_seq` without wiping all entries.
+    #[cfg(feature = "state")]
+    table_seq_order: VecDeque<String>,
     /// Conservative floor for `table_last_seq` entries evicted on cap overflow.
     #[cfg(feature = "state")]
     table_min_history_seq: u64,
@@ -330,8 +338,14 @@ impl ReadSetCache {
                     .or_default()
                     .insert(key.clone());
             }
-            if has_sql_deps {
-                st.sql_dep_entries.insert(key.clone());
+            for raw_k in &deps.sql_keys {
+                st.sql_key_deps
+                    .entry(raw_k.clone())
+                    .or_default()
+                    .insert(key.clone());
+            }
+            if !deps.sql_ranges.is_empty() {
+                st.sql_range_dep_entries.insert(key.clone());
             }
             st.entry_deps
                 .insert(key.clone(), (read_seq, sql_read_seq, deps));
@@ -362,26 +376,34 @@ impl ReadSetCache {
         let mut candidates: HashSet<String> = HashSet::new();
         for ch in &event.changes {
             let rk = ReadKey::new(&ch.table, &ch.key);
-            if st.row_last_seq.len() >= MAX_SEQ_HISTORY && !st.row_last_seq.contains_key(&rk) {
-                let floor = st.row_last_seq.values().copied().max().unwrap_or(0);
-                st.row_min_history_seq = st.row_min_history_seq.max(floor);
-                st.row_last_seq.clear();
+            if let Some(s) = st.row_last_seq.get_mut(&rk) {
+                *s = (*s).max(event.seq);
+            } else {
+                while st.row_last_seq.len() >= MAX_SEQ_HISTORY {
+                    let Some(oldest_rk) = st.row_seq_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(evicted_seq) = st.row_last_seq.remove(&oldest_rk) {
+                        st.row_min_history_seq = st.row_min_history_seq.max(evicted_seq);
+                    }
+                }
+                st.row_seq_order.push_back(rk.clone());
+                st.row_last_seq.insert(rk.clone(), event.seq);
             }
-            st.row_last_seq
-                .entry(rk.clone())
-                .and_modify(|s| *s = (*s).max(event.seq))
-                .or_insert(event.seq);
-            if st.table_last_seq.len() >= MAX_SEQ_HISTORY
-                && !st.table_last_seq.contains_key(&ch.table)
-            {
-                let floor = st.table_last_seq.values().copied().max().unwrap_or(0);
-                st.table_min_history_seq = st.table_min_history_seq.max(floor);
-                st.table_last_seq.clear();
+            if let Some(s) = st.table_last_seq.get_mut(&ch.table) {
+                *s = (*s).max(event.seq);
+            } else {
+                while st.table_last_seq.len() >= MAX_SEQ_HISTORY {
+                    let Some(oldest_tbl) = st.table_seq_order.pop_front() else {
+                        break;
+                    };
+                    if let Some(evicted_seq) = st.table_last_seq.remove(&oldest_tbl) {
+                        st.table_min_history_seq = st.table_min_history_seq.max(evicted_seq);
+                    }
+                }
+                st.table_seq_order.push_back(ch.table.clone());
+                st.table_last_seq.insert(ch.table.clone(), event.seq);
             }
-            st.table_last_seq
-                .entry(ch.table.clone())
-                .and_modify(|s| *s = (*s).max(event.seq))
-                .or_insert(event.seq);
 
             if !st.entry_deps.is_empty() {
                 if let Some(keys) = st.row_deps.get(&rk) {
@@ -457,11 +479,28 @@ impl ReadSetCache {
                 }
             }
         }
-        if st.sql_dep_entries.is_empty() {
+        if st.sql_key_deps.is_empty() && st.sql_range_dep_entries.is_empty() {
             return 0;
         }
-        let mut doomed = Vec::new();
-        for cache_key in &st.sql_dep_entries {
+        let mut candidates: HashSet<String> = HashSet::new();
+        for raw_k in touched_raw_keys {
+            if let Some(keys) = st.sql_key_deps.get(raw_k) {
+                candidates.extend(keys.iter().cloned());
+            }
+        }
+        let mut doomed: Vec<String> = Vec::new();
+        for cache_key in candidates {
+            if let Some((_, sql_rseq, _)) = st.entry_deps.get(&cache_key)
+                && (seq == 0 || *sql_rseq == 0 || *sql_rseq < seq)
+            {
+                doomed.push(cache_key);
+            }
+        }
+        let doomed_set: HashSet<String> = doomed.iter().cloned().collect();
+        for cache_key in &st.sql_range_dep_entries {
+            if doomed_set.contains(cache_key) {
+                continue;
+            }
             if let Some((_, sql_rseq, rs)) = st.entry_deps.get(cache_key)
                 && (seq == 0 || *sql_rseq == 0 || *sql_rseq < seq)
                 && rs.intersects_sql_keys(touched_raw_keys)
@@ -643,7 +682,15 @@ impl ReadSetCache {
                     }
                 }
             }
-            st.sql_dep_entries.remove(cache_key);
+            for raw_k in old.sql_keys {
+                if let Some(set) = st.sql_key_deps.get_mut(&raw_k) {
+                    set.remove(cache_key);
+                    if set.is_empty() {
+                        st.sql_key_deps.remove(&raw_k);
+                    }
+                }
+            }
+            st.sql_range_dep_entries.remove(cache_key);
         }
     }
 }
@@ -688,5 +735,47 @@ impl ResponseCache for RequestStore {
             self.sql_read_seq,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_resp(body: &str) -> CachedResponse {
+        CachedResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec().into(),
+            stored_ms: 0,
+            ttl: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn sql_inverted_index_invalidates_only_matching_keys() {
+        let cache = ReadSetCache::new_system();
+        let mut rs_a = ReadSet::default();
+        rs_a.record_sql_key(b"tbl:1".to_vec());
+        let mut rs_b = ReadSet::default();
+        rs_b.record_sql_key(b"tbl:2".to_vec());
+
+        cache.put_entry_at_seqs("k_a".into(), dummy_resp("a"), rs_a, 0, 1);
+        cache.put_entry_at_seqs("k_b".into(), dummy_resp("b"), rs_b, 0, 1);
+
+        let evicted = cache.invalidate_sql_change_at_seq(2, &[b"tbl:1".to_vec()]);
+        assert_eq!(evicted, 1);
+        assert!(cache.get_entry("k_a").is_none());
+        assert!(cache.get_entry("k_b").is_some());
+
+        // Stale concurrent insert at sql_read_seq = 1 for mutated key must be rejected.
+        let mut rs_stale = ReadSet::default();
+        rs_stale.record_sql_key(b"tbl:1".to_vec());
+        cache.put_entry_at_seqs("k_stale".into(), dummy_resp("stale"), rs_stale, 0, 1);
+        assert!(cache.get_entry("k_stale").is_none());
+
+        cache.clear();
+        assert_eq!(cache.entry_count.load(Ordering::Acquire), 0);
+        assert_eq!(cache.dep_count.load(Ordering::Acquire), 0);
     }
 }
