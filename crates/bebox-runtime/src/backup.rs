@@ -272,7 +272,7 @@ fn max_snap_seq(manifest: &BackupManifest) -> u64 {
         .max(manifest.snapshots.len() as u64)
 }
 
-fn create_private_temp_dir(parent: &Path, label: &str) -> Result<TempDirGuard, String> {
+pub(crate) fn create_private_temp_dir(parent: &Path, label: &str) -> Result<TempDirGuard, String> {
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("failed creating temp parent `{}`: {e}", parent.display()))?;
@@ -306,10 +306,10 @@ fn create_private_temp_dir(parent: &Path, label: &str) -> Result<TempDirGuard, S
     ))
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

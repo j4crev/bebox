@@ -943,7 +943,8 @@ impl BeboxEngine {
             CartridgeSource::new(cartridge).with_env_fallback(self.dev_env.load().as_ref().clone());
         let compiled = compile_project(&src, "bebox.toml")?;
         self.check_compiled_safety(&compiled, allow_looser)?;
-        CartridgeSlot::build_from_compiled(
+        let prev_workers = self.active_slot().workers.clone();
+        CartridgeSlot::build_from_compiled_reusing(
             &src,
             compiled,
             cartridge.manifest.version,
@@ -951,6 +952,7 @@ impl BeboxEngine {
             Arc::clone(&self.keys),
             &self.pku,
             seal_unversioned,
+            Some(prev_workers.as_ref()),
         )
     }
 

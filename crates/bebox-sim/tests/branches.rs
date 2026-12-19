@@ -646,6 +646,7 @@ async fn branch_outbound_policies_virtual_clock_and_ttl_reaping() {
         Ok(OutboundResponse {
             status: 200,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             body: json!({ "live_upstream": true, "method": req.method, "path": req.path }),
             body_base64: None,
         })

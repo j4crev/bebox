@@ -135,6 +135,7 @@ impl MockOutbound {
                 Ok(OutboundResponse {
                     status: 200,
                     headers: BTreeMap::new(),
+                    multi_headers: Vec::new(),
                     body: json!({
                         "mock": true,
                         "service": req.service,

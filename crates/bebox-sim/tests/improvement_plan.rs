@@ -460,6 +460,7 @@ handler = "handlers/fanout.ts#handle"
                     "content-type".to_string(),
                     "application/octet-stream".to_string(),
                 )]),
+                multi_headers: Vec::new(),
                 body: Value::Null,
                 body_base64: Some(encode_base64(&[0xca, 0xfe, 0xba, 0xbe])),
             })
@@ -467,6 +468,7 @@ handler = "handlers/fanout.ts#handle"
             Ok(OutboundResponse {
                 status: 200,
                 headers: BTreeMap::new(),
+                multi_headers: Vec::new(),
                 body: json!({ "ok": req.path }),
                 body_base64: None,
             })
@@ -498,6 +500,7 @@ impl bebox_runtime::OutboundExecutor for MockStreamOutbound {
         Ok(OutboundResponse {
             status: 200,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             body: Value::Null,
             body_base64: None,
         })
@@ -960,6 +963,7 @@ respond = { status = 200, json = { ok = true } }
             Ok(OutboundResponse {
                 status: 200,
                 headers: BTreeMap::new(),
+                multi_headers: Vec::new(),
                 body: json!({ "ok": true }),
                 body_base64: None,
             })
@@ -1113,6 +1117,7 @@ handler = "handlers/fast.rs#fast"
             Ok(OutboundResponse {
                 status: 200,
                 headers: BTreeMap::new(),
+                multi_headers: Vec::new(),
                 body: json!({ "drained": true }),
                 body_base64: None,
             })

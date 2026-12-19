@@ -59,12 +59,19 @@ class HandlerRequest:
 class HandlerResponse:
     status: int = 200
     headers: Dict[str, str] = field(default_factory=dict)
+    multi_headers: list[list[str]] = field(default_factory=list)
     json: Any = None
     text: Optional[str] = None
     body_base64: Optional[str] = None
 
+    def append_header(self, name: str, value: str) -> "HandlerResponse":
+        self.multi_headers.append([str(name), str(value)])
+        return self
+
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"status": int(self.status), "headers": self.headers}
+        if self.multi_headers:
+            out["multi_headers"] = [[str(k), str(v)] for k, v in self.multi_headers]
         if self.json is not None:
             out["json"] = self.json
         if self.text is not None:
@@ -72,6 +79,51 @@ class HandlerResponse:
         if self.body_base64 is not None:
             out["body_base64"] = self.body_base64
         return out
+
+
+class OutboundStream:
+    """Handle for reading and closing a streaming outbound HTTP response."""
+
+    def __init__(
+        self,
+        stream_id: int,
+        status: int,
+        headers: Dict[str, str],
+        caller: Callable[[str, Dict[str, Any]], Any],
+    ) -> None:
+        self.stream_id = int(stream_id)
+        self.status = int(status)
+        self.headers = dict(headers)
+        self._caller = caller
+        self._closed = False
+
+    def read(self, max_bytes: int = 65536) -> Optional[bytes]:
+        if self._closed:
+            return None
+        res = self._caller(
+            "fetch.stream.read",
+            {"stream_id": self.stream_id, "max_bytes": int(max_bytes)},
+        )
+        if isinstance(res, dict) and res.get("done"):
+            self._closed = True
+            return None
+        b64 = res.get("chunk_base64") if isinstance(res, dict) else None
+        if not isinstance(b64, str):
+            raise BeboxHostError("fetch.stream.read response missing `chunk_base64`")
+        return base64.b64decode(b64)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._caller("fetch.stream.close", {"stream_id": self.stream_id})
+
+    def __enter__(self) -> "OutboundStream":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.close()
+        return False
 
 
 def json_response(status: int, payload: Any, headers: Optional[Dict[str, str]] = None) -> HandlerResponse:
@@ -428,6 +480,57 @@ class BeboxContext:
         """Executes multiple declared `[outbound.<service>]` requests concurrently."""
         return list(self._caller("fetch_all", {"requests": requests}))
 
+    def fetch_stream_open(
+        self,
+        service: str,
+        method: str,
+        path: str,
+        headers: Optional[Dict[str, str]] = None,
+        body: Any = None,
+        body_text: Optional[str] = None,
+        body_base64: Optional[str] = None,
+    ) -> OutboundStream:
+        """Opens a streaming outbound response from a declared `[outbound.<service>]` endpoint."""
+        req: Dict[str, Any] = {
+            "service": service,
+            "method": method,
+            "path": path,
+            "headers": headers or {},
+            "body": body,
+        }
+        if body_text is not None:
+            req["body_text"] = body_text
+        if body_base64 is not None:
+            req["body_base64"] = body_base64
+        meta = self._caller("fetch.stream.open", req)
+        return OutboundStream(
+            stream_id=int(meta["stream_id"]),
+            status=int(meta.get("status", 200)),
+            headers=dict(meta.get("headers") or {}),
+            caller=self._caller,
+        )
+
+    def stream_start(self, status: int = 200, headers: Optional[Dict[str, str]] = None) -> bool:
+        """Begins streaming an HTTP response body to the client."""
+        return bool(
+            self._caller(
+                "stream.start",
+                {"status": int(status), "headers": dict(headers or {})},
+            )
+        )
+
+    def stream_write(self, chunk: Union[str, bytes, bytearray]) -> bool:
+        """Writes a UTF-8 text or raw binary chunk to the active response stream."""
+        if isinstance(chunk, (bytes, bytearray)):
+            arg = {"chunk_base64": base64.b64encode(bytes(chunk)).decode("ascii")}
+        else:
+            arg = {"chunk": str(chunk)}
+        return bool(self._caller("stream.write", arg))
+
+    def stream_close(self) -> bool:
+        """Closes the active response stream."""
+        return bool(self._caller("stream.close", {}))
+
     def call(self, name: str, args: Optional[Dict[str, Any]] = None) -> Any:
         return self._caller("call", {"name": name, "args": args or {}})
 
@@ -538,6 +641,7 @@ __all__ = [
     "HandlerRequest",
     "HandlerResponse",
     "JobsClient",
+    "OutboundStream",
     "SqlClient",
     "SqlTx",
     "StateClient",

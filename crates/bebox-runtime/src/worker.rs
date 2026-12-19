@@ -416,6 +416,14 @@ impl SupervisedWorker {
                 )
             })?;
             *guard = Some(child);
+            if let Some(ref url) = self.cfg.url {
+                wait_for_http_worker_ready(
+                    &self.name,
+                    url,
+                    guard.as_mut(),
+                    Duration::from_secs(5),
+                )?;
+            }
         }
         Ok(())
     }
@@ -636,12 +644,8 @@ impl SupervisedWorker {
                     })?
                     .map_err(|e| format!("HTTP worker request to `{url}` failed: {e}"))?;
             let status = resp.status().as_u16();
-            let mut out_headers = BTreeMap::new();
-            for (k, v) in resp.headers() {
-                if let Ok(s) = v.to_str() {
-                    out_headers.insert(k.as_str().to_string(), s.to_string());
-                }
-            }
+            let (out_headers, out_multi_headers) =
+                crate::outbound::collect_response_headers(resp.headers());
             let raw = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
                 http_body_util::Limited::new(resp.into_body(), MAX_WORKER_LINE_BYTES).collect(),
@@ -662,6 +666,7 @@ impl SupervisedWorker {
             Ok::<HandlerResponse, String>(HandlerResponse {
                 status,
                 headers: out_headers,
+                multi_headers: out_multi_headers,
                 json: json_val,
                 text: text_val,
                 body_base64: b64_val,
@@ -694,6 +699,59 @@ impl SupervisedWorker {
     }
 }
 
+fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
+    let uri: http::Uri = url.parse().ok()?;
+    let host = uri.host()?.trim_matches(['[', ']']).to_string();
+    let port = uri.port_u16().unwrap_or_else(|| {
+        if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        }
+    });
+    Some((host, port))
+}
+
+fn wait_for_http_worker_ready(
+    worker_name: &str,
+    url: &str,
+    child: Option<&mut Child>,
+    max_wait: Duration,
+) -> Result<(), String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    let Some((host, port)) = parse_http_host_port(url) else {
+        return Ok(());
+    };
+    let mut child = child;
+    let deadline = Instant::now() + max_wait;
+    let mut backoff = Duration::from_millis(20);
+    loop {
+        if let Some(c) = child.as_deref_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            return Err(format!(
+                "HTTP Tier 3 worker `{worker_name}` exited with {status} before accepting connections on `{url}`"
+            ));
+        }
+        if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+            for addr in addrs {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "HTTP Tier 3 worker `{worker_name}` did not become ready on `{url}` within {}ms",
+                max_wait.as_millis()
+            ));
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_millis(100));
+    }
+}
+
 fn percent_encode_qs(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -717,14 +775,45 @@ pub struct WorkerRuntime {
     ext_map: BTreeMap<String, String>,
 }
 
+fn resolve_worker_config(
+    cfg: &WorkerConfig,
+    project_root: Option<&std::path::Path>,
+) -> WorkerConfig {
+    let mut resolved_cfg = cfg.clone();
+    if let Some(root) = project_root {
+        resolved_cfg.cwd = Some(match &cfg.cwd {
+            Some(raw) => {
+                let p = std::path::Path::new(raw);
+                if p.is_absolute() {
+                    raw.clone()
+                } else {
+                    root.join(p).to_string_lossy().into_owned()
+                }
+            }
+            None => root.to_string_lossy().into_owned(),
+        });
+    }
+    resolved_cfg
+}
+
 impl WorkerRuntime {
     pub fn from_configs(configs: &BTreeMap<String, WorkerConfig>) -> Self {
-        Self::from_configs_with_root(configs, None)
+        Self::from_configs_reusing(configs, None, None)
     }
 
     pub fn from_configs_with_root(
         configs: &BTreeMap<String, WorkerConfig>,
         project_root: Option<&std::path::Path>,
+    ) -> Self {
+        Self::from_configs_reusing(configs, project_root, None)
+    }
+
+    /// Builds a [`WorkerRuntime`], reusing unchanged HTTP-mode `SupervisedWorker` instances
+    /// (live subprocess + keep-alive pool) from `previous` across Cartridge hot-swaps.
+    pub fn from_configs_reusing(
+        configs: &BTreeMap<String, WorkerConfig>,
+        project_root: Option<&std::path::Path>,
+        previous: Option<&WorkerRuntime>,
     ) -> Self {
         let mut workers = BTreeMap::new();
         let mut ext_map = BTreeMap::new();
@@ -732,23 +821,15 @@ impl WorkerRuntime {
             for ext in &cfg.extensions {
                 ext_map.insert(ext.clone(), name.clone());
             }
-            let mut resolved_cfg = cfg.clone();
-            if let Some(root) = project_root {
-                resolved_cfg.cwd = Some(match &cfg.cwd {
-                    Some(raw) => {
-                        let p = std::path::Path::new(raw);
-                        if p.is_absolute() {
-                            raw.clone()
-                        } else {
-                            root.join(p).to_string_lossy().into_owned()
-                        }
-                    }
-                    None => root.to_string_lossy().into_owned(),
-                });
-            }
+            let resolved_cfg = resolve_worker_config(cfg, project_root);
+            let reused = previous
+                .and_then(|prev| prev.workers.get(name))
+                .filter(|w| resolved_cfg.url.is_some() && w.cfg == resolved_cfg)
+                .cloned();
             workers.insert(
                 name.clone(),
-                Arc::new(SupervisedWorker::new(name.clone(), resolved_cfg)),
+                reused
+                    .unwrap_or_else(|| Arc::new(SupervisedWorker::new(name.clone(), resolved_cfg))),
             );
         }
         Self { workers, ext_map }
@@ -884,5 +965,57 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "worker watchdog took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn http_worker_reused_when_config_unchanged_and_replaced_when_changed() {
+        let mut cfgs = BTreeMap::new();
+        cfgs.insert(
+            "api".to_string(),
+            WorkerConfig {
+                extensions: vec![".api".to_string()],
+                command: vec!["/bin/true".to_string()],
+                url: Some("http://127.0.0.1:18080".to_string()),
+                cwd: None,
+                env: BTreeMap::new(),
+                pool_size: Some(2),
+            },
+        );
+        let rt1 = WorkerRuntime::from_configs_reusing(&cfgs, None, None);
+        let rt2 = WorkerRuntime::from_configs_reusing(&cfgs, None, Some(&rt1));
+        assert!(
+            Arc::ptr_eq(
+                rt1.workers.get("api").unwrap(),
+                rt2.workers.get("api").unwrap()
+            ),
+            "unchanged HTTP worker must be reused across hot-swaps"
+        );
+
+        let mut changed = cfgs.clone();
+        changed.get_mut("api").unwrap().url = Some("http://127.0.0.1:18081".to_string());
+        let rt3 = WorkerRuntime::from_configs_reusing(&changed, None, Some(&rt2));
+        assert!(
+            !Arc::ptr_eq(
+                rt2.workers.get("api").unwrap(),
+                rt3.workers.get("api").unwrap()
+            ),
+            "changed HTTP worker config must spawn a new SupervisedWorker"
+        );
+    }
+
+    #[test]
+    fn http_worker_readiness_detects_early_exit() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .expect("spawn exiting child");
+        let err = wait_for_http_worker_ready(
+            "bad",
+            "http://127.0.0.1:19999",
+            Some(&mut child),
+            Duration::from_secs(2),
+        )
+        .expect_err("exiting child must fail readiness check");
+        assert!(err.contains("exited"), "unexpected error: {err}");
     }
 }

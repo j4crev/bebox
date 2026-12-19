@@ -2,7 +2,6 @@
 
 mod scaffold;
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 
@@ -1022,26 +1021,9 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let extra_ca_bytes = match ca_cert {
-                Some(ref p) => match std::fs::read(p) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        eprintln!("error reading `--ca-cert` `{}`: {e}", p.display());
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => None,
-            };
-            let extra_slices: Vec<&[u8]> = extra_ca_bytes
-                .as_deref()
-                .map(|b| vec![b])
-                .unwrap_or_default();
-            let client = match build_https_client(&extra_slices, insecure) {
+            let client = match build_admin_https_client(ca_cert.as_deref(), insecure) {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error initializing HTTPS client: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(code) => return code,
             };
 
             let query = if allow_looser {
@@ -1104,26 +1086,9 @@ async fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
-            let extra_ca_bytes = match ca_cert {
-                Some(ref p) => match std::fs::read(p) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        eprintln!("error reading `--ca-cert` `{}`: {e}", p.display());
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => None,
-            };
-            let extra_slices: Vec<&[u8]> = extra_ca_bytes
-                .as_deref()
-                .map(|b| vec![b])
-                .unwrap_or_default();
-            let client = match build_https_client(&extra_slices, insecure) {
+            let client = match build_admin_https_client(ca_cert.as_deref(), insecure) {
                 Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error initializing HTTPS client: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(code) => return code,
             };
 
             let base = url.trim_end_matches('/');
@@ -1490,10 +1455,293 @@ async fn main() -> ExitCode {
 }
 
 const GITHUB_GIT_URL: &str = "https://github.com/j4crev/bebox";
+const GITHUB_REPO_SLUG: &str = "j4crev/bebox";
+#[cfg(test)]
 fn github_install_script_url(tag: &str) -> String {
     format!("https://raw.githubusercontent.com/j4crev/bebox/{tag}/install.sh")
 }
+fn github_release_asset_url(tag: &str, filename: &str) -> String {
+    format!("https://github.com/{GITHUB_REPO_SLUG}/releases/download/{tag}/{filename}")
+}
 const GITHUB_LATEST_RELEASE_URL: &str = "https://github.com/j4crev/bebox/releases/latest";
+
+fn release_target_triple() -> Result<&'static str, String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        (os, arch) => Err(format!(
+            "no prebuilt release binary for `{os}/{arch}`; use `bebox upgrade --from-source`"
+        )),
+    }
+}
+
+fn parse_sha256_sum(content: &str) -> Result<String, String> {
+    let token = content
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| "empty `.sha256` checksum file".to_string())?;
+    let lower = token.to_ascii_lowercase();
+    if lower.len() != 64 || !lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid SHA-256 digest `{token}` in `.sha256` file"
+        ));
+    }
+    Ok(lower)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn verify_sha256_hex(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual = sha256_hex(bytes);
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 mismatch for downloaded release archive (expected {expected}, got {actual})"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .skip_while(|&b| b == b' ')
+        .collect::<Vec<_>>();
+    let end = trimmed
+        .iter()
+        .position(|&b| b == b' ')
+        .unwrap_or(trimmed.len());
+    if end == 0 {
+        return Ok(0);
+    }
+    let s = std::str::from_utf8(&trimmed[..end])
+        .map_err(|_| "invalid non-UTF-8 octal field in release tar archive".to_string())?;
+    u64::from_str_radix(s, 8).map_err(|e| format!("invalid octal field `{s}` in tar archive: {e}"))
+}
+
+fn extract_tar_str(field: &[u8]) -> String {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).into_owned()
+}
+
+fn extract_bebox_from_tar_gz(archive_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    const MAX_TAR_BYTES: usize = 256 * 1024 * 1024;
+    let decoder = GzDecoder::new(archive_bytes);
+    let mut tar_bytes = Vec::new();
+    decoder
+        .take((MAX_TAR_BYTES + 1) as u64)
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| format!("failed decompressing release archive: {e}"))?;
+    if tar_bytes.len() > MAX_TAR_BYTES {
+        return Err("decompressed release archive exceeds 256 MiB safety limit".to_string());
+    }
+
+    let mut offset = 0usize;
+    while offset + 512 <= tar_bytes.len() {
+        let hdr = &tar_bytes[offset..offset + 512];
+        offset += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name = extract_tar_str(&hdr[0..100]);
+        let prefix = if &hdr[257..262] == b"ustar" {
+            extract_tar_str(&hdr[345..500])
+        } else {
+            String::new()
+        };
+        let full_name = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let clean = full_name.strip_prefix("./").unwrap_or(&full_name);
+        if clean.starts_with('/') || clean.split('/').any(|s| s == "..") {
+            return Err(format!(
+                "refusing unsafe entry path `{full_name}` in release archive"
+            ));
+        }
+        let size = usize::try_from(parse_tar_octal(&hdr[124..136])?)
+            .map_err(|_| "tar entry size overflows platform usize".to_string())?;
+        let typeflag = hdr[156];
+        let end = offset
+            .checked_add(size)
+            .filter(|&e| e <= tar_bytes.len())
+            .ok_or_else(|| "truncated release tar archive".to_string())?;
+        let is_regular = typeflag == 0 || typeflag == b'0';
+        if is_regular && clean == "bebox" {
+            return Ok(tar_bytes[offset..end].to_vec());
+        }
+        let padded = size.div_ceil(512).saturating_mul(512);
+        offset = offset
+            .checked_add(padded)
+            .filter(|&e| e <= tar_bytes.len())
+            .ok_or_else(|| "truncated release tar archive padding".to_string())?;
+    }
+
+    Err("release archive does not contain a `bebox` executable".to_string())
+}
+
+async fn https_get_bytes_following_redirects(
+    client: &HttpsClient,
+    start_url: &str,
+    user_agent: &str,
+    max_bytes: usize,
+) -> Result<Bytes, String> {
+    let mut url = start_url.to_string();
+    for _ in 0..6 {
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(&url)
+            .header("user-agent", user_agent)
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| format!("invalid URL `{url}`: {e}"))?;
+        let resp = client
+            .request(req)
+            .await
+            .map_err(|e| format!("GET `{url}` failed: {e}"))?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
+                .headers()
+                .get(http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("HTTP {} redirect from `{url}` missing Location", status))?;
+            if loc.starts_with("https://") {
+                url = loc.to_string();
+                continue;
+            }
+            return Err(format!(
+                "refusing non-HTTPS redirect `{loc}` while downloading release asset"
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!("GET `{url}` returned HTTP {}", status.as_u16()));
+        }
+        let collected = http_body_util::Limited::new(resp.into_body(), max_bytes)
+            .collect()
+            .await
+            .map_err(|e| format!("failed reading response body from `{url}`: {e}"))?;
+        return Ok(collected.to_bytes());
+    }
+    Err(format!("too many redirects downloading `{start_url}`"))
+}
+
+fn verify_gh_attestation(archive_bytes: &[u8], verify_mode: &str) -> Result<(), String> {
+    let mode = verify_mode.trim().to_ascii_lowercase();
+    if matches!(mode.as_str(), "0" | "false" | "off" | "skip") {
+        return Ok(());
+    }
+    let required = matches!(mode.as_str(), "1" | "true" | "require" | "on");
+    let gh_exists = std::process::Command::new("gh")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !gh_exists {
+        if required {
+            return Err(
+                "`--verify=1` requires the GitHub CLI (`gh`) to be installed and on PATH"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    let tmp_dir = std::env::temp_dir();
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = tmp_dir.join(format!("bebox-upgrade-{}-{ns}.tar.gz", std::process::id()));
+    std::fs::write(&tmp_path, archive_bytes)
+        .map_err(|e| format!("failed staging archive for attestation check: {e}"))?;
+    let status = std::process::Command::new("gh")
+        .args(["attestation", "verify"])
+        .arg(&tmp_path)
+        .args(["--repo", GITHUB_REPO_SLUG])
+        .status();
+    let _ = std::fs::remove_file(&tmp_path);
+    match status {
+        Ok(st) if st.success() => {
+            println!("bebox: GitHub build provenance attestation verified.");
+            Ok(())
+        }
+        Ok(st) => Err(format!("`gh attestation verify` failed with status {st}")),
+        Err(e) => Err(format!("failed running `gh attestation verify`: {e}")),
+    }
+}
+
+fn default_local_bin_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("bin"))
+}
+
+fn install_binary_atomic(
+    install_dir: &std::path::Path,
+    bin_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(install_dir).map_err(|e| {
+        format!(
+            "failed creating install directory `{}`: {e}",
+            install_dir.display()
+        )
+    })?;
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = install_dir.join(format!(".bebox.upgrade.{}.{ns}", std::process::id()));
+    let dest_path = install_dir.join("bebox");
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating temp binary `{}`: {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(bin_bytes).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed writing upgraded binary: {e}"));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed marking upgraded binary executable: {e}"));
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed installing binary to `{}`: {e}",
+            dest_path.display()
+        ));
+    }
+    Ok(dest_path)
+}
 
 fn extract_release_tag_from_location(location: &str) -> Option<String> {
     let trimmed = location.trim().trim_end_matches('/');
@@ -1833,47 +2081,87 @@ async fn run_upgrade(
         }
     }
 
-    // Pin the installer script to the resolved release tag instead of floating `main`.
-    let pinned_script_url = if resolved_tag.starts_with('v')
-        && resolved_tag
+    if !resolved_tag.starts_with('v')
+        || !resolved_tag
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        github_install_script_url(&resolved_tag)
-    } else {
-        eprintln!("error: refusing to fetch installer for invalid release tag `{resolved_tag}`");
+        eprintln!("error: refusing to fetch release assets for invalid tag `{resolved_tag}`");
         return ExitCode::FAILURE;
-    };
+    }
 
-    let req = match http::Request::builder()
-        .method(http::Method::GET)
-        .uri(&pinned_script_url)
-        .header("user-agent", &user_agent)
-        .body(Full::new(Bytes::new()))
-    {
-        Ok(r) => r,
+    let target = match release_target_triple() {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("error building upgrade request: {e}");
+            eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let script_bytes = match client.request(req).await {
-        Ok(resp) if resp.status().is_success() => match resp.into_body().collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(e) => {
-                eprintln!("failed reading installer script from {pinned_script_url}: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        Ok(resp) => {
-            eprintln!(
-                "failed downloading installer script from {pinned_script_url}: HTTP {}",
-                resp.status().as_u16()
-            );
+    let archive_name = format!("bebox-{target}.tar.gz");
+    let archive_url = github_release_asset_url(&resolved_tag, &archive_name);
+    let sha_url = github_release_asset_url(&resolved_tag, &format!("{archive_name}.sha256"));
+
+    println!("bebox: downloading {archive_name} ({resolved_tag})...");
+    let archive_bytes = match https_get_bytes_following_redirects(
+        &client,
+        &archive_url,
+        &user_agent,
+        128 * 1024 * 1024,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("failed downloading `{archive_url}`: {e}");
             return ExitCode::FAILURE;
         }
+    };
+    let sha_bytes = match https_get_bytes_following_redirects(
+        &client,
+        &sha_url,
+        &user_agent,
+        16 * 1024,
+    )
+    .await
+    {
+        Ok(b) => b,
         Err(e) => {
-            eprintln!("failed downloading installer script from {pinned_script_url}: {e}");
+            eprintln!("failed downloading checksum `{sha_url}`: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sha_text = match std::str::from_utf8(&sha_bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("checksum file `{sha_url}` is not valid UTF-8: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let expected_sha = match parse_sha256_sum(sha_text) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = verify_sha256_hex(&archive_bytes, &expected_sha) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("bebox: SHA-256 verified ({expected_sha}).");
+
+    let verify_mode = verify
+        .or_else(|| std::env::var("BEBOX_VERIFY").ok())
+        .unwrap_or_else(|| "auto".to_string());
+    if let Err(e) = verify_gh_attestation(&archive_bytes, &verify_mode) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let bin_bytes = match extract_bebox_from_tar_gz(&archive_bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error extracting release archive: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -1882,42 +2170,20 @@ async fn run_upgrade(
         install_dir,
         std::env::var("BEBOX_INSTALL_DIR").ok(),
         std::env::current_exe().ok(),
-    );
-
-    let mut sh = std::process::Command::new("sh");
-    sh.arg("-s")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    sh.env("BEBOX_VERSION", &resolved_tag);
-    if let Some(ref dir) = target_dir {
-        sh.env("BEBOX_INSTALL_DIR", dir);
-    }
-    if let Some(ref v) = verify {
-        sh.env("BEBOX_VERIFY", v);
-    }
-
-    let mut child = match sh.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("failed spawning `sh` to run installer: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(e) = stdin.write_all(&script_bytes)
-    {
-        eprintln!("failed streaming installer script to `sh`: {e}");
+    )
+    .or_else(default_local_bin_dir);
+    let Some(target_dir) = target_dir else {
+        eprintln!("error: could not determine install directory; pass `--install-dir <DIR>`");
         return ExitCode::FAILURE;
-    }
-    match child.wait() {
-        Ok(st) if st.success() => ExitCode::SUCCESS,
-        Ok(st) => {
-            eprintln!("upgrade installer exited with status {st}");
-            ExitCode::FAILURE
+    };
+
+    match install_binary_atomic(&target_dir, &bin_bytes) {
+        Ok(dest) => {
+            println!("bebox: installed {resolved_tag} to {}", dest.display());
+            ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("failed waiting for upgrade installer: {e}");
+            eprintln!("error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -2187,6 +2453,30 @@ fn parse_file_overrides(
 
 use bebox_abi::encode_base64;
 
+fn build_admin_https_client(
+    ca_cert: Option<&std::path::Path>,
+    insecure: bool,
+) -> Result<HttpsClient, ExitCode> {
+    let extra_ca_bytes = match ca_cert {
+        Some(p) => match std::fs::read(p) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("error reading `--ca-cert` `{}`: {e}", p.display());
+                return Err(ExitCode::FAILURE);
+            }
+        },
+        None => None,
+    };
+    let extra_slices: Vec<&[u8]> = extra_ca_bytes
+        .as_deref()
+        .map(|b| vec![b])
+        .unwrap_or_default();
+    build_https_client(&extra_slices, insecure).map_err(|e| {
+        eprintln!("error initializing HTTPS client: {e}");
+        ExitCode::FAILURE
+    })
+}
+
 async fn send_admin_branch_req(
     method: http::Method,
     endpoint: &str,
@@ -2196,26 +2486,9 @@ async fn send_admin_branch_req(
     content_type: Option<&str>,
     body: Bytes,
 ) -> ExitCode {
-    let extra_ca_bytes = match ca_cert {
-        Some(p) => match std::fs::read(p) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("error reading --ca-cert `{}`: {e}", p.display());
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-    let extra_slices: Vec<&[u8]> = extra_ca_bytes
-        .as_deref()
-        .map(|b| vec![b])
-        .unwrap_or_default();
-    let client = match build_https_client(&extra_slices, insecure) {
+    let client = match build_admin_https_client(ca_cert, insecure) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("error initializing HTTPS client: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
     let mut builder = http::Request::builder().method(method).uri(endpoint);
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
@@ -2434,5 +2707,55 @@ mod tests {
             parsed.command,
             Command::Upgrade { force: true, .. }
         ));
+    }
+
+    #[test]
+    fn native_upgrade_verifies_sha256_and_extracts_bebox_binary() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        assert_eq!(
+            github_release_asset_url("v0.9.0", "bebox-x86_64-unknown-linux-musl.tar.gz"),
+            "https://github.com/j4crev/bebox/releases/download/v0.9.0/bebox-x86_64-unknown-linux-musl.tar.gz"
+        );
+
+        let payload = b"#!/bin/sh\necho bebox\n";
+        let digest = sha256_hex(payload);
+        let parsed_sum = parse_sha256_sum(&format!("{digest}  bebox.tar.gz\n")).unwrap();
+        assert_eq!(parsed_sum, digest);
+        verify_sha256_hex(payload, &parsed_sum).unwrap();
+        assert!(verify_sha256_hex(b"tampered", &parsed_sum).is_err());
+
+        // Build a minimal valid ustar archive containing `LICENSE` and `bebox`.
+        let mut tar = Vec::new();
+        for (name, data) in [
+            ("LICENSE", b"MIT".as_slice()),
+            ("bebox", payload.as_slice()),
+        ] {
+            let mut hdr = [0u8; 512];
+            hdr[..name.len()].copy_from_slice(name.as_bytes());
+            hdr[100..108].copy_from_slice(b"0000755\0");
+            let size_oct = format!("{:011o}\0", data.len());
+            hdr[124..136].copy_from_slice(size_oct.as_bytes());
+            hdr[156] = b'0';
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            hdr[148..156].fill(b' ');
+            let sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(data);
+            let pad = (512 - (data.len() % 512)) % 512;
+            tar.resize(tar.len() + pad, 0);
+        }
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&tar).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let extracted = extract_bebox_from_tar_gz(&gz).expect("extract bebox from tar.gz");
+        assert_eq!(extracted, payload);
     }
 }

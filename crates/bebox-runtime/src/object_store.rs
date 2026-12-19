@@ -148,14 +148,34 @@ pub fn decode_envelope(blob: &[u8], key: Option<&[u8; 32]>) -> Result<Vec<u8>, S
     Ok(plaintext)
 }
 
+/// Object payload paired with its optional persisted MIME `content_type`.
+pub type StoredObject = (Vec<u8>, Option<String>);
+
 /// Transport-agnostic object storage backend used by `BackupManager`, `bebox restore`,
 /// and first-class `[blobs.<name>]` storage.
 pub trait ObjectStore: Send + Sync {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String>;
+    /// Stores an object together with an optional MIME `content_type`.
+    fn put_with_content_type(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        _content_type: Option<&str>,
+    ) -> Result<(), String> {
+        self.put(key, body)
+    }
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    /// Reads an object together with its persisted MIME `content_type`, if recorded.
+    fn get_with_content_type(&self, key: &str) -> Result<Option<StoredObject>, String> {
+        Ok(self.get(key)?.map(|b| (b, None)))
+    }
     /// Returns the object byte length if present without transferring the full payload.
     fn head(&self, key: &str) -> Result<Option<u64>, String> {
         Ok(self.get(key)?.map(|b| b.len() as u64))
+    }
+    /// Returns `(size, content_type)` if the object exists without transferring the full payload.
+    fn head_with_content_type(&self, key: &str) -> Result<Option<(u64, Option<String>)>, String> {
+        Ok(self.head(key)?.map(|s| (s, None)))
     }
     fn list(&self, prefix: &str) -> Result<Vec<String>, String>;
     fn delete(&self, key: &str) -> Result<(), String>;
@@ -317,10 +337,34 @@ impl LocalFsObjectStore {
         }
         Ok(p)
     }
+
+    fn meta_path(&self, key: &str) -> Result<PathBuf, String> {
+        let clean = key.trim_start_matches('/');
+        if clean.is_empty() || clean.contains('\0') || clean.contains('\\') {
+            return Err(format!("invalid object key `{key}`"));
+        }
+        let mut p = self.root.join(".bebox_meta");
+        for seg in clean.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("unsafe object key segment in `{key}`"));
+            }
+            p.push(seg);
+        }
+        Ok(p)
+    }
 }
 
 impl ObjectStore for LocalFsObjectStore {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        self.put_with_content_type(key, body, None)
+    }
+
+    fn put_with_content_type(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<(), String> {
         use std::io::Write;
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -360,6 +404,28 @@ impl ObjectStore for LocalFsObjectStore {
                 target.display()
             ));
         }
+
+        let meta_target = self.meta_path(key)?;
+        if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mp) = meta_target.parent() {
+                std::fs::create_dir_all(mp)
+                    .map_err(|e| format!("failed creating meta dir `{}`: {e}", mp.display()))?;
+                let meta_tmp =
+                    mp.join(format!(".bebox_meta_tmp_{}_{ns}_{seq}", std::process::id()));
+                std::fs::write(&meta_tmp, ct.as_bytes())
+                    .map_err(|e| format!("failed writing meta `{}`: {e}", meta_tmp.display()))?;
+                if let Err(e) = std::fs::rename(&meta_tmp, &meta_target) {
+                    let _ = std::fs::remove_file(&meta_tmp);
+                    return Err(format!(
+                        "failed renaming meta `{}` -> `{}`: {e}",
+                        meta_tmp.display(),
+                        meta_target.display()
+                    ));
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&meta_target);
+        }
         Ok(())
     }
 
@@ -372,6 +438,18 @@ impl ObjectStore for LocalFsObjectStore {
         }
     }
 
+    fn get_with_content_type(&self, key: &str) -> Result<Option<StoredObject>, String> {
+        let Some(bytes) = self.get(key)? else {
+            return Ok(None);
+        };
+        let meta_target = self.meta_path(key)?;
+        let ct = std::fs::read_to_string(&meta_target)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(Some((bytes, ct)))
+    }
+
     fn head(&self, key: &str) -> Result<Option<u64>, String> {
         let target = self.key_path(key)?;
         match std::fs::metadata(&target) {
@@ -379,6 +457,18 @@ impl ObjectStore for LocalFsObjectStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("failed stating `{}`: {e}", target.display())),
         }
+    }
+
+    fn head_with_content_type(&self, key: &str) -> Result<Option<(u64, Option<String>)>, String> {
+        let Some(size) = self.head(key)? else {
+            return Ok(None);
+        };
+        let meta_target = self.meta_path(key)?;
+        let ct = std::fs::read_to_string(&meta_target)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(Some((size, ct)))
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
@@ -391,6 +481,9 @@ impl ObjectStore for LocalFsObjectStore {
 
     fn delete(&self, key: &str) -> Result<(), String> {
         let target = self.key_path(key)?;
+        if let Ok(meta_target) = self.meta_path(key) {
+            let _ = std::fs::remove_file(&meta_target);
+        }
         match std::fs::remove_file(&target) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -444,6 +537,9 @@ fn collect_local_keys(
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         if path.is_dir() {
+            if dir == root && path.file_name().is_some_and(|n| n == ".bebox_meta") {
+                continue;
+            }
             collect_local_keys(root, &path, prefix, out)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
             let key = rel.to_string_lossy().replace('\\', "/");
@@ -460,6 +556,7 @@ fn collect_local_keys(
 pub struct SimObjectStore {
     bucket_name: String,
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    content_types: Arc<Mutex<BTreeMap<String, String>>>,
     offline: Arc<AtomicBool>,
     fail_next_puts: Arc<AtomicUsize>,
     put_count: Arc<AtomicUsize>,
@@ -512,6 +609,15 @@ impl SimObjectStore {
 
 impl ObjectStore for SimObjectStore {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        self.put_with_content_type(key, body, None)
+    }
+
+    fn put_with_content_type(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<(), String> {
         if self.offline.load(Ordering::SeqCst) {
             return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
         }
@@ -528,10 +634,14 @@ impl ObjectStore for SimObjectStore {
             }
         }
         self.put_count.fetch_add(1, Ordering::SeqCst);
-        self.objects
-            .lock()
-            .unwrap()
-            .insert(key.trim_start_matches('/').to_string(), body);
+        let k = key.trim_start_matches('/').to_string();
+        self.objects.lock().unwrap().insert(k.clone(), body);
+        let mut cts = self.content_types.lock().unwrap();
+        if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+            cts.insert(k, ct.to_string());
+        } else {
+            cts.remove(&k);
+        }
         Ok(())
     }
 
@@ -547,6 +657,19 @@ impl ObjectStore for SimObjectStore {
             .cloned())
     }
 
+    fn get_with_content_type(&self, key: &str) -> Result<Option<StoredObject>, String> {
+        let Some(bytes) = self.get(key)? else {
+            return Ok(None);
+        };
+        let ct = self
+            .content_types
+            .lock()
+            .unwrap()
+            .get(key.trim_start_matches('/'))
+            .cloned();
+        Ok(Some((bytes, ct)))
+    }
+
     fn head(&self, key: &str) -> Result<Option<u64>, String> {
         if self.offline.load(Ordering::SeqCst) {
             return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
@@ -557,6 +680,19 @@ impl ObjectStore for SimObjectStore {
             .unwrap()
             .get(key.trim_start_matches('/'))
             .map(|v| v.len() as u64))
+    }
+
+    fn head_with_content_type(&self, key: &str) -> Result<Option<(u64, Option<String>)>, String> {
+        let Some(size) = self.head(key)? else {
+            return Ok(None);
+        };
+        let ct = self
+            .content_types
+            .lock()
+            .unwrap()
+            .get(key.trim_start_matches('/'))
+            .cloned();
+        Ok(Some((size, ct)))
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
@@ -578,10 +714,9 @@ impl ObjectStore for SimObjectStore {
         if self.offline.load(Ordering::SeqCst) {
             return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
         }
-        self.objects
-            .lock()
-            .unwrap()
-            .remove(key.trim_start_matches('/'));
+        let k = key.trim_start_matches('/');
+        self.objects.lock().unwrap().remove(k);
+        self.content_types.lock().unwrap().remove(k);
         Ok(())
     }
 
@@ -756,12 +891,24 @@ impl S3ObjectStore {
         canonical_query: &str,
         body: Vec<u8>,
     ) -> Result<S3RawResponse, String> {
+        self.send_signed_raw_with_content_type(method, key, canonical_query, body, None)
+    }
+
+    fn send_signed_raw_with_content_type(
+        &self,
+        method: &str,
+        key: Option<&str>,
+        canonical_query: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<S3RawResponse, String> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, Some(canonical_query))?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let signed = sign_sigv4(
+        let ct_clean = content_type.map(str::trim).filter(|s| !s.is_empty());
+        let signed = sign_sigv4_with_content_type(
             method,
             &host,
             &canonical_uri,
@@ -771,6 +918,7 @@ impl S3ObjectStore {
             &self.access_key_id,
             &self.secret_access_key,
             self.session_token.as_deref(),
+            ct_clean,
             now_secs,
         );
 
@@ -781,6 +929,9 @@ impl S3ObjectStore {
             .header("x-amz-date", &signed.amz_date)
             .header("x-amz-content-sha256", &signed.payload_hash)
             .header("authorization", &signed.authorization);
+        if let Some(ct) = ct_clean {
+            req_builder = req_builder.header("content-type", ct);
+        }
         if let Some(ref tok) = self.session_token {
             req_builder = req_builder.header("x-amz-security-token", tok);
         }
@@ -847,7 +998,17 @@ fn run_s3_fut<F: std::future::Future<Output = Result<T, String>> + Send, T: Send
 
 impl ObjectStore for S3ObjectStore {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
-        let (status, resp_body) = self.send_signed("PUT", Some(key), "", body)?;
+        self.put_with_content_type(key, body, None)
+    }
+
+    fn put_with_content_type(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<(), String> {
+        let (status, _, resp_body) =
+            self.send_signed_raw_with_content_type("PUT", Some(key), "", body, content_type)?;
         if (200..300).contains(&status) {
             Ok(())
         } else {
@@ -859,12 +1020,17 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let (status, _, resp_body) = self.send_signed_raw("GET", Some(key), "", Vec::new())?;
+        Ok(self.get_with_content_type(key)?.map(|(b, _)| b))
+    }
+
+    fn get_with_content_type(&self, key: &str) -> Result<Option<StoredObject>, String> {
+        let (status, headers, resp_body) =
+            self.send_signed_raw("GET", Some(key), "", Vec::new())?;
         if status == 404 {
             return Ok(None);
         }
         if (200..300).contains(&status) {
-            Ok(Some(resp_body))
+            Ok(Some((resp_body, headers.get("content-type").cloned())))
         } else {
             Err(format!(
                 "S3 GET `{key}` failed (HTTP {status}): {}",
@@ -874,6 +1040,10 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn head(&self, key: &str) -> Result<Option<u64>, String> {
+        Ok(self.head_with_content_type(key)?.map(|(s, _)| s))
+    }
+
+    fn head_with_content_type(&self, key: &str) -> Result<Option<(u64, Option<String>)>, String> {
         let (status, headers, resp_body) =
             self.send_signed_raw("HEAD", Some(key), "", Vec::new())?;
         if status == 404 {
@@ -884,7 +1054,7 @@ impl ObjectStore for S3ObjectStore {
                 .get("content-length")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            Ok(Some(len))
+            Ok(Some((len, headers.get("content-type").cloned())))
         } else {
             Err(format!(
                 "S3 HEAD `{key}` failed (HTTP {status}): {}",
@@ -1045,6 +1215,7 @@ pub(crate) struct SigV4Headers {
     pub authorization: String,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sign_sigv4(
     method: &str,
@@ -1058,6 +1229,35 @@ pub(crate) fn sign_sigv4(
     session_token: Option<&str>,
     unix_secs: u64,
 ) -> SigV4Headers {
+    sign_sigv4_with_content_type(
+        method,
+        host,
+        canonical_uri,
+        canonical_query,
+        body,
+        region,
+        access_key_id,
+        secret_access_key,
+        session_token,
+        None,
+        unix_secs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_sigv4_with_content_type(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    body: &[u8],
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    content_type: Option<&str>,
+    unix_secs: u64,
+) -> SigV4Headers {
     let (date_stamp, amz_date) = format_amz_timestamps(unix_secs);
     let payload_hash = hex_lower(&Sha256::digest(body));
 
@@ -1066,6 +1266,9 @@ pub(crate) fn sign_sigv4(
         ("x-amz-content-sha256", payload_hash.clone()),
         ("x-amz-date", amz_date.clone()),
     ];
+    if let Some(ct) = content_type {
+        headers.push(("content-type", ct.to_string()));
+    }
     if let Some(tok) = session_token {
         headers.push(("x-amz-security-token", tok.to_string()));
     }
@@ -1288,5 +1491,87 @@ mod tests {
         let sig = url.rsplit("X-Amz-Signature=").next().unwrap();
         assert_eq!(sig.len(), 64);
         assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn content_type_persists_in_local_fs_and_sim_stores_and_list_hides_meta() {
+        let dir = crate::backup::create_private_temp_dir(&std::env::temp_dir(), "blob-ct").unwrap();
+        let fs_store = LocalFsObjectStore::new(dir.path()).unwrap();
+        fs_store
+            .put_with_content_type(
+                "docs/a.bin",
+                b"hello".to_vec(),
+                Some("application/vnd.custom+bin"),
+            )
+            .unwrap();
+        let (bytes, ct) = fs_store
+            .get_with_content_type("docs/a.bin")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(ct.as_deref(), Some("application/vnd.custom+bin"));
+        let (sz, head_ct) = fs_store
+            .head_with_content_type("docs/a.bin")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sz, 5);
+        assert_eq!(head_ct.as_deref(), Some("application/vnd.custom+bin"));
+        assert_eq!(fs_store.list("").unwrap(), vec!["docs/a.bin"]);
+        // Overwriting without content_type clears the stale sidecar.
+        fs_store
+            .put_with_content_type("docs/a.bin", b"world".to_vec(), None)
+            .unwrap();
+        assert_eq!(
+            fs_store
+                .get_with_content_type("docs/a.bin")
+                .unwrap()
+                .unwrap()
+                .1,
+            None
+        );
+        fs_store
+            .put_with_content_type("docs/b.bin", b"x".to_vec(), Some("image/webp"))
+            .unwrap();
+        fs_store.delete("docs/b.bin").unwrap();
+        assert!(!fs_store.meta_path("docs/b.bin").unwrap().exists());
+
+        let sim = SimObjectStore::new();
+        sim.put_with_content_type("k", b"123".to_vec(), Some("text/csv"))
+            .unwrap();
+        assert_eq!(
+            sim.get_with_content_type("k")
+                .unwrap()
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("text/csv")
+        );
+        assert_eq!(
+            sim.head_with_content_type("k").unwrap().unwrap(),
+            (3, Some("text/csv".to_string()))
+        );
+        sim.delete("k").unwrap();
+        assert!(sim.get_with_content_type("k").unwrap().is_none());
+    }
+
+    #[test]
+    fn sigv4_signs_content_type_when_present() {
+        let s = sign_sigv4_with_content_type(
+            "PUT",
+            "example.r2.cloudflarestorage.com",
+            "/my-bucket/file.bin",
+            "",
+            b"abc",
+            "auto",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+            None,
+            Some("image/webp"),
+            1_700_000_000,
+        );
+        assert!(
+            s.authorization
+                .contains("SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date")
+        );
     }
 }

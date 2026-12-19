@@ -65,6 +65,10 @@ pub struct HandlerResponse {
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Multi-value HTTP response headers (e.g. repeated `Set-Cookie` or `Link` headers).
+    /// When a header name appears here, its entries supersede the single-value entry in `headers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +82,7 @@ impl HandlerResponse {
         Self {
             status,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             json: Some(value),
             text: None,
             body_base64: None,
@@ -88,6 +93,7 @@ impl HandlerResponse {
         Self {
             status,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             json: None,
             text: Some(body.into()),
             body_base64: None,
@@ -98,6 +104,7 @@ impl HandlerResponse {
         Self {
             status,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             json: None,
             text: None,
             body_base64: Some(encode_base64(body)),
@@ -116,6 +123,12 @@ impl HandlerResponse {
         self.headers.insert(name.into(), value.into());
         self
     }
+
+    /// Appends a multi-value header (e.g. `Set-Cookie`, `Link`) without overwriting earlier values.
+    pub fn append_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.multi_headers.push((name.into(), value.into()));
+        self
+    }
 }
 
 /// Response from a declared `[outbound.<name>]` HTTP service call.
@@ -124,10 +137,117 @@ pub struct OutboundResponse {
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_base64: Option<String>,
+}
+
+/// Metadata returned when opening a streaming outbound response (`BeboxContext::fetch_stream_open`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundStreamMeta {
+    pub stream_id: u64,
+    pub status: u16,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Handle for incrementally reading and closing a streaming outbound HTTP response.
+pub struct OutboundByteStream {
+    meta: OutboundStreamMeta,
+    closed: bool,
+}
+
+impl OutboundByteStream {
+    pub fn stream_id(&self) -> u64 {
+        self.meta.stream_id
+    }
+
+    pub fn status(&self) -> u16 {
+        self.meta.status
+    }
+
+    pub fn headers(&self) -> &BTreeMap<String, String> {
+        &self.meta.headers
+    }
+
+    pub fn meta(&self) -> &OutboundStreamMeta {
+        &self.meta
+    }
+
+    /// Reads the next chunk (up to `max_bytes`), returning `Ok(None)` at EOF.
+    pub fn read(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+        if self.closed {
+            return Ok(None);
+        }
+        let v = host_call(
+            "fetch.stream.read",
+            &json!({
+                "stream_id": self.meta.stream_id,
+                "max_bytes": max_bytes,
+            }),
+        )?;
+        if v.get("done").and_then(Value::as_bool) == Some(true) {
+            self.closed = true;
+            return Ok(None);
+        }
+        let Some(b64) = v.get("chunk_base64").and_then(Value::as_str) else {
+            return Err("fetch.stream.read response missing `chunk_base64`".to_string());
+        };
+        decode_base64(b64).map(Some)
+    }
+
+    /// Explicitly closes the upstream response stream.
+    pub fn close(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        self.closed = true;
+        let _ = host_call(
+            "fetch.stream.close",
+            &json!({ "stream_id": self.meta.stream_id }),
+        )?;
+        Ok(())
+    }
+}
+
+/// Handle for incrementally streaming an HTTP response body from a handler.
+pub struct ResponseStream<'a> {
+    _ctx: &'a BeboxContext,
+}
+
+impl ResponseStream<'_> {
+    /// Begins streaming with the given HTTP status code and response headers.
+    pub fn start(&self, status: u16, headers: &BTreeMap<String, String>) -> Result<(), String> {
+        let _ = host_call(
+            "stream.start",
+            &json!({ "status": status, "headers": headers }),
+        )?;
+        Ok(())
+    }
+
+    /// Writes a UTF-8 text chunk to the response stream.
+    pub fn write(&self, chunk: &str) -> Result<(), String> {
+        let _ = host_call("stream.write", &json!({ "chunk": chunk }))?;
+        Ok(())
+    }
+
+    /// Writes a raw binary chunk to the response stream.
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let _ = host_call(
+            "stream.write",
+            &json!({ "chunk_base64": encode_base64(bytes) }),
+        )?;
+        Ok(())
+    }
+
+    /// Finishes the response stream.
+    pub fn close(&self) -> Result<(), String> {
+        let _ = host_call("stream.close", &json!({}))?;
+        Ok(())
+    }
 }
 
 impl OutboundResponse {
@@ -307,6 +427,46 @@ impl BeboxContext {
     pub fn fetch_all(&self, requests: &[Value]) -> Result<Vec<OutboundResponse>, String> {
         let v = host_call("fetch_all", &json!({ "requests": requests }))?;
         serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    /// Opens a streaming response from a declared `[outbound.<service>]` endpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_stream_open(
+        &self,
+        service: &str,
+        method: &str,
+        path: &str,
+        headers: &BTreeMap<String, String>,
+        body: Option<&Value>,
+        body_text: Option<&str>,
+        body_base64: Option<&str>,
+    ) -> Result<OutboundByteStream, String> {
+        let mut req = json!({
+            "service": service,
+            "method": method,
+            "path": path,
+            "headers": headers,
+            "body": body,
+        });
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(t) = body_text {
+                obj.insert("body_text".to_string(), Value::String(t.to_string()));
+            }
+            if let Some(b64) = body_base64 {
+                obj.insert("body_base64".to_string(), Value::String(b64.to_string()));
+            }
+        }
+        let v = host_call("fetch.stream.open", &req)?;
+        let meta: OutboundStreamMeta = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        Ok(OutboundByteStream {
+            meta,
+            closed: false,
+        })
+    }
+
+    /// Returns a handle for streaming incremental HTTP response chunks to the client.
+    pub fn stream(&self) -> ResponseStream<'_> {
+        ResponseStream { _ctx: self }
     }
 
     /// Runs a durable execution step journaled durably in `SystemDb` WAL by
@@ -1048,6 +1208,15 @@ mod tests {
         assert_eq!(
             decode_base64(resp_val["body_base64"].as_str().unwrap()).unwrap(),
             raw_bytes
+        );
+
+        let multi = HandlerResponse::text(200, "ok")
+            .append_header("set-cookie", "a=1")
+            .append_header("set-cookie", "b=2");
+        let multi_val = serde_json::to_value(&multi).unwrap();
+        assert_eq!(
+            multi_val["multi_headers"],
+            json!([["set-cookie", "a=1"], ["set-cookie", "b=2"]])
         );
     }
 }

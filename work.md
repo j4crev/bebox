@@ -148,7 +148,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **HTTP-mode Tier 3 workers & stdio pool timeout**
   - **Location:** `crates/bebox-runtime/src/worker.rs`
   - **Fix:** Appended percent-encoded `req.query` in `invoke_http`, sent `raw_body_base64` when present, checked `content-type` case-insensitively, capped HTTP worker response body at `MAX_WORKER_LINE_BYTES` (with timeout), preserved binary bodies via `body_base64`, fixed `CurrentThread` deadlock, and passed caller `timeout_ms` to `checkout_stdio`.
-  - *Follow-up (kept separate):* reusing unchanged HTTP `SupervisedWorker` instances across hot-swaps with readiness polling. *(Done: replaced per-request stdio watchdog OS threads with one global shared `bebox-worker-watchdog` timer thread in `worker.rs`.)*
+  - *Done:* reused unchanged HTTP `SupervisedWorker` instances across hot-swaps via `WorkerRuntime::from_configs_reusing` (keyed by `(name, WorkerConfig)` when `url` is set) and added bounded TCP readiness polling with early-exit detection in `ensure_http_child`. *(Also replaced per-request stdio watchdog OS threads with one global shared `bebox-worker-watchdog` timer thread in `worker.rs`.)*
 
 - [x] **Scheduler edge cases**
   - **Location:** `crates/bebox-runtime/src/scheduler.rs`, `crates/bebox-core/src/system_db.rs`
@@ -209,13 +209,13 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
   - **Fix:** Added `is_ascii()` checks before byte slicing and validated exact calendar days-in-month (including leap years) in both parsers.
 - [x] **Outbound mixed percent-encoded traversal** — `crates/bebox-runtime/src/outbound.rs`
   - **Fix:** Rejected encoded path separators (`%2f`, `%5c`) and decoded `%2e`/`%2E` before checking `..` segments.
-  - *Follow-up:* preserving multi-value duplicate HTTP headers (`Set-Cookie`, `Link`) instead of collapsing into `BTreeMap<String, String>`.
+  - *Done:* preserved multi-value duplicate HTTP headers (`Set-Cookie`, `Link`) via `multi_headers: Vec<(String, String)>` on `HandlerResponse` and `OutboundResponse` (wired through `outbound.rs`, `worker.rs`, `pipeline_host.rs`, and Rust/Python/Go SDKs) while keeping `headers: BTreeMap<String, String>` backwards-compatible.
 - [x] **`sql.tx` retries on any `"conflict"` substring across runtimes/SDKs** — `crates/bebox-runtime/src/engine/cap_host.rs`, `js.rs`, `sql_bridge.rs`, `sdk/rust/src/lib.rs`, `sdk/python/bebox/__init__.py`, `sdk/go/bebox.go`, `sdk/python/tests/test_bebox.py`
   - **Fix:** Prefixed host SSI conflict errors with `[SSI_CONFLICT]` in `sql_tx_query`/`sql_tx_commit` and updated JS, Rust, Python, and Go `sql.tx` retry loops to match `[SSI_CONFLICT]` rather than any substring containing `"conflict"`.
 - [x] **SDK correctness & parity updates:**
-  - Go (`sdk/go/host_wasm.go`, `bebox.go`): called `clear(pinnedBuffers)` in `beboxReset()`; added `RawBodyBase64` (`RawBodyBytes`/`RawBodyText`), `BodyBase64` (`Bytes`/`BytesWithContentType` & `OutboundResponse.Bytes`), `BodyText`/`BodyBase64` on `OutboundRequest`, `BlobsClient`, `WsClient`, `JobsClient`, `WorkflowsClient`, `WorkflowRunContext`, `SQLTx.Enqueue`, and `Context.FetchAll`. *(Follow-up: streaming.)*
-  - Python (`sdk/python/bebox/__init__.py`): recognized `"body_base64" in res` in `dispatch()`, exported all clients + `bytes_response` + `WorkflowRunContext` in `__all__`, and added `WorkflowRunContext` (`ctx.workflow.sleep`/`wait_event`), `SqlTx.enqueue()`, and `body_text`/`body_base64` on `fetch()`. *(Follow-up: streaming.)*
-  - Rust (`sdk/rust/src/lib.rs`): added `HandlerResponse::bytes_with_content_type`, `BeboxContext::fetch_with_options` (`headers`/`body_text`/`body_base64`), and `WsClient::broadcast_bytes`. *(Follow-up: streaming.)*
+  - Go (`sdk/go/host_wasm.go`, `bebox.go`): called `clear(pinnedBuffers)` in `beboxReset()`; added `RawBodyBase64` (`RawBodyBytes`/`RawBodyText`), `BodyBase64` (`Bytes`/`BytesWithContentType` & `OutboundResponse.Bytes`), `BodyText`/`BodyBase64` on `OutboundRequest`, `BlobsClient`, `WsClient`, `JobsClient`, `WorkflowsClient`, `WorkflowRunContext`, `SQLTx.Enqueue`, `Context.FetchAll`, `MultiHeaders`/`AppendHeader`, and streaming (`FetchStreamOpen`, `OutboundStream`, `StreamStart`, `StreamWrite`, `StreamWriteBytes`, `StreamClose`).
+  - Python (`sdk/python/bebox/__init__.py`): recognized `"body_base64" in res` in `dispatch()`, exported all clients + `bytes_response` + `OutboundStream` + `WorkflowRunContext` in `__all__`, and added `WorkflowRunContext` (`ctx.workflow.sleep`/`wait_event`), `SqlTx.enqueue()`, `body_text`/`body_base64` on `fetch()`, `multi_headers`/`append_header`, and streaming (`fetch_stream_open`, `OutboundStream`, `stream_start`, `stream_write`, `stream_close`).
+  - Rust (`sdk/rust/src/lib.rs`): added `HandlerResponse::bytes_with_content_type`, `HandlerResponse::append_header`/`multi_headers`, `BeboxContext::fetch_with_options` (`headers`/`body_text`/`body_base64`), `WsClient::broadcast_bytes`, and streaming (`OutboundStreamMeta`, `OutboundByteStream`, `ResponseStream`, `fetch_stream_open`, `stream`).
   - C (`sdk/c/bebox.h`) & Zig (`sdk/zig/bebox.zig`): fixed `bebox_alloc(0)` past-the-end pointer, added `bebox_reset()` stub under `BEBOX_USE_MALLOC`, and added `--export=bebox_reset` to Zig doc comment.
   - JS/TS (`sdk/js/index.d.ts`, `test.d.ts`, `crates/bebox-sim/src/runner.rs`): added missing `StateCallResult.outcome` variants and `next_cursor` on `StateClient.list`; added `toBeUndefined()` to `@bebox/test` types and runner.
 - [x] **`tier0.rs` arithmetic associativity, `sanitize_ident` keywords & `boxc.rs` module collisions** — `crates/bebox-core/src/tier0.rs`, `boxc.rs`
@@ -226,7 +226,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
   - **Fix:** Derived distinct deterministic restart seeds from `(seed, restarts)` in `sim.restart`; preserved explicit `json: null` bodies in `sim.fetch`; made `SimClock::advance_ms` saturating via CAS loop.
 - [x] **`js_graph.rs` `import async` & `package.json` subpath `exports`** — `crates/bebox-core/src/config/js_graph.rs`
   - **Fix:** Guarded `export`-only keyword break with `!is_import` and consulted `package.json` `exports["./<subpath>"]` for bare subpath imports.
-  - *Follow-up:* replacing naive lexer with AST-based import extraction (regex literals, nested template literals, UTF-8 escapes).
+  - *Done:* added optional `bebox-core/js-ast` (`oxc_allocator`, `oxc_ast`, `oxc_parser`, `oxc_span` `0.161.0`, enabled by `bebox-runtime/js`) for exact AST-based import/re-export extraction (keeping the lightweight lexer fallback for slim builds without `js-ast`).
 - [x] **`FsSource::list` symlink cycle stack overflow** — `crates/bebox-core/src/config/source.rs`
   - **Fix:** Tracked visited canonical directories in a `HashSet<PathBuf>` inside `collect_dir`.
 
@@ -255,7 +255,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
   - **Location:** `crates/bebox/src/main.rs`, `crates/bebox-runtime/src/server.rs`, `cluster.rs`, `branch.rs`
   - **Fix:** Reused `bebox_abi::encode_base64` in `main.rs` and `server.rs`, re-exported `bebox_abi::decode_base64` in `branch.rs`, and replaced manual `hmac_sha256` in `cluster.rs` with `ring::hmac`.
   - *Note:* `DirArchive` now writes compact little-endian binary framing (`BBXDIR01`) with backwards-compatible legacy JSON decoding (`backup.rs`), and `server.rs` (3,311 lines) has been split into `server/{mod,companion,admin,streams,ws}.rs`.
-  - *Follow-up (kept separate):* deduplicating CLI admin HTTP helpers and `[[stream]]`/`[[ws]]` config resolution.
+  - *Done:* extracted shared `build_admin_https_client` helper (`crates/bebox/src/main.rs`) and shared `synthesize_preflight_route` helper for `[[stream]]`/`[[ws]]` (`crates/bebox-core/src/config/mod.rs`); replaced the `sh -s` installer pipe in `bebox upgrade` with native Rust download, `sha2` SHA-256 verification, optional `gh attestation verify`, pure-Rust `.tar.gz` extraction (`flate2`), and atomic `0o755` + `rename` install; moved `acme.rs` FS I/O onto `tokio::task::spawn_blocking`.
 
 - [x] **Small UX/correctness polish**
   - Rejected empty `state_table = ""` / `sql_table = ""` and required `path.starts_with('/')` on `[[stream]]` (`config/mod.rs`).
@@ -267,4 +267,5 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
   - Fixed redundant `sink.started` check (`dispatch.rs:769`) and logged `write_guest_allocated` errors (`wasm.rs:592`).
   - Fixed Go worker build stage command hardcoding (`image.rs`), batched `delete_outbox` into a single `DELETE ... WHERE id IN (...)` transaction/proposal (`sql_bridge.rs`), preserved `u64 > i64::MAX` losslessly as string in `json_to_rode_json` (`sql_bridge.rs`), recorded live/readonly `fetch_stream_open` calls in `br.outbox.outbound_calls` (`cap_host.rs`), handled `workflow_wait_event` `Some(0)` as immediate timeout (`cap_host.rs`), capped `open_outbound_streams` at 32 per request (`cap_host.rs`), bounded `state_wal_history` at 50,000 entries (`deploy.rs`), and retained unknown-queue outbox entries instead of deleting them (`dispatch.rs`).
   - *Note on `docs/reference.md:69`:* that table is strictly the `{env.VAR}` expansion allowlist (integer `max_object_bytes` and bool `force_path_style` are already documented in the detailed `[blobs.<name>]` table at line 714).
-  - *Remaining follow-ups (intentionally deferred):* `blob_put`/`blob_get` custom `content_type`, `shadow_pair` MVCC pin timing (`dispatch.rs`), and `RequestHost::background` inline await (`pipeline_host.rs`).
+  - *Done:* persisted custom `content_type` for `blob_put`/`blob_get`/`blob_head` across `LocalFsObjectStore` (`.bebox_meta/` sidecars hidden from `list()` and deleted on `delete()`), `SimObjectStore`, `S3ObjectStore` (SigV4-signed `content-type` header), and `BeboxBranch` (`blob_content_types` CoW overlay).
+  - *Deferred until user demand:* follower forwarding vs node-local for read-only `GET /_bebox/jobs`, `/crons`, `/workflows`, `/backup/status`; `DevReloader::last_snapshot` retry behavior on transient errors; `shadow_pair` MVCC pin timing (`dispatch.rs`); `RequestHost::background` inline await (`pipeline_host.rs`); optional `SystemDb` `request_id` clock (low value).

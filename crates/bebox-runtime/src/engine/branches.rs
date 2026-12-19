@@ -321,13 +321,14 @@ impl BeboxEngine {
                 .as_ref()
                 .map_or(0, |p| p.clock_offset_ms.load(Ordering::Relaxed));
 
-            let (init_blob_overlay, init_blob_bytes) = match &parent_branch {
+            let (init_blob_overlay, init_blob_cts, init_blob_bytes) = match &parent_branch {
                 Some(p) => {
                     let map = p.blob_overlay.lock().unwrap().clone();
+                    let cts = p.blob_content_types.lock().unwrap().clone();
                     let bytes = p.blob_overlay_bytes.load(Ordering::Relaxed);
-                    (map, bytes)
+                    (map, cts, bytes)
                 }
-                None => (BTreeMap::new(), 0),
+                None => (BTreeMap::new(), BTreeMap::new(), 0),
             };
 
             let branch = Arc::new(BeboxBranch {
@@ -355,6 +356,7 @@ impl BeboxEngine {
                 inflight_idem: Mutex::new(HashSet::new()),
                 rate_limits: Mutex::new(HashMap::new()),
                 blob_overlay: Mutex::new(init_blob_overlay),
+                blob_content_types: Mutex::new(init_blob_cts),
                 state_overlay_bytes: AtomicUsize::new(init_state_bytes),
                 sql_overlay_bytes: AtomicUsize::new(init_sql_bytes),
                 outbox_bytes: AtomicUsize::new(0),

@@ -135,7 +135,7 @@ pub fn discover_js_module_graph(
         let Some(text) = source.read_text(&file) else {
             continue;
         };
-        for spec in extract_static_esm_specifiers(&text) {
+        for spec in extract_static_esm_specifiers_for_path(&file, &text) {
             let mut consulted_manifests = Vec::new();
             let resolved = resolve_js_module_specifier(
                 &file,
@@ -264,8 +264,95 @@ fn extract_pkg_json_entries(pkg: &serde_json::Value) -> Vec<String> {
 }
 
 /// Extracts static ESM `import ... from "..."`, `import "..."`, and `export ... from "..."`
-/// module specifiers while skipping comments, strings, template literals, and `import/export type`.
+/// module specifiers while skipping comments, strings, template literals, regex literals, and
+/// `import/export type`.
+///
+/// Uses `oxc_parser` AST traversal when the `js-ast` feature is enabled, and falls back to the
+/// lightweight lexer when slim builds disable `js-ast`.
 pub fn extract_static_esm_specifiers(src: &str) -> Vec<String> {
+    extract_static_esm_specifiers_for_path("module.ts", src)
+}
+
+/// Path-aware variant of [`extract_static_esm_specifiers`] so `.js`/`.mjs` and `.ts`/`.mts`
+/// files are parsed with the matching ECMAScript/TypeScript grammar.
+pub fn extract_static_esm_specifiers_for_path(path: &str, src: &str) -> Vec<String> {
+    #[cfg(feature = "js-ast")]
+    {
+        if let Some(specs) = extract_static_esm_specifiers_ast(path, src) {
+            return specs;
+        }
+    }
+    let _ = path;
+    extract_static_esm_specifiers_lex(src)
+}
+
+#[cfg(feature = "js-ast")]
+fn extract_static_esm_specifiers_ast(path: &str, src: &str) -> Option<Vec<String>> {
+    use oxc_allocator::Allocator;
+    use oxc_ast::ast::{ImportDeclarationSpecifier, Statement};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let source_type = SourceType::from_path(path)
+        .unwrap_or_else(|_| SourceType::ts())
+        .with_module(true);
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, src, source_type).parse();
+    if ret.fatal_error {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for stmt in &ret.program.body {
+        match stmt {
+            Statement::ImportDeclaration(decl) => {
+                if decl.import_kind.is_type() {
+                    continue;
+                }
+                if let Some(specs) = &decl.specifiers
+                    && !specs.is_empty()
+                    && specs.iter().all(|s| {
+                        matches!(
+                            s,
+                            ImportDeclarationSpecifier::ImportSpecifier(sp)
+                                if sp.import_kind.is_type()
+                        )
+                    })
+                {
+                    continue;
+                }
+                if let Some(spec) = decl.source.value.as_str() {
+                    out.push(spec.to_string());
+                }
+            }
+            Statement::ExportFromDeclaration(decl) => {
+                if decl.export_kind.is_type() {
+                    continue;
+                }
+                if !decl.specifiers.is_empty()
+                    && decl.specifiers.iter().all(|sp| sp.export_kind.is_type())
+                {
+                    continue;
+                }
+                if let Some(spec) = decl.source.value.as_str() {
+                    out.push(spec.to_string());
+                }
+            }
+            Statement::ExportAllDeclaration(decl) => {
+                if decl.export_kind.is_type() {
+                    continue;
+                }
+                if let Some(spec) = decl.source.value.as_str() {
+                    out.push(spec.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn extract_static_esm_specifiers_lex(src: &str) -> Vec<String> {
     #[derive(Debug)]
     enum Tok {
         Ident(String),
@@ -440,4 +527,52 @@ pub fn extract_static_esm_specifiers(src: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_static_esm_specifiers_for_path;
+
+    #[test]
+    fn extracts_static_esm_specifiers_and_ignores_non_runtime_forms() {
+        let src = r#"
+// import fake from "./comment.ts";
+/* export { nope } from "./block-comment.ts"; */
+import "@bebox/sdk";
+import type { User } from "./types.ts";
+import { type Id } from "./only-type.ts";
+import { type Foo, realFn } from "./mixed.ts";
+import "./side-effect.js";
+export { helper } from "./reexport.ts";
+export * from "./barrel.ts";
+export type { Public } from "./type-barrel.ts";
+export * as ns from "./ns.ts";
+const re = /import x from "regex.ts"/;
+const tpl = `hello ${`nested ${"import y from './tpl.ts'"}`} end`;
+const dyn = () => import("./dynamic.ts");
+const meta = import.meta.url;
+const s = "import z from './str.ts'";
+"#;
+        let specs = extract_static_esm_specifiers_for_path("handler.ts", src);
+        #[cfg(feature = "js-ast")]
+        assert_eq!(
+            specs,
+            vec![
+                "@bebox/sdk",
+                "./mixed.ts",
+                "./side-effect.js",
+                "./reexport.ts",
+                "./barrel.ts",
+                "./ns.ts",
+            ]
+        );
+        #[cfg(not(feature = "js-ast"))]
+        {
+            assert!(specs.contains(&"@bebox/sdk".to_string()));
+            assert!(specs.contains(&"./side-effect.js".to_string()));
+            assert!(specs.contains(&"./reexport.ts".to_string()));
+            assert!(specs.contains(&"./barrel.ts".to_string()));
+            assert!(specs.contains(&"./ns.ts".to_string()));
+        }
+    }
 }

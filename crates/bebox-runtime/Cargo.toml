@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["js", "ts-compiler", "wasm", "wasm-jit", "cluster", "tls", "sql", "state"]
-js = ["dep:rquickjs"]
+js = ["dep:rquickjs", "bebox-core/js-ast"]
 ts-compiler = ["js", "dep:oxc"]
 wasm = ["dep:wasmtime"]
 wasm-jit = ["wasm", "wasmtime/cranelift"]

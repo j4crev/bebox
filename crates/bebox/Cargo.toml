@@ -17,9 +17,11 @@ bebox-runtime = { workspace = true }
 bebox-sim = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
 unsworn-core = { workspace = true }

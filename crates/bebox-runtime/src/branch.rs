@@ -229,6 +229,7 @@ impl BranchMockRule {
         OutboundResponse {
             status: self.status,
             headers,
+            multi_headers: Vec::new(),
             body: self.body.clone(),
             body_base64: None,
         }
@@ -481,6 +482,8 @@ pub struct BeboxBranch {
     pub rate_limits: Mutex<HashMap<String, Bucket>>,
     /// CoW overlay for `[blobs]` (`Some(bytes)` = branch write, `None` = branch delete tombstone).
     pub blob_overlay: Mutex<BlobOverlayMap>,
+    /// CoW overlay MIME content types for `[blobs]` written on this branch.
+    pub blob_content_types: Mutex<BTreeMap<(String, String), String>>,
     pub state_overlay_bytes: AtomicUsize,
     pub sql_overlay_bytes: AtomicUsize,
     pub outbox_bytes: AtomicUsize,
