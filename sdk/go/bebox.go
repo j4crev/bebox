@@ -55,11 +55,18 @@ func (r *Request) DecodeBody(dst any) error {
 
 // Response is the portable response returned by handlers.
 type Response struct {
-	Status     int               `json:"status"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	JSON       any               `json:"json,omitempty"`
-	Text       *string           `json:"text,omitempty"`
-	BodyBase64 string            `json:"body_base64,omitempty"`
+	Status       int               `json:"status"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	MultiHeaders [][2]string       `json:"multi_headers,omitempty"`
+	JSON         any               `json:"json,omitempty"`
+	Text         *string           `json:"text,omitempty"`
+	BodyBase64   string            `json:"body_base64,omitempty"`
+}
+
+// AppendHeader appends a multi-value header (e.g. Set-Cookie, Link) without overwriting earlier values.
+func (r Response) AppendHeader(name, value string) Response {
+	r.MultiHeaders = append(r.MultiHeaders, [2]string{name, value})
+	return r
 }
 
 // JSON builds a JSON Response with the given HTTP status code.
@@ -99,10 +106,68 @@ type OutboundRequest struct {
 
 // OutboundResponse is returned by Context.Fetch.
 type OutboundResponse struct {
-	Status     int               `json:"status"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	Body       json.RawMessage   `json:"body,omitempty"`
-	BodyBase64 string            `json:"body_base64,omitempty"`
+	Status       int               `json:"status"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	MultiHeaders [][2]string       `json:"multi_headers,omitempty"`
+	Body         json.RawMessage   `json:"body,omitempty"`
+	BodyBase64   string            `json:"body_base64,omitempty"`
+}
+
+// OutboundStreamMeta contains metadata returned by Context.FetchStreamOpen.
+type OutboundStreamMeta struct {
+	StreamID uint64            `json:"stream_id"`
+	Status   int               `json:"status"`
+	Headers  map[string]string `json:"headers,omitempty"`
+}
+
+// OutboundStream reads and closes a streaming outbound HTTP response.
+type OutboundStream struct {
+	Meta   OutboundStreamMeta
+	caller hostCaller
+	closed bool
+}
+
+// Read reads the next chunk (up to maxBytes). Returns (nil, true, nil) at EOF.
+func (s *OutboundStream) Read(maxBytes int) ([]byte, bool, error) {
+	if s.closed {
+		return nil, true, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024
+	}
+	raw, err := s.caller("fetch.stream.read", map[string]any{
+		"stream_id": s.Meta.StreamID,
+		"max_bytes": maxBytes,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	var chunk struct {
+		Done        bool   `json:"done"`
+		ChunkBase64 string `json:"chunk_base64"`
+	}
+	if err := json.Unmarshal(raw, &chunk); err != nil {
+		return nil, false, err
+	}
+	if chunk.Done {
+		s.closed = true
+		return nil, true, nil
+	}
+	data, err := base64.StdEncoding.DecodeString(chunk.ChunkBase64)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, false, nil
+}
+
+// Close explicitly closes the upstream response stream.
+func (s *OutboundStream) Close() error {
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	_, err := s.caller("fetch.stream.close", map[string]any{"stream_id": s.Meta.StreamID})
+	return err
 }
 
 // Bytes decodes BodyBase64 if present.
@@ -648,6 +713,54 @@ func (c *Context) FetchAll(reqs []OutboundRequest) ([]OutboundResponse, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// FetchStreamOpen opens a streaming outbound response from a declared `[outbound.<service>]` endpoint.
+func (c *Context) FetchStreamOpen(req OutboundRequest) (*OutboundStream, error) {
+	raw, err := c.caller("fetch.stream.open", req)
+	if err != nil {
+		return nil, err
+	}
+	var meta OutboundStreamMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, err
+	}
+	return &OutboundStream{Meta: meta, caller: c.caller}, nil
+}
+
+// StreamStart begins streaming an HTTP response body to the client.
+func (c *Context) StreamStart(status int, headers map[string]string) error {
+	if status == 0 {
+		status = 200
+	}
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	_, err := c.caller("stream.start", map[string]any{
+		"status":  status,
+		"headers": headers,
+	})
+	return err
+}
+
+// StreamWrite writes a UTF-8 text chunk to the active response stream.
+func (c *Context) StreamWrite(chunk string) error {
+	_, err := c.caller("stream.write", map[string]any{"chunk": chunk})
+	return err
+}
+
+// StreamWriteBytes writes a raw binary chunk to the active response stream.
+func (c *Context) StreamWriteBytes(data []byte) error {
+	_, err := c.caller("stream.write", map[string]any{
+		"chunk_base64": base64.StdEncoding.EncodeToString(data),
+	})
+	return err
+}
+
+// StreamClose finishes the active response stream.
+func (c *Context) StreamClose() error {
+	_, err := c.caller("stream.close", map[string]any{})
+	return err
 }
 
 // Call invokes another in-process function declared in `[functions.*]` across languages.

@@ -477,12 +477,35 @@ impl CartridgeSlot {
 
     pub(super) fn build_from_compiled(
         source: &dyn ProjectSource,
+        compiled_raw: CompiledBebox,
+        version: u64,
+        raft_index: u64,
+        keys: Arc<KeyCache>,
+        pku: &Arc<PkuVault>,
+        seal_unversioned: bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::build_from_compiled_reusing(
+            source,
+            compiled_raw,
+            version,
+            raft_index,
+            keys,
+            pku,
+            seal_unversioned,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_from_compiled_reusing(
+        source: &dyn ProjectSource,
         mut compiled_raw: CompiledBebox,
         version: u64,
         raft_index: u64,
         keys: Arc<KeyCache>,
         pku: &Arc<PkuVault>,
         seal_unversioned: bool,
+        prev_workers: Option<&WorkerRuntime>,
     ) -> Result<Arc<Self>, String> {
         // Seal `[outbound.*]` credential headers into the hardware PKU vault (`v{version}:...`)
         // and scrub plaintext secret strings out of `CompiledBebox` heap memory (`BBX-13`)!
@@ -546,9 +569,10 @@ impl CartridgeSlot {
         let router = Arc::new(Router::new(Arc::clone(&compiled.unsworn_project), keys));
         let wasm = Arc::new(WasmHandlerRuntime::new(WasmHandlerConfig::default())?);
         let js = Arc::new(JsHandlerRuntime::new(JsHandlerConfig::default()));
-        let workers = Arc::new(WorkerRuntime::from_configs_with_root(
+        let workers = Arc::new(WorkerRuntime::from_configs_reusing(
             &compiled.workers,
             source.fs_root(),
+            prev_workers,
         ));
 
         let mut handler_files = std::collections::BTreeSet::new();

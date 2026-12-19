@@ -1154,11 +1154,37 @@ impl PipelineHost for RequestHost {
 
         let mut proto_resp = unsworn_proto::Response::new(request.id, hresp.status);
         let mut has_ct = false;
+        let multi_keys: std::collections::BTreeSet<String> = hresp
+            .multi_headers
+            .iter()
+            .map(|(k, _)| k.to_ascii_lowercase())
+            .collect();
         for (k, v) in hresp.headers {
-            if k.eq_ignore_ascii_case("content-type") {
+            let lower = k.to_ascii_lowercase();
+            if lower == "content-type" {
                 has_ct = true;
             }
-            proto_resp.headers.insert(k, HeaderValues::One(v));
+            if !multi_keys.contains(&lower) {
+                proto_resp.headers.insert(lower, HeaderValues::One(v));
+            }
+        }
+        let mut grouped_multi: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (k, v) in hresp.multi_headers {
+            let lower = k.to_ascii_lowercase();
+            if lower == "content-type" {
+                has_ct = true;
+            }
+            grouped_multi.entry(lower).or_default().push(v);
+        }
+        for (k, vals) in grouped_multi {
+            if vals.len() == 1 {
+                proto_resp
+                    .headers
+                    .insert(k, HeaderValues::One(vals.into_iter().next().unwrap()));
+            } else {
+                proto_resp.headers.insert(k, HeaderValues::Many(vals));
+            }
         }
         let resp_body = if let Some(b64) = hresp.body_base64 {
             let raw = decode_base64(&b64).map_err(CallError::Handler)?;

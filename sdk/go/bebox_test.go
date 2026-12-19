@@ -96,3 +96,56 @@ func TestSQLClientAndMultiCommit(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamingAndMultiHeaders(t *testing.T) {
+	var ops []string
+	reads := 0
+	caller := func(op string, arg any) (json.RawMessage, error) {
+		ops = append(ops, op)
+		switch op {
+		case "fetch.stream.open":
+			return json.RawMessage(`{"stream_id":9,"status":200,"headers":{"content-type":"text/plain"}}`), nil
+		case "fetch.stream.read":
+			reads++
+			if reads == 1 {
+				return json.RawMessage(`{"done":false,"chunk_base64":"aGVsbG8="}`), nil
+			}
+			return json.RawMessage(`{"done":true}`), nil
+		case "fetch.stream.close", "stream.start", "stream.write", "stream.close":
+			return json.RawMessage(`true`), nil
+		default:
+			return nil, errors.New("unexpected op: " + op)
+		}
+	}
+
+	ctx := newContext("req-stream", caller)
+	s, err := ctx.FetchStreamOpen(OutboundRequest{Service: "api", Method: "GET", Path: "/events"})
+	if err != nil {
+		t.Fatalf("FetchStreamOpen failed: %v", err)
+	}
+	chunk, done, err := s.Read(1024)
+	if err != nil || done || string(chunk) != "hello" {
+		t.Fatalf("unexpected chunk: %q done=%v err=%v", chunk, done, err)
+	}
+	_, done, err = s.Read(1024)
+	if err != nil || !done {
+		t.Fatalf("expected EOF, got done=%v err=%v", done, err)
+	}
+	if err := ctx.StreamStart(200, map[string]string{"content-type": "text/plain"}); err != nil {
+		t.Fatalf("StreamStart failed: %v", err)
+	}
+	if err := ctx.StreamWrite("hi "); err != nil {
+		t.Fatalf("StreamWrite failed: %v", err)
+	}
+	if err := ctx.StreamWriteBytes([]byte("go")); err != nil {
+		t.Fatalf("StreamWriteBytes failed: %v", err)
+	}
+	if err := ctx.StreamClose(); err != nil {
+		t.Fatalf("StreamClose failed: %v", err)
+	}
+
+	resp := Text(200, "ok").AppendHeader("set-cookie", "a=1").AppendHeader("set-cookie", "b=2")
+	if len(resp.MultiHeaders) != 2 {
+		t.Fatalf("expected 2 multi headers, got %+v", resp.MultiHeaders)
+	}
+}

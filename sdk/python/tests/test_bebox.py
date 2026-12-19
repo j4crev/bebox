@@ -213,6 +213,61 @@ bebox.serve_worker()
             proc.wait(timeout=5)
         self.assertIn("debug log that must go to stderr", stderr_out)
 
+    def test_streaming_and_multi_headers(self) -> None:
+        import base64
+
+        ops: List[Tuple[str, Dict[str, Any]]] = []
+        chunks = [base64.b64encode(b"hel").decode("ascii"), base64.b64encode(b"lo").decode("ascii")]
+
+        def caller(op: str, arg: Dict[str, Any]) -> Any:
+            ops.append((op, arg))
+            if op == "fetch.stream.open":
+                return {"stream_id": 7, "status": 200, "headers": {"content-type": "text/plain"}}
+            if op == "fetch.stream.read":
+                if chunks:
+                    return {"done": False, "chunk_base64": chunks.pop(0)}
+                return {"done": True}
+            if op == "fetch.stream.close":
+                return True
+            if op in ("stream.start", "stream.write", "stream.close"):
+                return True
+            raise AssertionError(f"unexpected op {op}")
+
+        ctx = bebox.BeboxContext("req-stream", caller)
+        with ctx.fetch_stream_open("upstream", "GET", "/stream") as stream:
+            self.assertEqual(stream.status, 200)
+            self.assertEqual(stream.read(16), b"hel")
+            self.assertEqual(stream.read(16), b"lo")
+            self.assertIsNone(stream.read(16))
+
+        ctx.stream_start(200, {"content-type": "text/plain"})
+        ctx.stream_write("hi ")
+        ctx.stream_write(b"there")
+        ctx.stream_close()
+
+        resp = (
+            bebox.text_response(200, "ok")
+            .append_header("set-cookie", "a=1")
+            .append_header("set-cookie", "b=2")
+        )
+        self.assertEqual(
+            resp.to_dict()["multi_headers"],
+            [["set-cookie", "a=1"], ["set-cookie", "b=2"]],
+        )
+        self.assertEqual(
+            [o[0] for o in ops],
+            [
+                "fetch.stream.open",
+                "fetch.stream.read",
+                "fetch.stream.read",
+                "fetch.stream.read",
+                "stream.start",
+                "stream.write",
+                "stream.write",
+                "stream.close",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

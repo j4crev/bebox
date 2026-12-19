@@ -254,6 +254,7 @@ impl<'a> TestSimHost<'a> {
                     return Ok(OutboundResponse {
                         status: rule.status,
                         headers: rule.headers.clone(),
+                        multi_headers: Vec::new(),
                         body: rule.body.clone(),
                         body_base64: rule.body_base64.clone(),
                     });
@@ -261,6 +262,7 @@ impl<'a> TestSimHost<'a> {
                 Ok(OutboundResponse {
                     status: 200,
                     headers: BTreeMap::new(),
+                    multi_headers: Vec::new(),
                     body: json!({
                         "mock": true,
                         "service": req.service,

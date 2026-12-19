@@ -267,6 +267,10 @@ pub struct HandlerResponse {
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Multi-value HTTP response headers (e.g. repeated `Set-Cookie` or `Link` headers).
+    /// When a header name appears here, its entries supersede the single-value entry in `headers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +289,7 @@ impl HandlerResponse {
         Self {
             status,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             json: Some(value),
             text: None,
             body_base64: None,
@@ -295,6 +300,7 @@ impl HandlerResponse {
         Self {
             status,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             json: None,
             text: Some(body.into()),
             body_base64: None,
@@ -307,6 +313,7 @@ impl HandlerResponse {
         Self {
             status,
             headers,
+            multi_headers: Vec::new(),
             json: None,
             text: None,
             body_base64: Some(encode_base64(body)),
@@ -343,6 +350,10 @@ pub struct OutboundResponse {
     pub status: u16,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Multi-value HTTP response headers (e.g. repeated `Set-Cookie` or `Link` headers).
+    /// Populated whenever any response header name occurs more than once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Value,
     /// Present when the upstream response carried non-JSON/binary bytes (exact wire bytes in Base64).

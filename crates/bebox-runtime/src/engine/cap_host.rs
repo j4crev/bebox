@@ -1827,7 +1827,15 @@ impl BoxHost for RequestCapHost {
                 .map_or(0, Vec::len);
             let delta = data.len().saturating_sub(prev_len);
             self.check_branch_budget_delta(br, delta)?;
-            overlay.insert(okey, Some(data.to_vec()));
+            overlay.insert(okey.clone(), Some(data.to_vec()));
+            {
+                let mut cts = br.blob_content_types.lock().unwrap();
+                if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
+                    cts.insert(okey, ct.to_string());
+                } else {
+                    cts.remove(&okey);
+                }
+            }
             let total: usize = overlay
                 .iter()
                 .map(|((b, k), v)| b.len() + k.len() + v.as_ref().map_or(0, Vec::len) + 64)
@@ -1837,18 +1845,25 @@ impl BoxHost for RequestCapHost {
                 "bucket": bucket,
                 "key": clean_key,
                 "size": data.len(),
-                "content_type": content_type.map(str::to_string).or_else(|| guess_blob_mime(&clean_key)),
+                "content_type": content_type.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or_else(|| guess_blob_mime(&clean_key)),
                 "branch": br.id,
             }));
         }
         let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
         let payload = data.to_vec();
-        run_blocking_io(|| store.put(&full_key, payload))?;
+        let ct_owned = content_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let ct_for_store = ct_owned.clone();
+        run_blocking_io(|| {
+            store.put_with_content_type(&full_key, payload, ct_for_store.as_deref())
+        })?;
         Ok(json!({
             "bucket": bucket,
             "key": clean_key,
             "size": data.len(),
-            "content_type": content_type.map(str::to_string).or_else(|| guess_blob_mime(&clean_key)),
+            "content_type": ct_owned.or_else(|| guess_blob_mime(&clean_key)),
         }))
     }
 
@@ -1856,21 +1871,30 @@ impl BoxHost for RequestCapHost {
         let clean_key = sanitize_blob_key(key)?;
         let (cfg, store) = self.resolve_blob_bucket(bucket)?;
         if let Some(ref br) = self.branch {
+            let okey = (bucket.to_string(), clean_key.clone());
             let overlay = br.blob_overlay.lock().unwrap();
-            if let Some(entry) = overlay.get(&(bucket.to_string(), clean_key.clone())) {
+            if let Some(entry) = overlay.get(&okey) {
+                let ct = br
+                    .blob_content_types
+                    .lock()
+                    .unwrap()
+                    .get(&okey)
+                    .cloned()
+                    .or_else(|| guess_blob_mime(&clean_key));
                 return Ok(entry.as_ref().map(|bytes| {
                     json!({
                         "bucket": bucket,
                         "key": clean_key,
                         "size": bytes.len(),
                         "body_base64": encode_base64(bytes),
-                        "content_type": guess_blob_mime(&clean_key),
+                        "content_type": ct,
                     })
                 }));
             }
         }
         let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
-        let Some(bytes) = run_blocking_io(|| store.get(&full_key))? else {
+        let Some((bytes, stored_ct)) = run_blocking_io(|| store.get_with_content_type(&full_key))?
+        else {
             return Ok(None);
         };
         Ok(Some(json!({
@@ -1878,7 +1902,7 @@ impl BoxHost for RequestCapHost {
             "key": clean_key,
             "size": bytes.len(),
             "body_base64": encode_base64(&bytes),
-            "content_type": guess_blob_mime(&clean_key),
+            "content_type": stored_ct.or_else(|| guess_blob_mime(&clean_key)),
         })))
     }
 
@@ -1886,24 +1910,32 @@ impl BoxHost for RequestCapHost {
         let clean_key = sanitize_blob_key(key)?;
         let (cfg, store) = self.resolve_blob_bucket(bucket)?;
         if let Some(ref br) = self.branch {
+            let okey = (bucket.to_string(), clean_key.clone());
             let overlay = br.blob_overlay.lock().unwrap();
-            if let Some(entry) = overlay.get(&(bucket.to_string(), clean_key.clone())) {
+            if let Some(entry) = overlay.get(&okey) {
+                let ct = br
+                    .blob_content_types
+                    .lock()
+                    .unwrap()
+                    .get(&okey)
+                    .cloned()
+                    .or_else(|| guess_blob_mime(&clean_key));
                 return Ok(match entry {
                     Some(bytes) => json!({
                         "exists": true,
                         "size": bytes.len(),
-                        "content_type": guess_blob_mime(&clean_key),
+                        "content_type": ct,
                     }),
                     None => json!({ "exists": false, "size": 0 }),
                 });
             }
         }
         let full_key = apply_blob_prefix(cfg.prefix.as_deref(), &clean_key);
-        match run_blocking_io(|| store.head(&full_key))? {
-            Some(size) => Ok(json!({
+        match run_blocking_io(|| store.head_with_content_type(&full_key))? {
+            Some((size, stored_ct)) => Ok(json!({
                 "exists": true,
                 "size": size,
-                "content_type": guess_blob_mime(&clean_key),
+                "content_type": stored_ct.or_else(|| guess_blob_mime(&clean_key)),
             })),
             None => Ok(json!({ "exists": false, "size": 0 })),
         }
@@ -1923,7 +1955,8 @@ impl BoxHost for RequestCapHost {
                 let tombstone_bytes = okey.0.len().saturating_add(okey.1.len()).saturating_add(64);
                 self.check_branch_budget_delta(br, tombstone_bytes)?;
             }
-            overlay.insert(okey, None);
+            overlay.insert(okey.clone(), None);
+            br.blob_content_types.lock().unwrap().remove(&okey);
             let total: usize = overlay
                 .iter()
                 .map(|((b, k), v)| b.len() + k.len() + v.as_ref().map_or(0, Vec::len) + 64)

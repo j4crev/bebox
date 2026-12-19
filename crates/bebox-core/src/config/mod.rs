@@ -947,7 +947,10 @@ fn compile_project_inner(
     // 4b. Synthesize first-class `GET` preflight routes for every `[[stream]]` SSE endpoint
     //     so `unsworn-core` enforces `[defaults] auth` / `stream.auth`, IP allowlists, CORS,
     //     rate limits, and `unsworn plan --diff` safety gates identically to HTTP routes!
-    if !streams.is_empty() {
+    // 4b-ii. Synthesize first-class `GET` preflight routes for every `[[ws]]` WebSocket
+    //        endpoint so `unsworn-core` enforces auth, CORS, IP, rate limits, and
+    //        `bebox plan --diff` safety gates on every WebSocket upgrade handshake.
+    if !streams.is_empty() || !ws_routes.is_empty() {
         let has_default_auth = table
             .get("defaults")
             .and_then(TomlValue::as_table)
@@ -967,87 +970,25 @@ fn compile_project_inner(
                 if !seen_stream_paths.insert(stream.path.clone()) {
                     return Err(format!("duplicate `[[stream]]` path `{}`", stream.path));
                 }
-                if stream.path.starts_with("/_bebox/") || stream.path == "/_bebox" {
-                    return Err(format!(
-                        "`[[stream]]` path `{}` cannot use reserved `/_bebox` prefix",
-                        stream.path
-                    ));
-                }
-                let already_has_route = route_arr.iter().any(|r| {
-                    let same_path = r.get("path").and_then(TomlValue::as_str) == Some(&stream.path);
-                    let single_get = r
-                        .get("method")
-                        .and_then(TomlValue::as_str)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
-                    let multi_get =
-                        r.get("methods")
-                            .and_then(TomlValue::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter().any(|v| {
-                                    v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
-                                })
-                            });
-                    same_path && (single_get || multi_get)
-                });
-                if already_has_route {
-                    return Err(format!(
-                        "`[[stream]]` `{}` collides with an existing `GET` `[[route]]` on the same path; remove the colliding route so stream auth cannot be bypassed",
-                        stream.path
-                    ));
-                }
-                let mut r_tbl = toml::Table::new();
-                r_tbl.insert("path".into(), TomlValue::String(stream.path.clone()));
-                r_tbl.insert("method".into(), TomlValue::String("GET".into()));
-                r_tbl.insert(
-                    "handler".into(),
-                    TomlValue::String("__bebox_stream.__sse#open".into()),
-                );
-                if let Some(ref explicit_auth) = stream.auth {
-                    r_tbl.insert("auth".into(), TomlValue::String(explicit_auth.clone()));
-                } else if !has_default_auth {
-                    if declared_auth_schemes.len() == 1 {
-                        r_tbl.insert(
-                            "auth".into(),
-                            TomlValue::String(declared_auth_schemes[0].clone()),
-                        );
-                    } else if declared_auth_schemes.len() > 1 {
-                        return Err(format!(
-                            "`[[stream]]` `{}` must set `auth = \"<scheme>\"` (or `[defaults].auth`) when multiple `[auth.*]` schemes are declared",
-                            stream.path
-                        ));
-                    } else {
-                        r_tbl.insert("auth".into(), TomlValue::String("none".into()));
-                    }
-                }
-                if let Some(ref req_policy) = stream.require {
-                    r_tbl.insert("require".into(), req_policy.clone());
-                }
-                if let Some(ref ip_policy) = stream.ip {
-                    r_tbl.insert("ip".into(), ip_policy.clone());
-                }
+                let r_tbl = synthesize_preflight_route(
+                    PreflightRouteSpec {
+                        kind: "[[stream]]",
+                        path: &stream.path,
+                        handler: "__bebox_stream.__sse#open",
+                        auth: stream.auth.as_deref(),
+                        require: stream.require.as_ref(),
+                        ip: stream.ip.as_ref(),
+                        cors: None,
+                        rate_limit: None,
+                        collision_msg: "`[[stream]]` `{path}` collides with an existing `GET` `[[route]]` on the same path; remove the colliding route so stream auth cannot be bypassed",
+                    },
+                    has_default_auth,
+                    &declared_auth_schemes,
+                    route_arr,
+                )?;
                 route_arr.push(TomlValue::Table(r_tbl));
             }
-        }
-    }
 
-    // 4b-ii. Synthesize first-class `GET` preflight routes for every `[[ws]]` WebSocket
-    //        endpoint so `unsworn-core` enforces auth, CORS, IP, rate limits, and
-    //        `bebox plan --diff` safety gates on every WebSocket upgrade handshake.
-    if !ws_routes.is_empty() {
-        let has_default_auth = table
-            .get("defaults")
-            .and_then(TomlValue::as_table)
-            .is_some_and(|d| d.contains_key("auth"));
-        let declared_auth_schemes: Vec<String> = table
-            .get("auth")
-            .and_then(TomlValue::as_table)
-            .map(|a| a.keys().cloned().collect())
-            .unwrap_or_default();
-
-        let route_entry = table
-            .entry("route")
-            .or_insert_with(|| TomlValue::Array(Vec::new()));
-        if let Some(route_arr) = route_entry.as_array_mut() {
             let mut seen_ws_paths = std::collections::BTreeSet::new();
             for ws in &ws_routes {
                 if !ws.path.starts_with('/') {
@@ -1055,12 +996,6 @@ fn compile_project_inner(
                 }
                 if !seen_ws_paths.insert(ws.path.clone()) {
                     return Err(format!("duplicate `[[ws]]` path `{}`", ws.path));
-                }
-                if ws.path.starts_with("/_bebox/") || ws.path == "/_bebox" {
-                    return Err(format!(
-                        "`[[ws]]` path `{}` cannot use reserved `/_bebox` prefix",
-                        ws.path
-                    ));
                 }
                 let handler_file = ws
                     .handler
@@ -1079,64 +1014,22 @@ fn compile_project_inner(
                         ws.path
                     ));
                 }
-                let already_has_route = route_arr.iter().any(|r| {
-                    let same_path = r.get("path").and_then(TomlValue::as_str) == Some(&ws.path);
-                    let single_get = r
-                        .get("method")
-                        .and_then(TomlValue::as_str)
-                        .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
-                    let multi_get =
-                        r.get("methods")
-                            .and_then(TomlValue::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter().any(|v| {
-                                    v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
-                                })
-                            });
-                    same_path && (single_get || multi_get)
-                });
-                if already_has_route {
-                    return Err(format!(
-                        "`[[ws]]` `{}` collides with an existing `GET` route or `[[stream]]` on the same path",
-                        ws.path
-                    ));
-                }
-                let mut r_tbl = toml::Table::new();
-                r_tbl.insert("path".into(), TomlValue::String(ws.path.clone()));
-                r_tbl.insert("method".into(), TomlValue::String("GET".into()));
-                r_tbl.insert(
-                    "handler".into(),
-                    TomlValue::String("__bebox_ws.__ws#upgrade".into()),
-                );
-                if let Some(ref explicit_auth) = ws.auth {
-                    r_tbl.insert("auth".into(), TomlValue::String(explicit_auth.clone()));
-                } else if !has_default_auth {
-                    if declared_auth_schemes.len() == 1 {
-                        r_tbl.insert(
-                            "auth".into(),
-                            TomlValue::String(declared_auth_schemes[0].clone()),
-                        );
-                    } else if declared_auth_schemes.len() > 1 {
-                        return Err(format!(
-                            "`[[ws]]` `{}` must set `auth = \"<scheme>\"` (or `[defaults].auth`) when multiple `[auth.*]` schemes are declared",
-                            ws.path
-                        ));
-                    } else {
-                        r_tbl.insert("auth".into(), TomlValue::String("none".into()));
-                    }
-                }
-                if let Some(ref req_policy) = ws.require {
-                    r_tbl.insert("require".into(), req_policy.clone());
-                }
-                if let Some(ref ip_policy) = ws.ip {
-                    r_tbl.insert("ip".into(), ip_policy.clone());
-                }
-                if let Some(ref cors_policy) = ws.cors {
-                    r_tbl.insert("cors".into(), cors_policy.clone());
-                }
-                if let Some(ref rl_policy) = ws.rate_limit {
-                    r_tbl.insert("rate_limit".into(), rl_policy.clone());
-                }
+                let r_tbl = synthesize_preflight_route(
+                    PreflightRouteSpec {
+                        kind: "[[ws]]",
+                        path: &ws.path,
+                        handler: "__bebox_ws.__ws#upgrade",
+                        auth: ws.auth.as_deref(),
+                        require: ws.require.as_ref(),
+                        ip: ws.ip.as_ref(),
+                        cors: ws.cors.as_ref(),
+                        rate_limit: ws.rate_limit.as_ref(),
+                        collision_msg: "`[[ws]]` `{path}` collides with an existing `GET` route or `[[stream]]` on the same path",
+                    },
+                    has_default_auth,
+                    &declared_auth_schemes,
+                    route_arr,
+                )?;
                 route_arr.push(TomlValue::Table(r_tbl));
             }
         }
@@ -1256,4 +1149,85 @@ fn compile_project_inner(
         shutdown_timeout_secs,
         diagnostics: compiled.diagnostics,
     })
+}
+
+struct PreflightRouteSpec<'a> {
+    kind: &'a str,
+    path: &'a str,
+    handler: &'a str,
+    auth: Option<&'a str>,
+    require: Option<&'a TomlValue>,
+    ip: Option<&'a TomlValue>,
+    cors: Option<&'a TomlValue>,
+    rate_limit: Option<&'a TomlValue>,
+    collision_msg: &'a str,
+}
+
+fn synthesize_preflight_route(
+    spec: PreflightRouteSpec<'_>,
+    has_default_auth: bool,
+    declared_auth_schemes: &[String],
+    route_arr: &[TomlValue],
+) -> Result<toml::Table, String> {
+    if spec.path.starts_with("/_bebox/") || spec.path == "/_bebox" {
+        return Err(format!(
+            "`{}` path `{}` cannot use reserved `/_bebox` prefix",
+            spec.kind, spec.path
+        ));
+    }
+    let already_has_route = route_arr.iter().any(|r| {
+        let same_path = r.get("path").and_then(TomlValue::as_str) == Some(spec.path);
+        let single_get = r
+            .get("method")
+            .and_then(TomlValue::as_str)
+            .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
+        let multi_get = r
+            .get("methods")
+            .and_then(TomlValue::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|m| m.eq_ignore_ascii_case("GET")))
+            });
+        same_path && (single_get || multi_get)
+    });
+    if already_has_route {
+        return Err(spec.collision_msg.replace("{path}", spec.path));
+    }
+    let mut r_tbl = toml::Table::new();
+    r_tbl.insert("path".into(), TomlValue::String(spec.path.to_string()));
+    r_tbl.insert("method".into(), TomlValue::String("GET".into()));
+    r_tbl.insert(
+        "handler".into(),
+        TomlValue::String(spec.handler.to_string()),
+    );
+    if let Some(explicit_auth) = spec.auth {
+        r_tbl.insert("auth".into(), TomlValue::String(explicit_auth.to_string()));
+    } else if !has_default_auth {
+        if declared_auth_schemes.len() == 1 {
+            r_tbl.insert(
+                "auth".into(),
+                TomlValue::String(declared_auth_schemes[0].clone()),
+            );
+        } else if declared_auth_schemes.len() > 1 {
+            return Err(format!(
+                "`{}` `{}` must set `auth = \"<scheme>\"` (or `[defaults].auth`) when multiple `[auth.*]` schemes are declared",
+                spec.kind, spec.path
+            ));
+        } else {
+            r_tbl.insert("auth".into(), TomlValue::String("none".into()));
+        }
+    }
+    if let Some(req_policy) = spec.require {
+        r_tbl.insert("require".into(), req_policy.clone());
+    }
+    if let Some(ip_policy) = spec.ip {
+        r_tbl.insert("ip".into(), ip_policy.clone());
+    }
+    if let Some(cors_policy) = spec.cors {
+        r_tbl.insert("cors".into(), cors_policy.clone());
+    }
+    if let Some(rl_policy) = spec.rate_limit {
+        r_tbl.insert("rate_limit".into(), rl_policy.clone());
+    }
+    Ok(r_tbl)
 }

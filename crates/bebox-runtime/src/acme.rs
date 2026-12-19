@@ -213,33 +213,46 @@ impl AcmeManager {
         let renew_before_secs = self.cfg.renew_before_days.saturating_mul(86_400);
 
         // 1. Check cached certificate on disk unless forced.
-        if !force
-            && let Ok(cached_pem) = std::fs::read_to_string(cache_dir.join("fullchain.pem"))
-            && let Ok(cached_key) = std::fs::read_to_string(cache_dir.join("privkey.pem"))
-            && let Ok(info) = inspect_leaf_cert_pem(&cached_pem)
-            && info.covers_domains(&self.cfg.domains)
-            && info.is_fresh_at(now, renew_before_secs)
-        {
-            if self.tls.resolver.active_cert_pem() != cached_pem {
-                self.tls.swap_pem(&cached_pem, &cached_key)?;
+        if !force {
+            let cd = cache_dir.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                let pem = std::fs::read_to_string(cd.join("fullchain.pem")).ok()?;
+                let key = std::fs::read_to_string(cd.join("privkey.pem")).ok()?;
+                Some((pem, key))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((cached_pem, cached_key)) = cached
+                && let Ok(info) = inspect_leaf_cert_pem(&cached_pem)
+                && info.covers_domains(&self.cfg.domains)
+                && info.is_fresh_at(now, renew_before_secs)
+            {
+                if self.tls.resolver.active_cert_pem() != cached_pem {
+                    self.tls.swap_pem(&cached_pem, &cached_key)?;
+                }
+                let mut st = self.status.write().unwrap();
+                st.last_check_unix = Some(now);
+                st.last_error = None;
+                st.cert_domains = info.san_dns_names;
+                st.cert_not_after_unix = Some(info.not_after_unix);
+                st.cert_expires_in_secs = Some(info.not_after_unix as i64 - now as i64);
+                if st.cert_source == "self_signed_bootstrap" {
+                    st.cert_source = "acme_cached".to_string();
+                }
+                return Ok(AcmeRenewalOutcome::StillValid {
+                    not_after_unix: info.not_after_unix,
+                });
             }
-            let mut st = self.status.write().unwrap();
-            st.last_check_unix = Some(now);
-            st.last_error = None;
-            st.cert_domains = info.san_dns_names;
-            st.cert_not_after_unix = Some(info.not_after_unix);
-            st.cert_expires_in_secs = Some(info.not_after_unix as i64 - now as i64);
-            if st.cert_source == "self_signed_bootstrap" {
-                st.cert_source = "acme_cached".to_string();
-            }
-            return Ok(AcmeRenewalOutcome::StillValid {
-                not_after_unix: info.not_after_unix,
-            });
         }
 
         // 2. Run RFC 8555 ACME v2 HTTP-01 issuance.
         let directory_url = self.cfg.effective_acme_directory().to_string();
-        let account_key = AcmeAccountKey::load_or_create(&cache_dir)?;
+        let cd_key = cache_dir.clone();
+        let account_key =
+            tokio::task::spawn_blocking(move || AcmeAccountKey::load_or_create(&cd_key))
+                .await
+                .map_err(|e| format!("ACME account key task failed: {e}"))??;
         let mut acme = AcmeClient::new(
             self.client.clone(),
             directory_url.clone(),
@@ -278,7 +291,14 @@ impl AcmeManager {
             st.last_error = Some(err.clone());
             return Err(err);
         }
-        persist_cert_pair_atomic(&cache_dir, &cert_pem, &key_pem)?;
+        let cd_save = cache_dir.clone();
+        let cert_save = cert_pem.clone();
+        let key_save = key_pem.clone();
+        tokio::task::spawn_blocking(move || {
+            persist_cert_pair_atomic(&cd_save, &cert_save, &key_save)
+        })
+        .await
+        .map_err(|e| format!("ACME certificate persist task failed: {e}"))??;
         self.tls.swap_pem(&cert_pem, &key_pem)?;
 
         let finished = now_unix_secs();

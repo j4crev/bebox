@@ -342,6 +342,32 @@ fn build_outbound_body_bytes(
     }
 }
 
+pub(crate) fn collect_response_headers(
+    map: &http::HeaderMap,
+) -> (BTreeMap<String, String>, Vec<(String, String)>) {
+    let mut headers = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (k, v) in map {
+        if let Ok(s) = v.to_str() {
+            let name = k.as_str().to_string();
+            *counts.entry(name.clone()).or_insert(0) += 1;
+            headers.insert(name, s.to_string());
+        }
+    }
+    let has_dups = counts.values().any(|&c| c > 1);
+    let mut multi_headers = Vec::new();
+    if has_dups {
+        for (k, v) in map {
+            if let Ok(s) = v.to_str()
+                && counts.get(k.as_str()).copied().unwrap_or(0) > 1
+            {
+                multi_headers.push((k.as_str().to_string(), s.to_string()));
+            }
+        }
+    }
+    (headers, multi_headers)
+}
+
 fn is_binary_content_type(ct: &str) -> bool {
     let lower = ct.to_ascii_lowercase();
     !(lower.starts_with("text/")
@@ -456,12 +482,7 @@ impl OutboundExecutor for HyperOutbound {
                     .await
                     .map_err(|e| format!("outbound HTTP call to `{full_url}` failed: {e}"))?;
                 let status = resp.status().as_u16();
-                let mut headers = BTreeMap::new();
-                for (k, v) in resp.headers() {
-                    if let Ok(s) = v.to_str() {
-                        headers.insert(k.as_str().to_string(), s.to_string());
-                    }
-                }
+                let (headers, multi_headers) = collect_response_headers(resp.headers());
                 let ct = headers
                     .get("content-type")
                     .map(String::as_str)
@@ -487,6 +508,7 @@ impl OutboundExecutor for HyperOutbound {
                 Ok(OutboundResponse {
                     status,
                     headers,
+                    multi_headers,
                     body,
                     body_base64,
                 })
@@ -603,12 +625,7 @@ impl OutboundExecutor for HyperOutbound {
                             format!("outbound HTTP call to `{full_url}` failed: {e}")
                         })?;
                         let status = resp.status().as_u16();
-                        let mut headers = BTreeMap::new();
-                        for (k, v) in resp.headers() {
-                            if let Ok(s) = v.to_str() {
-                                headers.insert(k.as_str().to_string(), s.to_string());
-                            }
-                        }
+                        let (headers, multi_headers) = collect_response_headers(resp.headers());
                         let ct = headers
                             .get("content-type")
                             .map(String::as_str)
@@ -636,6 +653,7 @@ impl OutboundExecutor for HyperOutbound {
                         Ok::<OutboundResponse, String>(OutboundResponse {
                             status,
                             headers,
+                            multi_headers,
                             body,
                             body_base64,
                         })
@@ -708,5 +726,46 @@ impl OutboundExecutor for HyperOutbound {
                 Err(_) => Err("upstream timed out".to_string()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_response_headers;
+    use http::{HeaderMap, HeaderValue, header};
+
+    #[test]
+    fn collect_response_headers_preserves_duplicate_set_cookie_and_link() {
+        let mut map = HeaderMap::new();
+        map.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        map.append(header::SET_COOKIE, HeaderValue::from_static("a=1; Path=/"));
+        map.append(
+            header::SET_COOKIE,
+            HeaderValue::from_static("b=2; HttpOnly"),
+        );
+        map.append(header::LINK, HeaderValue::from_static("</p1>; rel=next"));
+        map.append(header::LINK, HeaderValue::from_static("</p2>; rel=last"));
+
+        let (single, multi) = collect_response_headers(&map);
+        assert_eq!(
+            single.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            single.get("set-cookie").map(String::as_str),
+            Some("b=2; HttpOnly")
+        );
+        assert_eq!(
+            multi,
+            vec![
+                ("set-cookie".to_string(), "a=1; Path=/".to_string()),
+                ("set-cookie".to_string(), "b=2; HttpOnly".to_string()),
+                ("link".to_string(), "</p1>; rel=next".to_string()),
+                ("link".to_string(), "</p2>; rel=last".to_string()),
+            ]
+        );
     }
 }

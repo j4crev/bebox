@@ -516,6 +516,7 @@ export function checkoutFlow(req, ctx) {
         Ok(OutboundResponse {
             status: 200,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             body: json!({ "tx": "tx_once_only" }),
             body_base64: None,
         })
@@ -525,6 +526,7 @@ export function checkoutFlow(req, ctx) {
         Ok(OutboundResponse {
             status: 200,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             body: json!({ "tx": "tx_once_only" }),
             body_base64: None,
         })

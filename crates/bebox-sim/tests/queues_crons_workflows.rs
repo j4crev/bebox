@@ -131,6 +131,7 @@ export function sendEmail(req, ctx) {
                 return Ok(OutboundResponse {
                     status: 503,
                     headers: BTreeMap::new(),
+                    multi_headers: Vec::new(),
                     body: json!({ "error": "temporary outage" }),
                     body_base64: None,
                 });
@@ -139,6 +140,7 @@ export function sendEmail(req, ctx) {
         Ok(OutboundResponse {
             status: 200,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             body: json!({ "ok": true }),
             body_base64: None,
         })
@@ -656,6 +658,7 @@ export function approvalFlow(req, ctx) {
         Ok(OutboundResponse {
             status: 200,
             headers: BTreeMap::new(),
+            multi_headers: Vec::new(),
             body: json!({ "txId": "ch_001" }),
             body_base64: None,
         })
