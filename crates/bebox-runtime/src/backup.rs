@@ -1449,7 +1449,7 @@ pub fn parse_pitr_timestamp_ms(raw: &str) -> Result<u64, String> {
         return Err(format!("out-of-range time in `{raw}`"));
     }
 
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day)?;
     if days < 0 {
         return Err(format!("timestamp `{raw}` precedes Unix epoch"));
     }
@@ -1457,7 +1457,22 @@ pub fn parse_pitr_timestamp_ms(raw: &str) -> Result<u64, String> {
     Ok(total_secs * 1000 + frac_ms)
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+/// Howard Hinnant's exact civil-date to Unix days algorithm (1970-01-01 = 0).
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> Result<i64, String> {
+    if !(1..=12).contains(&month) {
+        return Err(format!("invalid date {year}-{month:02}-{day:02}"));
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => unreachable!(),
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(format!("invalid date {year}-{month:02}-{day:02}"));
+    }
     let y = year - if month <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
     let yoe = (y - era * 400) as u64;
@@ -1465,7 +1480,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let d = day as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    Ok(era * 146_097 + (doe as i64) - 719_468)
 }
 
 fn dir_has_data(dir: &Path) -> bool {

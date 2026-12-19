@@ -14,7 +14,7 @@ use std::sync::Arc;
 #[cfg(feature = "wasm")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "wasm")]
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock, Weak};
 #[cfg(feature = "wasm")]
 use std::time::Duration;
 
@@ -125,10 +125,41 @@ impl BranchWasmPool {
     }
 }
 
+#[cfg(feature = "wasm")]
+fn register_epoch_engine(engine: &Arc<Engine>) {
+    static REGISTRY: OnceLock<Mutex<Vec<Weak<Engine>>>> = OnceLock::new();
+    let reg = REGISTRY.get_or_init(|| {
+        let list: Mutex<Vec<Weak<Engine>>> = Mutex::new(Vec::new());
+        let _ = std::thread::Builder::new()
+            .name("bebox-wasm-epoch".to_string())
+            .spawn(|| {
+                let interval = Duration::from_millis(WASM_EPOCH_TICK_MS);
+                loop {
+                    std::thread::sleep(interval);
+                    let Some(reg) = REGISTRY.get() else {
+                        continue;
+                    };
+                    let live: Vec<Arc<Engine>> = {
+                        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.retain(|w| w.strong_count() > 0);
+                        guard.iter().filter_map(Weak::upgrade).collect()
+                    };
+                    for eng in live {
+                        eng.increment_epoch();
+                    }
+                }
+            });
+        list
+    });
+    let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.push(Arc::downgrade(engine));
+}
+
 /// Manages compiled Wasm handler modules and warm instance pools for fast in-process invocation.
 pub struct WasmHandlerRuntime {
     #[cfg(feature = "wasm")]
-    engine: Engine,
+    engine: Arc<Engine>,
     #[cfg(feature = "wasm")]
     linker: Arc<Linker<GuestState>>,
     #[cfg(feature = "wasm")]
@@ -137,15 +168,6 @@ pub struct WasmHandlerRuntime {
     modules: RwLock<HashMap<String, Arc<LoadedModule>>>,
     #[cfg(feature = "wasm")]
     epoch_started: AtomicBool,
-    #[cfg(feature = "wasm")]
-    epoch_stop: Arc<AtomicBool>,
-}
-
-#[cfg(feature = "wasm")]
-impl Drop for WasmHandlerRuntime {
-    fn drop(&mut self) {
-        self.epoch_stop.store(true, Ordering::Release);
-    }
 }
 
 impl WasmHandlerRuntime {
@@ -155,8 +177,9 @@ impl WasmHandlerRuntime {
             let mut wt = Config::new();
             wt.consume_fuel(config.consume_fuel);
             wt.epoch_interruption(true);
-            let engine =
-                Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?;
+            let engine = Arc::new(
+                Engine::new(&wt).map_err(|e| format!("wasmtime engine init failed: {e}"))?,
+            );
             let linker = Arc::new(build_shared_linker(&engine)?);
             Ok(Self {
                 engine,
@@ -164,7 +187,6 @@ impl WasmHandlerRuntime {
                 config,
                 modules: RwLock::new(HashMap::new()),
                 epoch_started: AtomicBool::new(false),
-                epoch_stop: Arc::new(AtomicBool::new(false)),
             })
         }
         #[cfg(not(feature = "wasm"))]
@@ -177,17 +199,7 @@ impl WasmHandlerRuntime {
     #[cfg(feature = "wasm")]
     fn ensure_epoch_ticker_started(&self) {
         if !self.epoch_started.swap(true, Ordering::AcqRel) {
-            let tick_engine = self.engine.clone();
-            let tick_stop = Arc::clone(&self.epoch_stop);
-            let _ = std::thread::Builder::new()
-                .name("bebox-wasm-epoch".to_string())
-                .spawn(move || {
-                    let interval = Duration::from_millis(WASM_EPOCH_TICK_MS);
-                    while !tick_stop.load(Ordering::Acquire) {
-                        std::thread::sleep(interval);
-                        tick_engine.increment_epoch();
-                    }
-                });
+            register_epoch_engine(&self.engine);
         }
     }
 

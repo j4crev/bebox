@@ -147,12 +147,12 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **HTTP-mode Tier 3 workers & stdio pool timeout**
   - **Location:** `crates/bebox-runtime/src/worker.rs`
   - **Fix:** Appended percent-encoded `req.query` in `invoke_http`, sent `raw_body_base64` when present, checked `content-type` case-insensitively, capped HTTP worker response body at `MAX_WORKER_LINE_BYTES` (with timeout), preserved binary bodies via `body_base64`, fixed `CurrentThread` deadlock, and passed caller `timeout_ms` to `checkout_stdio`.
-  - *Follow-up (kept separate):* reusing unchanged HTTP `SupervisedWorker` instances across hot-swaps with readiness polling, and replacing per-request stdio watchdog OS threads with a shared timer thread.
+  - *Follow-up (kept separate):* reusing unchanged HTTP `SupervisedWorker` instances across hot-swaps with readiness polling. *(Done: replaced per-request stdio watchdog OS threads with one global shared `bebox-worker-watchdog` timer thread in `worker.rs`.)*
 
 - [x] **Scheduler edge cases**
   - **Location:** `crates/bebox-runtime/src/scheduler.rs`, `crates/bebox-core/src/system_db.rs`
   - **Fix:** Passed `cron_avail` budget into `evaluate_due_crons` so direct crons are not claimed while `cron_sem` is saturated; made `AdvanceCron` (`fire == false`) `next_run_ms` updates monotonic; pruned removed queue names from `queue_sems`.
-  - *Follow-up (kept separate):* preserving in-flight permit accounting across hot-swaps that change job concurrency.
+  - *Note:* replaced `queue_sems` with exact per-queue `queue_in_flight` atomic counters + RAII guards so hot-swaps that raise or lower `jcfg.concurrency` preserve exact in-flight permit accounting.
 
 - [x] **Expired route deadline grants full `js_cap`**
   - **Location:** `crates/bebox-runtime/src/engine/pipeline_host.rs`
@@ -183,7 +183,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **`SystemDb` concurrency, eviction & validation gaps**
   - **Location:** `crates/bebox-core/src/system_db.rs`
   - **Fix:** Inserted `wal_buffer` frames ordered by `meta_seq`; serialized `revoke_key`/`unrevoke_key` fast-path updates under `revocation_lock`; validated `state.cartridges.contains_key(version)` in `ActivateCartridge` (propagating `Bool(false)` as `Err` from `set_active_cartridge`); skipped active (non-terminal) workflow entries when evicting `journal` and `wf:*` `workflow_versions` rows at `MAX_SYSTEM_ROWS`.
-  - *Follow-up (kept separate):* accepting an injected clock on `SystemDb` for `bebox-sim`.
+  - *Note on `SystemDb` clock:* every domain command already accepts `now_ms: u64` explicitly; the single `SystemTime::now()` call (`current_unix_ms()`) is strictly for `dimedb`'s wall-clock UUIDv7 `retry_window_ms` comparison and cannot be replaced with a backdated `SimClock` without changing `dimedb` (`0.6.0`).
 
 - [x] **`DynamicCertResolver` torn reads (HTTP/3 parity refactor tracked separately)**
   - **Location:** `crates/bebox-runtime/src/tls.rs`
@@ -244,7 +244,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Targeted perf/lock wins**
   - **Location:** `crates/bebox-runtime/src/engine/branches.rs`, `branch.rs`, `sql_bridge.rs`, `engine/cap_host.rs`
   - **Fix:** Used `system_db.load_active_cartridge()` in `compile_branch_cartridge`; avoided acquiring a write lock in `BranchManager::reap_expired` (hit by `list`/`active_count`/metrics scrapes) when no branch is expired; bundled `BeboxBranch` cartridge fields (`slot`, `label`, `candidate`) under one `RwLock<BranchCartridgeState>`; removed dead SQL frame clones when `sql_replicator` is active.
-  - *Follow-up (kept separate):* compiling Cartridges once on `Deploy`/`Stage`, sharing one `HttpsClient` across S3 buckets, and bounding per-slot JS pool memory / sharing one Wasm epoch thread.
+  - *Follow-up (kept separate):* bounding per-slot JS pool memory. *(Done: compiled Cartridges once on `Deploy`/`Stage` via `CartridgeSlot::build_from_compiled`, shared one `HttpsClient` across all `S3ObjectStore` instances, and replaced per-runtime `bebox-wasm-epoch` threads with one global `Weak<Engine>` ticker thread.)*
 
 - [x] **Add root `.dockerignore`, align `Dockerfile` / `release.yml` / `image.rs`, and pin CI tools**
   - **Location:** `.dockerignore`, `Dockerfile`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`
@@ -253,7 +253,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Deduplicate `encode_base64`, `decode_base64` and `hmac_sha256`**
   - **Location:** `crates/bebox/src/main.rs`, `crates/bebox-runtime/src/server.rs`, `cluster.rs`, `branch.rs`
   - **Fix:** Reused `bebox_abi::encode_base64` in `main.rs` and `server.rs`, re-exported `bebox_abi::decode_base64` in `branch.rs`, and replaced manual `hmac_sha256` in `cluster.rs` with `ring::hmac`.
-  - *Follow-up (kept separate):* sharing `days_from_civil`, switching `DirArchive` from JSON byte arrays to binary framing, deduplicating CLI admin HTTP helpers and `[[stream]]`/`[[ws]]` config resolution, and splitting `server.rs` (3,200+ lines) into submodules.
+  - *Follow-up (kept separate):* switching `DirArchive` from JSON byte arrays to binary framing, deduplicating CLI admin HTTP helpers and `[[stream]]`/`[[ws]]` config resolution, and splitting `server.rs` (3,200+ lines) into submodules. *(Done: deduplicated `days_from_civil` into `backup.rs` and reused it in `acme.rs`.)*
 
 - [x] **Small UX/correctness polish**
   - Rejected empty `state_table = ""` / `sql_table = ""` and required `path.starts_with('/')` on `[[stream]]` (`config/mod.rs`).

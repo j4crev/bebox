@@ -1213,7 +1213,7 @@ fn parse_x509_time(input: &[u8]) -> Result<(u64, &[u8]), String> {
     let hour: u64 = tail[4..6].parse().map_err(|_| "invalid X.509 hour")?;
     let min: u64 = tail[6..8].parse().map_err(|_| "invalid X.509 minute")?;
     let sec: u64 = tail[8..10].parse().map_err(|_| "invalid X.509 second")?;
-    let days = days_from_civil(year, month, day)?;
+    let days = crate::backup::days_from_civil(year, month, day)?;
     if days < 0 {
         return Ok((0, rest));
     }
@@ -1247,31 +1247,6 @@ fn validate_acme_url(raw: &str) -> Result<(), String> {
     Err(format!(
         "refusing insecure non-HTTPS ACME URL `{trimmed}` (only `https://` or loopback `http://` allowed)"
     ))
-}
-
-/// Howard Hinnant's exact civil-date to Unix days algorithm (1970-01-01 = 0).
-fn days_from_civil(year: i64, month: u32, day: u32) -> Result<i64, String> {
-    if !(1..=12).contains(&month) {
-        return Err(format!("invalid date {year}-{month:02}-{day:02}"));
-    }
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap => 29,
-        2 => 28,
-        _ => unreachable!(),
-    };
-    if day < 1 || day > max_day {
-        return Err(format!("invalid date {year}-{month:02}-{day:02}"));
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Ok(era * 146_097 + (doe as i64) - 719_468)
 }
 
 // ---------------------------------------------------------------------------

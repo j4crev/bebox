@@ -463,7 +463,27 @@ impl CartridgeSlot {
         pku: &Arc<PkuVault>,
         seal_unversioned: bool,
     ) -> Result<Arc<Self>, String> {
-        let mut compiled_raw = compile_project(source, config_file)?;
+        let compiled_raw = compile_project(source, config_file)?;
+        Self::build_from_compiled(
+            source,
+            compiled_raw,
+            version,
+            raft_index,
+            keys,
+            pku,
+            seal_unversioned,
+        )
+    }
+
+    pub(super) fn build_from_compiled(
+        source: &dyn ProjectSource,
+        mut compiled_raw: CompiledBebox,
+        version: u64,
+        raft_index: u64,
+        keys: Arc<KeyCache>,
+        pku: &Arc<PkuVault>,
+        seal_unversioned: bool,
+    ) -> Result<Arc<Self>, String> {
         // Seal `[outbound.*]` credential headers into the hardware PKU vault (`v{version}:...`)
         // and scrub plaintext secret strings out of `CompiledBebox` heap memory (`BBX-13`)!
         let mut vault_secrets = BTreeMap::new();

@@ -14,12 +14,95 @@
 //! - Automatically restarts crashed worker processes and cleanly terminates children
 //!   on `Drop`.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+struct WatchdogTask {
+    deadline: Instant,
+    seq: u64,
+    cancelled: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    child: Arc<Mutex<Child>>,
+}
+
+impl PartialEq for WatchdogTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for WatchdogTask {}
+impl PartialOrd for WatchdogTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for WatchdogTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct SharedWatchdog {
+    queue: Mutex<BinaryHeap<Reverse<WatchdogTask>>>,
+    cv: Condvar,
+    next_seq: AtomicU64,
+}
+
+fn shared_worker_watchdog() -> &'static Arc<SharedWatchdog> {
+    static WD: OnceLock<Arc<SharedWatchdog>> = OnceLock::new();
+    WD.get_or_init(|| {
+        let wd = Arc::new(SharedWatchdog {
+            queue: Mutex::new(BinaryHeap::new()),
+            cv: Condvar::new(),
+            next_seq: AtomicU64::new(1),
+        });
+        let bg = Arc::clone(&wd);
+        let _ = std::thread::Builder::new()
+            .name("bebox-worker-watchdog".to_string())
+            .spawn(move || {
+                loop {
+                    let expired_child: Option<(Arc<AtomicBool>, Arc<Mutex<Child>>)> = {
+                        let mut heap = bg.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let Some(Reverse(top)) = heap.peek() else {
+                                heap = bg.cv.wait(heap).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            };
+                            if top.cancelled.load(Ordering::Acquire) {
+                                heap.pop();
+                                continue;
+                            }
+                            let now = Instant::now();
+                            if top.deadline <= now {
+                                let Reverse(task) = heap.pop().unwrap();
+                                break Some((task.timed_out, task.child));
+                            }
+                            let wait = top.deadline.saturating_duration_since(now);
+                            let (next_heap, _) = bg
+                                .cv
+                                .wait_timeout(heap, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            heap = next_heap;
+                        }
+                    };
+                    if let Some((timed_out, child_mtx)) = expired_child {
+                        timed_out.store(true, Ordering::Release);
+                        if let Ok(mut child) = child_mtx.lock() {
+                            kill_child_tree(&mut child);
+                        }
+                    }
+                }
+            });
+        wd
+    })
+}
 
 const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
 
@@ -382,42 +465,26 @@ impl SupervisedWorker {
         host: &dyn BoxHost,
         timeout_ms: u64,
     ) -> Result<HandlerResponse, (bool, String)> {
-        let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let watchdog_done = Arc::clone(&done_pair);
-        let watchdog_timed_out = Arc::clone(&timed_out);
-        let watchdog_child = Arc::clone(&lc.child);
-        let watchdog = std::thread::Builder::new()
-            .name(format!("bebox-worker-wd-{}", self.name))
-            .spawn(move || {
-                let (mtx, cv) = &*watchdog_done;
-                let guard = mtx.lock().unwrap();
-                if *guard {
-                    return;
-                }
-                let (guard, res) = cv
-                    .wait_timeout(guard, Duration::from_millis(timeout_ms))
-                    .unwrap();
-                if !*guard && res.timed_out() {
-                    watchdog_timed_out.store(true, Ordering::Release);
-                    if let Ok(mut child) = watchdog_child.lock() {
-                        kill_child_tree(&mut child);
-                    }
-                }
-            })
-            .ok();
+        let wd = shared_worker_watchdog();
+        let seq = wd.next_seq.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut heap = wd.queue.lock().unwrap_or_else(|e| e.into_inner());
+            heap.push(Reverse(WatchdogTask {
+                deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                seq,
+                cancelled: Arc::clone(&cancelled),
+                timed_out: Arc::clone(&timed_out),
+                child: Arc::clone(&lc.child),
+            }));
+            wd.cv.notify_one();
+        }
 
         let result = self.exchange_stdio(lc, file, export, req, host);
 
-        {
-            let (mtx, cv) = &*done_pair;
-            let mut guard = mtx.lock().unwrap();
-            *guard = true;
-            cv.notify_all();
-        }
-        if let Some(h) = watchdog {
-            let _ = h.join();
-        }
+        cancelled.store(true, Ordering::Release);
+        wd.cv.notify_one();
 
         if timed_out.load(Ordering::Acquire) {
             return Err((

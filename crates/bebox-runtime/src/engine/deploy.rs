@@ -688,63 +688,47 @@ impl BeboxEngine {
         self.dev_env.store(Arc::new(env));
     }
 
-    /// Validates a [`CartridgeOp`] against `startup_workers` (`BBX-03`),
-    /// `unsworn plan --diff`, and `rodedb::diff_catalogs` BEFORE committing
-    /// or proposing it to Raft.
-    pub fn check_op_safety(&self, op: &CartridgeOp, allow_looser: bool) -> Result<(), String> {
+    fn check_compiled_safety(
+        &self,
+        compiled: &CompiledBebox,
+        allow_looser: bool,
+    ) -> Result<(), String> {
         let snap = self.generations.load();
         let current_compiled = Arc::clone(&snap.active_slot.compiled);
         let current_project = Arc::clone(&current_compiled.unsworn_project);
         #[cfg(feature = "sql")]
         let current_sql_cat = current_compiled.sql_catalog.as_ref();
+        if !self.startup_admin.allow_dynamic_workers && compiled.workers != self.startup_workers {
+            return Err(
+                "runtime Cartridge cannot add or modify `[workers]` subprocesses unless `[admin].allow_dynamic_workers = true` is set at host startup"
+                    .to_string(),
+            );
+        }
+        check_plan_safety(&current_project, &compiled.unsworn_project, allow_looser)?;
+        #[cfg(feature = "sql")]
+        check_sql_schema_safety(current_sql_cat, compiled.sql_catalog.as_ref(), allow_looser)?;
+        Ok(())
+    }
+
+    /// Validates a [`CartridgeOp`] against `startup_workers` (`BBX-03`),
+    /// `unsworn plan --diff`, and `rodedb::diff_catalogs` BEFORE committing
+    /// or proposing it to Raft.
+    pub fn check_op_safety(&self, op: &CartridgeOp, allow_looser: bool) -> Result<(), String> {
         match op {
             CartridgeOp::Deploy(cartridge) | CartridgeOp::Stage(cartridge) => {
                 let src = CartridgeSource::new(cartridge)
                     .with_env_fallback(self.dev_env.load().as_ref().clone());
                 let compiled = compile_project(&src, "bebox.toml")?;
-                if !self.startup_admin.allow_dynamic_workers
-                    && compiled.workers != self.startup_workers
-                {
-                    return Err(
-                        "runtime Cartridge cannot add or modify `[workers]` subprocesses unless `[admin].allow_dynamic_workers = true` is set at host startup"
-                            .to_string(),
-                    );
-                }
-                check_plan_safety(&current_project, &compiled.unsworn_project, allow_looser)?;
-                #[cfg(feature = "sql")]
-                check_sql_schema_safety(
-                    current_sql_cat,
-                    compiled.sql_catalog.as_ref(),
-                    allow_looser,
-                )?;
-                Ok(())
+                self.check_compiled_safety(&compiled, allow_looser)
             }
             CartridgeOp::Activate { version } => {
+                let snap = self.generations.load();
                 let target_compiled = snap
                     .slots
                     .get(version)
                     .map(|s| Arc::clone(&s.compiled))
                     .ok_or_else(|| format!("cartridge version {version} is not loaded"))?;
-                if !self.startup_admin.allow_dynamic_workers
-                    && target_compiled.workers != self.startup_workers
-                {
-                    return Err(
-                        "runtime Cartridge cannot add or modify `[workers]` subprocesses unless `[admin].allow_dynamic_workers = true` is set at host startup"
-                            .to_string(),
-                    );
-                }
-                check_plan_safety(
-                    &current_project,
-                    &target_compiled.unsworn_project,
-                    allow_looser,
-                )?;
-                #[cfg(feature = "sql")]
-                check_sql_schema_safety(
-                    current_sql_cat,
-                    target_compiled.sql_catalog.as_ref(),
-                    allow_looser,
-                )?;
-                Ok(())
+                self.check_compiled_safety(&target_compiled, allow_looser)
             }
             CartridgeOp::SetShadow { .. } => Ok(()),
         }
@@ -768,12 +752,12 @@ impl BeboxEngine {
         allow_looser: bool,
         persist_to_system_db: bool,
     ) -> Result<DeployReceipt, String> {
-        self.check_op_safety(&op, allow_looser)?;
         let t0 = Instant::now();
         match op {
             CartridgeOp::Deploy(cartridge) => {
                 let version = cartridge.manifest.version;
-                let slot = self.compile_cartridge(&cartridge, raft_index)?;
+                let slot =
+                    self.compile_cartridge_checked(&cartridge, raft_index, true, allow_looser)?;
                 let receipt = {
                     let _wg = self.gen_write_lock.lock().unwrap();
                     if let (Some(sql), Some(ddl)) =
@@ -824,7 +808,8 @@ impl BeboxEngine {
             }
             CartridgeOp::Stage(cartridge) => {
                 let version = cartridge.manifest.version;
-                let slot = self.compile_cartridge_with_seal(&cartridge, raft_index, false)?;
+                let slot =
+                    self.compile_cartridge_checked(&cartridge, raft_index, false, allow_looser)?;
                 if persist_to_system_db && let Ok(raw_bytes) = cartridge.to_bytes() {
                     let _ = self.system_db.store_cartridge(version, raw_bytes, false);
                 }
@@ -855,6 +840,8 @@ impl BeboxEngine {
                 })
             }
             CartridgeOp::Activate { version } => {
+                let op_check = CartridgeOp::Activate { version };
+                self.check_op_safety(&op_check, allow_looser)?;
                 let receipt = {
                     let _wg = self.gen_write_lock.lock().unwrap();
                     let cur = self.generations.load();
@@ -945,25 +932,20 @@ impl BeboxEngine {
         self.apply_cartridge_op_internal(raft_index, op, true, false)
     }
 
-    pub(super) fn compile_cartridge(
-        &self,
-        cartridge: &Cartridge,
-        raft_index: u64,
-    ) -> Result<Arc<CartridgeSlot>, String> {
-        self.compile_cartridge_with_seal(cartridge, raft_index, true)
-    }
-
-    pub(super) fn compile_cartridge_with_seal(
+    pub(super) fn compile_cartridge_checked(
         &self,
         cartridge: &Cartridge,
         raft_index: u64,
         seal_unversioned: bool,
+        allow_looser: bool,
     ) -> Result<Arc<CartridgeSlot>, String> {
         let src =
             CartridgeSource::new(cartridge).with_env_fallback(self.dev_env.load().as_ref().clone());
-        CartridgeSlot::build_from_source(
+        let compiled = compile_project(&src, "bebox.toml")?;
+        self.check_compiled_safety(&compiled, allow_looser)?;
+        CartridgeSlot::build_from_compiled(
             &src,
-            "bebox.toml",
+            compiled,
             cartridge.manifest.version,
             raft_index,
             Arc::clone(&self.keys),

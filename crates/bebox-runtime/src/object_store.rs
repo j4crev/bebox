@@ -625,6 +625,18 @@ pub struct S3ObjectStore {
     client: HttpsClient,
 }
 
+fn shared_s3_client() -> Result<HttpsClient, String> {
+    static CLIENT: std::sync::OnceLock<Mutex<Option<HttpsClient>>> = std::sync::OnceLock::new();
+    let slot = CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard {
+        return Ok(existing.clone());
+    }
+    let created = build_https_client(&[], false)?;
+    *guard = Some(created.clone());
+    Ok(created)
+}
+
 impl S3ObjectStore {
     pub fn from_blob_config(
         name: &str,
@@ -658,7 +670,7 @@ impl S3ObjectStore {
             secret_access_key,
             session_token: cfg.session_token.clone().filter(|s| !s.is_empty()),
             path_style,
-            client: build_https_client(&[], false)?,
+            client: shared_s3_client()?,
         })
     }
 
@@ -684,7 +696,7 @@ impl S3ObjectStore {
             secret_access_key,
             session_token: cfg.session_token.clone().filter(|s| !s.is_empty()),
             path_style: cfg.use_path_style(),
-            client: build_https_client(&[], false)?,
+            client: shared_s3_client()?,
         })
     }
 
