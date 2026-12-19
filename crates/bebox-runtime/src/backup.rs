@@ -100,7 +100,12 @@ pub struct RestoreReport {
     pub sql_wal_replayed: usize,
 }
 
+/// Binary directory archive magic for online `dimedb` directory snapshots (`BBXDIR01`).
+#[cfg(feature = "state")]
+const DIR_ARCHIVE_MAGIC: &[u8; 8] = b"BBXDIR01";
+
 /// Compact serializable directory archive for online `dimedb` directory snapshots.
+/// Encodes as compact little-endian binary (`BBXDIR01`) and still decodes legacy JSON archives.
 #[cfg(feature = "state")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DirArchive {
@@ -109,6 +114,85 @@ struct DirArchive {
 
 #[cfg(feature = "state")]
 impl DirArchive {
+    fn encode_binary(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+        let count = u32::try_from(files.len())
+            .map_err(|_| "too many files in backup dir archive".to_string())?;
+        let total = 8usize.saturating_add(4).saturating_add(
+            files
+                .iter()
+                .map(|(n, b)| 4usize + n.len() + 8 + b.len())
+                .sum::<usize>(),
+        );
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(DIR_ARCHIVE_MAGIC);
+        out.extend_from_slice(&count.to_le_bytes());
+        for (name, bytes) in files {
+            let nlen = u32::try_from(name.len())
+                .map_err(|_| format!("backup file name too long: `{name}`"))?;
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Ok(out)
+    }
+
+    fn decode_binary(bytes: &[u8]) -> Result<Self, String> {
+        let mut pos = DIR_ARCHIVE_MAGIC.len();
+        let read_u32 = |buf: &[u8], p: &mut usize| -> Result<u32, String> {
+            let end = p
+                .checked_add(4)
+                .ok_or_else(|| "truncated dir archive".to_string())?;
+            let slice = buf
+                .get(*p..end)
+                .ok_or_else(|| "truncated dir archive".to_string())?;
+            *p = end;
+            Ok(u32::from_le_bytes(slice.try_into().unwrap()))
+        };
+        let read_u64 = |buf: &[u8], p: &mut usize| -> Result<u64, String> {
+            let end = p
+                .checked_add(8)
+                .ok_or_else(|| "truncated dir archive".to_string())?;
+            let slice = buf
+                .get(*p..end)
+                .ok_or_else(|| "truncated dir archive".to_string())?;
+            *p = end;
+            Ok(u64::from_le_bytes(slice.try_into().unwrap()))
+        };
+        let count = read_u32(bytes, &mut pos)? as usize;
+        let mut files = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            let nlen = read_u32(bytes, &mut pos)? as usize;
+            let nend = pos
+                .checked_add(nlen)
+                .ok_or_else(|| "truncated dir archive filename".to_string())?;
+            let name_bytes = bytes
+                .get(pos..nend)
+                .ok_or_else(|| "truncated dir archive filename".to_string())?;
+            let name = std::str::from_utf8(name_bytes)
+                .map_err(|_| "non-UTF-8 filename in dir archive".to_string())?
+                .to_string();
+            pos = nend;
+
+            let dlen_u64 = read_u64(bytes, &mut pos)?;
+            let dlen = usize::try_from(dlen_u64)
+                .map_err(|_| "dir archive file entry exceeds platform memory".to_string())?;
+            let dend = pos
+                .checked_add(dlen)
+                .ok_or_else(|| "truncated dir archive payload".to_string())?;
+            let data = bytes
+                .get(pos..dend)
+                .ok_or_else(|| "truncated dir archive payload".to_string())?
+                .to_vec();
+            pos = dend;
+            files.push((name, data));
+        }
+        if pos != bytes.len() {
+            return Err("trailing bytes in binary dir archive".to_string());
+        }
+        Ok(Self { files })
+    }
+
     fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
         let mut files = Vec::new();
         let entries = std::fs::read_dir(dir)
@@ -127,12 +211,15 @@ impl DirArchive {
             }
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        serde_json::to_vec(&Self { files }).map_err(|e| e.to_string())
+        Self::encode_binary(&files)
     }
 
     fn unpack_dir(bytes: &[u8], dest: &Path) -> Result<(), String> {
-        let archive: Self =
-            serde_json::from_slice(bytes).map_err(|e| format!("invalid dir archive: {e}"))?;
+        let archive: Self = if bytes.starts_with(DIR_ARCHIVE_MAGIC) {
+            Self::decode_binary(bytes)?
+        } else {
+            serde_json::from_slice(bytes).map_err(|e| format!("invalid dir archive: {e}"))?
+        };
         std::fs::create_dir_all(dest)
             .map_err(|e| format!("failed creating `{}`: {e}", dest.display()))?;
         for (name, content) in archive.files {
@@ -1596,5 +1683,43 @@ mod tests {
             1_700_000_000_456
         );
         assert!(parse_pitr_timestamp_ms("not-a-date").is_err());
+    }
+
+    #[cfg(feature = "state")]
+    #[test]
+    fn dir_archive_binary_framing_and_legacy_json_fallback() {
+        let tmp = create_private_temp_dir(&std::env::temp_dir(), "dir-archive").unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("data.bin"), b"\x00\x01\x02hello").unwrap();
+        std::fs::write(src.join("LOCK"), b"skip").unwrap();
+
+        let packed = DirArchive::pack_dir(&src).unwrap();
+        assert!(packed.starts_with(DIR_ARCHIVE_MAGIC));
+
+        let dst_bin = tmp.path().join("dst_bin");
+        DirArchive::unpack_dir(&packed, &dst_bin).unwrap();
+        assert_eq!(
+            std::fs::read(dst_bin.join("data.bin")).unwrap(),
+            b"\x00\x01\x02hello"
+        );
+        assert!(!dst_bin.join("LOCK").exists());
+
+        // Truncated binary archive and path traversal must be rejected.
+        assert!(DirArchive::unpack_dir(&packed[..packed.len() - 1], &dst_bin).is_err());
+        let bad = DirArchive::encode_binary(&[("../escape".to_string(), b"x".to_vec())]).unwrap();
+        assert!(DirArchive::unpack_dir(&bad, &tmp.path().join("dst_bad")).is_err());
+
+        // Legacy JSON archive format still unpacks cleanly.
+        let legacy = serde_json::to_vec(&DirArchive {
+            files: vec![("legacy.bin".to_string(), vec![9, 8, 7])],
+        })
+        .unwrap();
+        let dst_legacy = tmp.path().join("dst_legacy");
+        DirArchive::unpack_dir(&legacy, &dst_legacy).unwrap();
+        assert_eq!(
+            std::fs::read(dst_legacy.join("legacy.bin")).unwrap(),
+            vec![9, 8, 7]
+        );
     }
 }

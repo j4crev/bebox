@@ -172,7 +172,7 @@ fn execute_claimed_job(
             let _ = run_blocking_io(|| {
                 engine
                     .system_db
-                    .complete_job(&job.id, done_now, &result_val)
+                    .complete_job_fenced(&job.id, done_now, job.attempts, &result_val)
             });
             JobExecResult::Completed
         }
@@ -181,21 +181,30 @@ fn execute_claimed_job(
                 .text
                 .or_else(|| resp.json.map(|v| v.to_string()))
                 .unwrap_or_else(|| format!("job returned HTTP status {}", resp.status));
-            let _ = run_blocking_io(|| engine.system_db.fail_job(&job.id, done_now, err_msg));
+            let _ = run_blocking_io(|| {
+                engine
+                    .system_db
+                    .fail_job_fenced(&job.id, done_now, job.attempts, err_msg)
+            });
             JobExecResult::Failed
         }
         Ok(BackgroundOutcome::Suspended(_)) => {
             let _ = run_blocking_io(|| {
-                engine.system_db.fail_job(
+                engine.system_db.fail_job_fenced(
                     &job.id,
                     done_now,
+                    job.attempts,
                     "workflow suspension primitives cannot be called inside [[job]]",
                 )
             });
             JobExecResult::Failed
         }
         Err(err) => {
-            let _ = run_blocking_io(|| engine.system_db.fail_job(&job.id, done_now, err));
+            let _ = run_blocking_io(|| {
+                engine
+                    .system_db
+                    .fail_job_fenced(&job.id, done_now, job.attempts, err)
+            });
             JobExecResult::Failed
         }
     }
