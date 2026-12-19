@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "js")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "js")]
 use std::sync::{Mutex, RwLock};
 #[cfg(feature = "js")]
@@ -78,6 +78,7 @@ struct PooledIsolate {
     epoch: Instant,
     deadline_ns: Arc<AtomicU64>,
     uses: u64,
+    pooled_bytes: usize,
 }
 
 #[cfg(feature = "js")]
@@ -206,6 +207,8 @@ pub struct JsHandlerRuntime {
     config: JsHandlerConfig,
     #[cfg(feature = "js")]
     modules: ModuleRegistry,
+    #[cfg(feature = "js")]
+    pooled_bytes: AtomicUsize,
 }
 
 impl JsHandlerRuntime {
@@ -215,6 +218,7 @@ impl JsHandlerRuntime {
             Self {
                 config,
                 modules: Arc::new(RwLock::new(HashMap::new())),
+                pooled_bytes: AtomicUsize::new(0),
             }
         }
         #[cfg(not(feature = "js"))]
@@ -472,6 +476,7 @@ impl JsHandlerRuntime {
             epoch,
             deadline_ns,
             uses: 0,
+            pooled_bytes: 0,
         })
     }
 
@@ -536,7 +541,11 @@ impl JsHandlerRuntime {
                     .unwrap()
                     .get_mut(&(ver, norm_path.clone()))
                     .and_then(Vec::pop),
-                None => loaded.pool.lock().unwrap().pop(),
+                None => loaded.pool.lock().unwrap().pop().map(|mut iso| {
+                    let prev = std::mem::take(&mut iso.pooled_bytes);
+                    self.pooled_bytes.fetch_sub(prev, Ordering::Relaxed);
+                    iso
+                }),
             };
             let mut isolate = match popped {
                 Some(iso) => {
@@ -607,8 +616,16 @@ impl JsHandlerRuntime {
                             }
                         }
                         None => {
+                            const MAX_SLOT_POOL_BYTES: usize = 256 * 1024 * 1024;
+                            let iso_bytes =
+                                isolate.rt.memory_usage().memory_used_size.max(0) as usize;
+                            let cur_bytes = self.pooled_bytes.load(Ordering::Relaxed);
                             let mut pool = loaded.pool.lock().unwrap();
-                            if pool.len() < self.config.max_pooled_isolates {
+                            if pool.len() < self.config.max_pooled_isolates
+                                && cur_bytes.saturating_add(iso_bytes) <= MAX_SLOT_POOL_BYTES
+                            {
+                                isolate.pooled_bytes = iso_bytes;
+                                self.pooled_bytes.fetch_add(iso_bytes, Ordering::Relaxed);
                                 pool.push(isolate);
                             }
                         }

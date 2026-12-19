@@ -770,7 +770,7 @@ impl BeboxEngine {
                     if let (Some(state), Some(rules)) =
                         (&self.state, &slot.compiled.state_rules_wasm)
                     {
-                        state.hot_swap(rules)?;
+                        state.hot_swap_with_mode(rules, !persist_to_system_db)?;
                     }
                     let next_mirrors = slot
                         .compiled
@@ -858,7 +858,7 @@ impl BeboxEngine {
                     if let (Some(state), Some(rules)) =
                         (&self.state, &target_slot.compiled.state_rules_wasm)
                     {
-                        state.hot_swap(rules)?;
+                        state.hot_swap_with_mode(rules, !persist_to_system_db)?;
                     }
                     let next_mirrors = target_slot
                         .compiled

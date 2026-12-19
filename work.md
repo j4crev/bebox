@@ -30,7 +30,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
   - **Location:** `crates/bebox-runtime/src/engine/deploy.rs`
   - **Issue:** `CartridgeOp::Deploy` mutated `state`, `sql`, `active_mirrors`, blobs, and `system_db` *before* taking `gen_write_lock` (allowing concurrent deploys to interleave and leaving partial swaps on failure). `CartridgeOp::Activate` (rollback/switch) never called `state.hot_swap`, leaving the old version's `state_rules_wasm` active.
   - **Fix:** Compiled outside `gen_write_lock`, then serialized SQL DDL, blob store sync, `state.hot_swap`, `active_mirrors`, `system_db` persistence, generation swap, and cache clear under `gen_write_lock` (running `reconcile_mirrors_now()` after releasing the lock), and added `state.hot_swap` to `CartridgeOp::Activate`.
-  - *Follow-up (kept separate):* dispatching clustered `AppState::Cluster::hot_swap_async` off the Raft apply thread.
+  - *Note:* clustered `AppState::Cluster::hot_swap_with_mode` now dispatches `hot_swap_async` off the `sys_consensus` Raft apply thread (`off_apply_thread = !persist_to_system_db`) in `engine/state.rs` / `engine/deploy.rs`.
 
 - [x] **Mirror backfill advances global watermark prematurely**
   - **Location:** `crates/bebox-runtime/src/sql_bridge.rs`
@@ -138,7 +138,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Cluster Raft `on_app_blob` apply failures now surface on health/status**
   - **Location:** `crates/bebox-runtime/src/cluster.rs`, `server.rs`
   - **Fix:** Added `apply_failed: Arc<AtomicBool>` on `BeboxClusterNode`, set on all `on_app_blob` apply errors (`sys_consensus` SQL/Cartridge and Single-Cluster `app_cluster` SQL), surfaced `apply_failed` in `/_bebox/status`, and made `/_bebox/health` return `503 Service Unavailable` (`ok: false, status: "degraded"`) when set.
-  - *Note (deferred upstream):* making `dimedb-consensus`'s `on_app_blob` callback itself fallible (or wiring automatic snapshot catch-up/step-down) requires upstream changes in `dimedb-consensus`.
+  - *Upstream hook implemented in `/home/dev/code/dimedb`:* added backwards-compatible `FallibleAppBlobHandler` and `on_app_blob_fallible` on `dimedb-consensus` (`ClusterConfig`) and `dimedb-wasm` (`DynamicClusterConfig`), halting Raft apply and failing pending proposals on `Err`. Wire into `bebox/crates/bebox-runtime/src/cluster.rs` once `dimedb` is bumped past `0.6.0`.
 
 - [x] **Change-feed disconnect handling**
   - **Location:** `crates/bebox-runtime/src/engine/state.rs`, `sql_bridge.rs`
@@ -170,7 +170,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Branch `sql_tx_commit` `dedupe_key` check & per-branch `inflight_idem`**
   - **Location:** `crates/bebox-runtime/src/engine/cap_host.rs`, `branch.rs`, `engine/dispatch.rs`, `engine/pipeline_host.rs`
   - **Fix:** Deduplicated `staged_jobs` against `br.outbox.jobs` by `(queue, dedupe_key)` on branch `sql_tx_commit`, and added per-branch `inflight_idem: Mutex<HashSet<String>>` wired into `InflightIdemGuard` to reject concurrent duplicate branch `Idempotency-Key` requests with `409`.
-  - *Follow-up (kept separate):* checkpointing `shadow_tx` on `sql_tx_begin` so `sql_tx_rollback` doesn't clear unrelated shadow writes (requires checkpoint API in `rodedb`).
+  - *Upstream API implemented in `/home/dev/code/rodedb`:* added `TxCheckpoint`, `Tx::checkpoint(&self)`, and `Tx::rollback_to(&mut self, checkpoint)` (tested in `tests/relational_ssi.rs::tx_checkpoint_and_rollback_to_preserve_prior_writes`). Wire into `bebox/crates/bebox-runtime/src/engine/cap_host.rs` once `rodedb` is bumped past `0.2.0`.
 
 - [x] **`stream_write` can block handler thread past `exec_timeout_ms`**
   - **Location:** `crates/bebox-runtime/src/engine/cap_host.rs`
@@ -244,7 +244,7 @@ Comprehensive audit findings from `main` (`dee7668`, `v0.9.0`).
 - [x] **Targeted perf/lock wins**
   - **Location:** `crates/bebox-runtime/src/engine/branches.rs`, `branch.rs`, `sql_bridge.rs`, `engine/cap_host.rs`
   - **Fix:** Used `system_db.load_active_cartridge()` in `compile_branch_cartridge`; avoided acquiring a write lock in `BranchManager::reap_expired` (hit by `list`/`active_count`/metrics scrapes) when no branch is expired; bundled `BeboxBranch` cartridge fields (`slot`, `label`, `candidate`) under one `RwLock<BranchCartridgeState>`; removed dead SQL frame clones when `sql_replicator` is active.
-  - *Follow-up (kept separate):* bounding per-slot JS pool memory. *(Done: compiled Cartridges once on `Deploy`/`Stage` via `CartridgeSlot::build_from_compiled`, shared one `HttpsClient` across all `S3ObjectStore` instances, and replaced per-runtime `bebox-wasm-epoch` threads with one global `Weak<Engine>` ticker thread.)*
+  - *Note:* bounded aggregate per-slot QuickJS isolate pool memory (`MAX_SLOT_POOL_BYTES = 256 MiB` via `pooled_bytes`), compiled Cartridges once on `Deploy`/`Stage` via `CartridgeSlot::build_from_compiled`, shared one `HttpsClient` across all `S3ObjectStore` instances, and replaced per-runtime `bebox-wasm-epoch` threads with one global `Weak<Engine>` ticker thread.
 
 - [x] **Add root `.dockerignore`, align `Dockerfile` / `release.yml` / `image.rs`, and pin CI tools**
   - **Location:** `.dockerignore`, `Dockerfile`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`

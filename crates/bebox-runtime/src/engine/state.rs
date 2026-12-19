@@ -1137,7 +1137,14 @@ impl AppState {
         }
     }
 
-    pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<(), String> {
+    /// Hot-swaps Wasm `[state]` validation rules. When `off_apply_thread` is `true`,
+    /// clustered `AppState::Cluster::hot_swap_async` is dispatched off the calling thread
+    /// so `sys_consensus` Raft apply never stalls on `app_cluster` network round-trips.
+    pub fn hot_swap_with_mode(
+        &self,
+        wasm_bytes: &[u8],
+        off_apply_thread: bool,
+    ) -> Result<(), String> {
         match self {
             AppState::Embedded(e) => e.hot_swap(wasm_bytes).map(|_| ()),
             AppState::Fused(_) => Err(
@@ -1148,12 +1155,32 @@ impl AppState {
             AppState::Cluster(c) => {
                 // Only the App `[state]` leader replicates Wasm rule swaps across the App Raft group.
                 if c.is_leader() {
-                    run_cluster_fut(c.hot_swap_async(wasm_bytes.to_vec()))
-                        .map_err(|e| e.to_string())?;
+                    if off_apply_thread {
+                        let node = Arc::clone(c);
+                        let bytes = wasm_bytes.to_vec();
+                        std::thread::Builder::new()
+                            .name("bebox-state-hotswap".to_string())
+                            .spawn(move || {
+                                if let Err(e) = run_cluster_fut(node.hot_swap_async(bytes)) {
+                                    tracing::error!(
+                                        error = %e,
+                                        "failed to replicate clustered [state] Wasm rule hot-swap"
+                                    );
+                                }
+                            })
+                            .map_err(|e| format!("failed spawning state hot-swap thread: {e}"))?;
+                    } else {
+                        run_cluster_fut(c.hot_swap_async(wasm_bytes.to_vec()))
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 Ok(())
             }
         }
+    }
+
+    pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<(), String> {
+        self.hot_swap_with_mode(wasm_bytes, false)
     }
 }
 
