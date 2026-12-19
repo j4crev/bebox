@@ -47,9 +47,151 @@ pub struct SnapshotMeta {
     pub system_seq: u64,
     pub state_seq: Option<u64>,
     pub state_format: Option<String>,
+    /// File chunks uploaded for `state_format == "dir-chunks"` (streaming backup).
+    #[serde(default)]
+    pub state_files: Vec<DirFileMeta>,
     pub sql_seq: Option<u64>,
     #[serde(default)]
     pub wal_segments: Vec<WalSegmentMeta>,
+}
+
+/// Metadata for one streamed `[state]` directory file stored as bounded chunks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirFileMeta {
+    pub name: String,
+    pub size: u64,
+    pub chunk_count: u32,
+}
+
+#[cfg(feature = "state")]
+const BACKUP_STREAM_CHUNK_BYTES: usize = 8 << 20; // 8 MiB max chunk in RAM
+
+#[cfg(feature = "state")]
+fn is_safe_archive_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+}
+
+#[cfg(feature = "state")]
+fn upload_dir_chunked<F>(
+    dir: &Path,
+    snap_prefix: &str,
+    store: &dyn ObjectStore,
+    encryption_key: Option<&[u8; 32]>,
+    mut next_nonce: F,
+) -> Result<Vec<DirFileMeta>, String>
+where
+    F: FnMut() -> [u8; 12],
+{
+    use std::io::Read as _;
+
+    let mut names = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed reading backup dir `{}`: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_file() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "LOCK" {
+                continue;
+            }
+            names.push(name);
+        }
+    }
+    names.sort();
+
+    let mut buf = vec![0u8; BACKUP_STREAM_CHUNK_BYTES];
+    let mut metas = Vec::with_capacity(names.len());
+    for (file_idx, name) in names.into_iter().enumerate() {
+        let path = dir.join(&name);
+        let mut f = std::fs::File::open(&path)
+            .map_err(|e| format!("failed opening `{}`: {e}", path.display()))?;
+        let mut total_bytes = 0u64;
+        let mut chunk_idx = 0u32;
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                let n = f
+                    .read(&mut buf[filled..])
+                    .map_err(|e| format!("failed reading `{}`: {e}", path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 && chunk_idx > 0 {
+                break;
+            }
+            let env = encode_envelope(&buf[..filled], encryption_key, next_nonce())?;
+            store.put(
+                &format!("{snap_prefix}/state-files/{file_idx}/{chunk_idx}.bin"),
+                env,
+            )?;
+            total_bytes = total_bytes.saturating_add(filled as u64);
+            chunk_idx = chunk_idx
+                .checked_add(1)
+                .ok_or_else(|| format!("backup file `{name}` exceeded chunk count limit"))?;
+            if filled < buf.len() {
+                break;
+            }
+        }
+        metas.push(DirFileMeta {
+            name,
+            size: total_bytes,
+            chunk_count: chunk_idx,
+        });
+    }
+    Ok(metas)
+}
+
+#[cfg(feature = "state")]
+fn download_dir_chunked(
+    files: &[DirFileMeta],
+    snap_prefix: &str,
+    dest: &Path,
+    store: &dyn ObjectStore,
+    encryption_key: Option<&[u8; 32]>,
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(dest)
+        .map_err(|e| format!("failed creating `{}`: {e}", dest.display()))?;
+    for (file_idx, meta) in files.iter().enumerate() {
+        if !is_safe_archive_filename(&meta.name) {
+            return Err(format!(
+                "unsafe file name `{}` in chunked backup manifest",
+                meta.name
+            ));
+        }
+        let target = dest.join(&meta.name);
+        let mut out = std::fs::File::create(&target)
+            .map_err(|e| format!("failed creating `{}`: {e}", target.display()))?;
+        let mut written = 0u64;
+        for chunk_idx in 0..meta.chunk_count {
+            let key = format!("{snap_prefix}/state-files/{file_idx}/{chunk_idx}.bin");
+            let blob = store
+                .get(&key)?
+                .ok_or_else(|| format!("missing backup chunk `{key}`"))?;
+            let plain = decode_envelope(&blob, encryption_key)?;
+            out.write_all(&plain)
+                .map_err(|e| format!("failed writing `{}`: {e}", target.display()))?;
+            written = written.saturating_add(plain.len() as u64);
+        }
+        out.sync_all()
+            .map_err(|e| format!("failed syncing `{}`: {e}", target.display()))?;
+        if written != meta.size {
+            return Err(format!(
+                "backup file `{}` size mismatch: expected {}, got {written}",
+                meta.name, meta.size
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Metadata for one uploaded incremental WAL segment attached to a base snapshot.
@@ -114,6 +256,7 @@ struct DirArchive {
 
 #[cfg(feature = "state")]
 impl DirArchive {
+    #[cfg(test)]
     fn encode_binary(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         let count = u32::try_from(files.len())
             .map_err(|_| "too many files in backup dir archive".to_string())?;
@@ -193,6 +336,7 @@ impl DirArchive {
         Ok(Self { files })
     }
 
+    #[cfg(test)]
     fn pack_dir(dir: &Path) -> Result<Vec<u8>, String> {
         let mut files = Vec::new();
         let entries = std::fs::read_dir(dir)
@@ -533,22 +677,25 @@ impl BackupManager {
         self.store
             .put(&format!("{snap_prefix}/system.snap.bin"), sys_env)?;
 
-        // 2. Export & upload `[state]` (`dimedb`) snapshot if configured.
+        // 2. Export & upload `[state]` (`dimedb`) snapshot if configured (streamed in bounded 8 MiB chunks).
         #[cfg(feature = "state")]
-        let (state_seq, state_format) = if let Some(ref app_state) = self.engine.state {
+        let (state_seq, state_format, state_files) = if let Some(ref app_state) = self.engine.state
+        {
             let seq = app_state.published_seq();
             let tmp_guard = create_private_temp_dir(&std::env::temp_dir(), "state-snap")?;
             let tmp_dir = tmp_guard.path().join("data");
             let used_dir_backup = self.engine.backup_state_dir(&tmp_dir)?;
             if used_dir_backup {
-                let raw = DirArchive::pack_dir(&tmp_dir)?;
+                let files = upload_dir_chunked(
+                    &tmp_dir,
+                    &snap_prefix,
+                    &*self.store,
+                    self.encryption_key.as_ref(),
+                    || self.next_nonce(now_ms),
+                )?;
                 drop(tmp_guard);
-                let env =
-                    encode_envelope(&raw, self.encryption_key.as_ref(), self.next_nonce(now_ms))?;
-                self.store
-                    .put(&format!("{snap_prefix}/state.dir.bin"), env)?;
                 self.engine.prune_state_wal_history(seq);
-                (Some(seq), Some("dir".to_string()))
+                (Some(seq), Some("dir-chunks".to_string()), files)
             } else {
                 drop(tmp_guard);
                 let history = self.engine.snapshot_state_wal_history();
@@ -557,13 +704,17 @@ impl BackupManager {
                     encode_envelope(&raw, self.encryption_key.as_ref(), self.next_nonce(now_ms))?;
                 self.store
                     .put(&format!("{snap_prefix}/state.cmdlog.bin"), env)?;
-                (Some(seq), Some("cmdlog".to_string()))
+                (Some(seq), Some("cmdlog".to_string()), Vec::new())
             }
         } else {
-            (None, None)
+            (None, None, Vec::new())
         };
         #[cfg(not(feature = "state"))]
-        let (state_seq, state_format): (Option<u64>, Option<String>) = (None, None);
+        let (state_seq, state_format, state_files): (
+            Option<u64>,
+            Option<String>,
+            Vec<DirFileMeta>,
+        ) = (None, None, Vec::new());
 
         // 3. Export & upload `[sql]` (`rodedb`) consistent CoW snapshot if configured.
         let sql_seq = if let Some(ref app_sql) = self.engine.sql {
@@ -585,6 +736,7 @@ impl BackupManager {
             system_seq: sys_seq,
             state_seq,
             state_format,
+            state_files,
             sql_seq,
             wal_segments: Vec::new(),
         };
@@ -648,6 +800,12 @@ impl BackupManager {
                     to_delete_keys.push(format!("{sp}/state.dir.bin"));
                     to_delete_keys.push(format!("{sp}/state.cmdlog.bin"));
                     to_delete_keys.push(format!("{sp}/sql.snap.bin"));
+                    for (file_idx, fmeta) in snap.state_files.iter().enumerate() {
+                        for chunk_idx in 0..fmeta.chunk_count {
+                            to_delete_keys
+                                .push(format!("{sp}/state-files/{file_idx}/{chunk_idx}.bin"));
+                        }
+                    }
                     for w in &snap.wal_segments {
                         to_delete_keys.push(w.key.clone());
                     }
@@ -1034,7 +1192,16 @@ pub fn restore_to_fs(
     #[cfg(feature = "state")]
     if let (Some(schema), Some(state_seq)) = (&compiled.state_schema, snap.state_seq) {
         let fmt = snap.state_format.as_deref().unwrap_or("cmdlog");
-        let base_cmds: Vec<StateWalFrame> = if fmt == "dir" {
+        let base_cmds: Vec<StateWalFrame> = if fmt == "dir-chunks" {
+            download_dir_chunked(
+                &snap.state_files,
+                &snap_prefix,
+                &stage_state,
+                store,
+                encryption_key,
+            )?;
+            Vec::new()
+        } else if fmt == "dir" {
             let blob = store
                 .get(&format!("{snap_prefix}/state.dir.bin"))?
                 .ok_or_else(|| format!("missing `{snap_prefix}/state.dir.bin`"))?;
@@ -1720,6 +1887,55 @@ mod tests {
         assert_eq!(
             std::fs::read(dst_legacy.join("legacy.bin")).unwrap(),
             vec![9, 8, 7]
+        );
+    }
+
+    #[cfg(feature = "state")]
+    #[test]
+    fn chunked_dir_backup_streams_files_with_encryption_and_rejects_traversal() {
+        use crate::object_store::SimObjectStore;
+
+        let tmp = create_private_temp_dir(&std::env::temp_dir(), "dir-chunked").unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let big = vec![0xABu8; 256 * 1024];
+        std::fs::write(src.join("big.bin"), &big).unwrap();
+        std::fs::write(src.join("empty.bin"), b"").unwrap();
+        std::fs::write(src.join("LOCK"), b"skip").unwrap();
+
+        let store = SimObjectStore::new();
+        let key = derive_encryption_key("test-backup-key");
+        let mut ctr = 0u64;
+        let files = upload_dir_chunked(&src, "app/snapshots/s1", &store, Some(&key), || {
+            ctr += 1;
+            let mut n = [0u8; 12];
+            n[4..12].copy_from_slice(&ctr.to_le_bytes());
+            n
+        })
+        .unwrap();
+        assert_eq!(files.len(), 2);
+
+        let dst = tmp.path().join("dst");
+        download_dir_chunked(&files, "app/snapshots/s1", &dst, &store, Some(&key)).unwrap();
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
+        assert_eq!(std::fs::read(dst.join("empty.bin")).unwrap(), b"");
+        assert!(!dst.join("LOCK").exists());
+
+        // Path traversal in manifest must fail closed.
+        let bad = vec![DirFileMeta {
+            name: "../escape".to_string(),
+            size: 1,
+            chunk_count: 1,
+        }];
+        assert!(
+            download_dir_chunked(
+                &bad,
+                "app/snapshots/s1",
+                &tmp.path().join("bad"),
+                &store,
+                Some(&key)
+            )
+            .is_err()
         );
     }
 }
