@@ -200,6 +200,7 @@ struct LiveSimEntry {
     sim: SimBox,
     config_file: String,
     seed: u64,
+    restarts: u64,
     mocks: Arc<Mutex<Vec<MockRule>>>,
 }
 
@@ -293,6 +294,7 @@ impl<'a> TestSimHost<'a> {
                         sim,
                         config_file,
                         seed,
+                        restarts: 0,
                         mocks,
                     },
                 );
@@ -324,7 +326,7 @@ impl<'a> TestSimHost<'a> {
                         builder = builder.header("content-type", "text/plain; charset=utf-8");
                     }
                     Bytes::from(txt.as_bytes().to_vec())
-                } else if let Some(jv) = arg.get("json").filter(|v| !v.is_null()) {
+                } else if let Some(jv) = arg.get("json") {
                     if !has_ct {
                         builder = builder.header("content-type", "application/json");
                     }
@@ -482,12 +484,14 @@ impl<'a> TestSimHost<'a> {
                 let outbound = Arc::clone(&old.sim.outbound);
                 let cfg = old.config_file.clone();
                 let seed = old.seed;
+                let restarts = old.restarts.saturating_add(1);
+                let restart_seed = seed.wrapping_add(restarts.wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 let mocks = Arc::clone(&old.mocks);
                 drop(old);
                 let restarted = SimBox::start_with_state(
                     self.source,
                     &cfg,
-                    seed,
+                    restart_seed,
                     dir,
                     sys_dir,
                     Some(sql_dir),
@@ -501,6 +505,7 @@ impl<'a> TestSimHost<'a> {
                         sim: restarted,
                         config_file: cfg,
                         seed,
+                        restarts,
                         mocks,
                     },
                 );
@@ -996,6 +1001,7 @@ function makeMatchers(actual, negated) {
     toBeTruthy() { check(Boolean(actual), `expected ${JSON.stringify(actual)} to be truthy`); },
     toBeFalsy() { check(!actual, `expected ${JSON.stringify(actual)} to be falsy`); },
     toBeNull() { check(actual === null, `expected ${JSON.stringify(actual)} to be null`); },
+    toBeUndefined() { check(actual === undefined, `expected ${JSON.stringify(actual)} to be undefined`); },
     toBeDefined() { check(actual !== undefined, `expected value to be defined`); },
     toBeGreaterThan(n) { check(actual > n, `expected ${actual} > ${n}`); },
     toBeGreaterThanOrEqual(n) { check(actual >= n, `expected ${actual} >= ${n}`); },

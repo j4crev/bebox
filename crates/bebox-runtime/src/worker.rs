@@ -14,12 +14,95 @@
 //! - Automatically restarts crashed worker processes and cleanly terminates children
 //!   on `Drop`.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+struct WatchdogTask {
+    deadline: Instant,
+    seq: u64,
+    cancelled: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    child: Arc<Mutex<Child>>,
+}
+
+impl PartialEq for WatchdogTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+impl Eq for WatchdogTask {}
+impl PartialOrd for WatchdogTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for WatchdogTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct SharedWatchdog {
+    queue: Mutex<BinaryHeap<Reverse<WatchdogTask>>>,
+    cv: Condvar,
+    next_seq: AtomicU64,
+}
+
+fn shared_worker_watchdog() -> &'static Arc<SharedWatchdog> {
+    static WD: OnceLock<Arc<SharedWatchdog>> = OnceLock::new();
+    WD.get_or_init(|| {
+        let wd = Arc::new(SharedWatchdog {
+            queue: Mutex::new(BinaryHeap::new()),
+            cv: Condvar::new(),
+            next_seq: AtomicU64::new(1),
+        });
+        let bg = Arc::clone(&wd);
+        let _ = std::thread::Builder::new()
+            .name("bebox-worker-watchdog".to_string())
+            .spawn(move || {
+                loop {
+                    let expired_child: Option<(Arc<AtomicBool>, Arc<Mutex<Child>>)> = {
+                        let mut heap = bg.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let Some(Reverse(top)) = heap.peek() else {
+                                heap = bg.cv.wait(heap).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            };
+                            if top.cancelled.load(Ordering::Acquire) {
+                                heap.pop();
+                                continue;
+                            }
+                            let now = Instant::now();
+                            if top.deadline <= now {
+                                let Reverse(task) = heap.pop().unwrap();
+                                break Some((task.timed_out, task.child));
+                            }
+                            let wait = top.deadline.saturating_duration_since(now);
+                            let (next_heap, _) = bg
+                                .cv
+                                .wait_timeout(heap, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            heap = next_heap;
+                        }
+                    };
+                    if let Some((timed_out, child_mtx)) = expired_child {
+                        timed_out.store(true, Ordering::Release);
+                        if let Ok(mut child) = child_mtx.lock() {
+                            kill_child_tree(&mut child);
+                        }
+                    }
+                }
+            });
+        wd
+    })
+}
 
 const DEFAULT_WORKER_TIMEOUT_MS: u64 = 30_000;
 
@@ -231,7 +314,9 @@ impl SupervisedWorker {
 
     /// Acquires one warm `LiveChild` slot from the bounded pool (or reserves an
     /// `in_flight` permit to spawn a fresh one outside the pool mutex).
-    fn checkout_stdio(&self) -> Result<LiveChild, String> {
+    fn checkout_stdio(&self, timeout_ms: u64) -> Result<LiveChild, String> {
+        let wait_limit = Duration::from_millis(timeout_ms.max(50)).min(Duration::from_secs(30));
+        let deadline = std::time::Instant::now() + wait_limit;
         let popped = {
             let mut st = self.pool.lock().unwrap();
             loop {
@@ -252,10 +337,14 @@ impl SupervisedWorker {
                     st.in_flight += 1;
                     break None;
                 }
-                let (next_st, wait_res) = self
-                    .pool_cv
-                    .wait_timeout(st, Duration::from_secs(30))
-                    .unwrap();
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(format!(
+                        "timed out waiting for busy Tier 3 worker pool `{}`",
+                        self.name
+                    ));
+                }
+                let (next_st, wait_res) = self.pool_cv.wait_timeout(st, rem).unwrap();
                 st = next_st;
                 if wait_res.timed_out() && st.idle.is_empty() && st.in_flight >= self.max_pool_size
                 {
@@ -348,7 +437,7 @@ impl SupervisedWorker {
         // Attempt once with a pooled child, automatically restarting once on broken pipe / crash
         // (but NEVER retrying a timed-out call!).
         for attempt in 0..2 {
-            let mut lc = self.checkout_stdio()?;
+            let mut lc = self.checkout_stdio(timeout_ms.unwrap_or(30_000))?;
             match self.exchange_stdio_with_timeout(&mut lc, file, export, req, host, effective_ms) {
                 Ok(resp) => {
                     self.checkin_stdio(lc);
@@ -376,42 +465,26 @@ impl SupervisedWorker {
         host: &dyn BoxHost,
         timeout_ms: u64,
     ) -> Result<HandlerResponse, (bool, String)> {
-        let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let watchdog_done = Arc::clone(&done_pair);
-        let watchdog_timed_out = Arc::clone(&timed_out);
-        let watchdog_child = Arc::clone(&lc.child);
-        let watchdog = std::thread::Builder::new()
-            .name(format!("bebox-worker-wd-{}", self.name))
-            .spawn(move || {
-                let (mtx, cv) = &*watchdog_done;
-                let guard = mtx.lock().unwrap();
-                if *guard {
-                    return;
-                }
-                let (guard, res) = cv
-                    .wait_timeout(guard, Duration::from_millis(timeout_ms))
-                    .unwrap();
-                if !*guard && res.timed_out() {
-                    watchdog_timed_out.store(true, Ordering::Release);
-                    if let Ok(mut child) = watchdog_child.lock() {
-                        kill_child_tree(&mut child);
-                    }
-                }
-            })
-            .ok();
+        let wd = shared_worker_watchdog();
+        let seq = wd.next_seq.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut heap = wd.queue.lock().unwrap_or_else(|e| e.into_inner());
+            heap.push(Reverse(WatchdogTask {
+                deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                seq,
+                cancelled: Arc::clone(&cancelled),
+                timed_out: Arc::clone(&timed_out),
+                child: Arc::clone(&lc.child),
+            }));
+            wd.cv.notify_one();
+        }
 
         let result = self.exchange_stdio(lc, file, export, req, host);
 
-        {
-            let (mtx, cv) = &*done_pair;
-            let mut guard = mtx.lock().unwrap();
-            *guard = true;
-            cv.notify_all();
-        }
-        if let Some(h) = watchdog {
-            let _ = h.join();
-        }
+        cancelled.store(true, Ordering::Release);
+        wd.cv.notify_one();
 
         if timed_out.load(Ordering::Acquire) {
             return Err((
@@ -509,8 +582,27 @@ impl SupervisedWorker {
         req: &HandlerRequest,
         timeout_ms: u64,
     ) -> Result<HandlerResponse, String> {
-        let url = format!("{}{}", base_url.trim_end_matches('/'), req.path);
-        let body_bytes = if req.body.is_null() {
+        let mut url = format!("{}{}", base_url.trim_end_matches('/'), req.path);
+        if !req.query.is_empty() {
+            let qs: Vec<String> = req
+                .query
+                .iter()
+                .map(|(k, v)| {
+                    let val_s = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    format!("{}={}", percent_encode_qs(k), percent_encode_qs(&val_s))
+                })
+                .collect();
+            url.push('?');
+            url.push_str(&qs.join("&"));
+        }
+        let body_bytes = if let Some(ref b64) = req.raw_body_base64
+            && !b64.is_empty()
+        {
+            bebox_abi::decode_base64(b64)?
+        } else if req.body.is_null() {
             Vec::new()
         } else {
             serde_json::to_vec(&req.body).map_err(|e| e.to_string())?
@@ -521,12 +613,16 @@ impl SupervisedWorker {
 
         let fut = async move {
             let mut b = http::Request::builder().method(method.as_str()).uri(&url);
+            let mut has_ct = false;
             for (k, v) in &headers {
+                if k.eq_ignore_ascii_case("content-type") {
+                    has_ct = true;
+                }
                 if !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case("content-length") {
                     b = b.header(k.as_str(), v.as_str());
                 }
             }
-            if !body_bytes.is_empty() && !headers.contains_key("content-type") {
+            if !body_bytes.is_empty() && !has_ct {
                 b = b.header("content-type", "application/json");
             }
             let hreq = b
@@ -546,25 +642,29 @@ impl SupervisedWorker {
                     out_headers.insert(k.as_str().to_string(), s.to_string());
                 }
             }
-            let raw = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| e.to_string())?
-                .to_bytes();
-            let (json_val, text_val) = if raw.is_empty() {
-                (Some(json!({})), None)
+            let raw = tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                http_body_util::Limited::new(resp.into_body(), MAX_WORKER_LINE_BYTES).collect(),
+            )
+            .await
+            .map_err(|_| format!("HTTP worker body read timed out after {timeout_ms}ms"))?
+            .map_err(|e| format!("HTTP worker body read failed or exceeded limit: {e}"))?
+            .to_bytes();
+            let (json_val, text_val, b64_val) = if raw.is_empty() {
+                (Some(json!({})), None, None)
             } else if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
-                (Some(v), None)
+                (Some(v), None, None)
+            } else if let Ok(s) = std::str::from_utf8(&raw) {
+                (None, Some(s.to_string()), None)
             } else {
-                (None, Some(String::from_utf8_lossy(&raw).into_owned()))
+                (None, None, Some(bebox_abi::encode_base64(&raw)))
             };
             Ok::<HandlerResponse, String>(HandlerResponse {
                 status,
                 headers: out_headers,
                 json: json_val,
                 text: text_val,
-                body_base64: None,
+                body_base64: b64_val,
             })
         };
 
@@ -572,8 +672,17 @@ impl SupervisedWorker {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 tokio::task::block_in_place(|| handle.block_on(fut))
             } else {
-                let h = handle.clone();
-                std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+                std::thread::scope(|s| {
+                    s.spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|e| format!("failed to build tokio runtime: {e}"))?
+                            .block_on(fut)
+                    })
+                    .join()
+                    .unwrap_or_else(|_| Err("HTTP worker thread panicked".to_string()))
+                })
             }
         } else {
             tokio::runtime::Builder::new_current_thread()
@@ -583,6 +692,22 @@ impl SupervisedWorker {
                 .block_on(fut)
         }
     }
+}
+
+fn percent_encode_qs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
 }
 
 /// Manages all Tier 3 supervised workers declared in `bebox.toml`.
@@ -635,12 +760,12 @@ impl WorkerRuntime {
     }
 
     fn worker_for_file(&self, file: &str) -> Option<&Arc<SupervisedWorker>> {
-        for (ext, wname) in &self.ext_map {
-            if file.ends_with(ext) {
-                return self.workers.get(wname);
-            }
-        }
-        None
+        // Prefer the longest matching extension suffix (e.g. `.worker.js` over `.js`).
+        self.ext_map
+            .iter()
+            .filter(|(ext, _)| file.ends_with(ext.as_str()))
+            .max_by_key(|(ext, _)| ext.len())
+            .and_then(|(_, wname)| self.workers.get(wname))
     }
 
     pub fn invoke(

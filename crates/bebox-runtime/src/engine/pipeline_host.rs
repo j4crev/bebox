@@ -162,15 +162,35 @@ impl RequestHost {
                             }
                         }
                     };
-                    if !cfg.mcp.allow_cartridge
-                        && (req.cartridge_base64.is_some() || !req.files.is_empty())
-                    {
-                        return json_reply(
-                            403,
-                            json!({
-                                "error": "attaching candidate Cartridges over MCP requires `[branches.mcp].allow_cartridge = true`"
-                            }),
-                        );
+                    if !cfg.mcp.allow_cartridge {
+                        if req.cartridge_base64.is_some() || !req.files.is_empty() {
+                            return json_reply(
+                                403,
+                                json!({
+                                    "error": "attaching candidate Cartridges over MCP requires `[branches.mcp].allow_cartridge = true`"
+                                }),
+                            );
+                        }
+                        if let Some(ref pid) = req.from_branch {
+                            let now_ms = self.engine.clock.now_ms();
+                            if let Some(parent) = self.engine.branches.get(pid, now_ms) {
+                                let tok = req.from_branch_token.as_deref().unwrap_or("");
+                                if !parent.verify_token(tok) {
+                                    return json_reply(
+                                        401,
+                                        json!({ "error": "invalid `from_branch_token`" }),
+                                    );
+                                }
+                                if parent.candidate_cartridge().is_some() {
+                                    return json_reply(
+                                        403,
+                                        json!({
+                                            "error": "forking a branch with a candidate Cartridge over MCP requires `[branches.mcp].allow_cartridge = true`"
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                     }
                     // Never allow MCP callers to opt into Tier 3 subprocess workers on a branch.
                     req.allow_workers = false;
@@ -866,6 +886,24 @@ impl PipelineHost for RequestHost {
                         body: Body::Empty,
                     });
                 }
+                {
+                    let mut inflight = br.inflight_idem.lock().unwrap();
+                    if !inflight.insert(composite.clone()) {
+                        let mut proto_resp = unsworn_proto::Response::new(request.id, 409);
+                        proto_resp.json = Some(ProtoJson::Value(json!({
+                            "error": "a request with this Idempotency-Key is currently in progress"
+                        })));
+                        return Ok(Reply::Response {
+                            response: proto_resp,
+                            body: Body::Empty,
+                        });
+                    }
+                }
+                _inflight_guard = Some(InflightIdemGuard {
+                    engine: Arc::clone(&self.engine),
+                    branch: Some(Arc::clone(br)),
+                    key: composite,
+                });
             } else {
                 if let Some(stored) = self.engine.system_db.get_idempotent_scoped(
                     p_scope,
@@ -925,6 +963,7 @@ impl PipelineHost for RequestHost {
                 }
                 _inflight_guard = Some(InflightIdemGuard {
                     engine: Arc::clone(&self.engine),
+                    branch: None,
                     key: composite,
                 });
 
@@ -1006,14 +1045,20 @@ impl PipelineHost for RequestHost {
             let rem = deadline.0.saturating_sub(self.monotonic());
             let js_cap = exec_slot.js.max_exec_ms();
             if rem.is_zero() {
-                Some(js_cap)
-            } else {
-                Some(
-                    (rem.as_millis() as u64)
-                        .min(js_cap)
-                        .clamp(50, js_cap.max(50)),
-                )
+                let mut proto_resp = unsworn_proto::Response::new(request.id, 504);
+                proto_resp.json = Some(ProtoJson::Value(json!({
+                    "error": "request deadline exceeded before handler execution"
+                })));
+                return Ok(Reply::Response {
+                    response: proto_resp,
+                    body: Body::Empty,
+                });
             }
+            Some(
+                (rem.as_millis() as u64)
+                    .min(js_cap)
+                    .clamp(50, js_cap.max(50)),
+            )
         };
 
         let allow_workers = self.branch.as_ref().is_none_or(|b| b.allow_workers);

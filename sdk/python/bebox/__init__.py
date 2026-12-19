@@ -133,6 +133,24 @@ class SqlTx:
     def exec(self, sql: str, params: Optional[list[Any]] = None) -> Dict[str, Any]:
         return self.query(sql, params)
 
+    def enqueue(
+        self,
+        queue: str,
+        payload: Any = None,
+        delay_ms: int = 0,
+        dedupe_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return self._caller(
+            "sql.tx.enqueue",
+            {
+                "tx_id": self._tx_id,
+                "queue": str(queue),
+                "payload": payload,
+                "delay_ms": int(delay_ms),
+                "dedupe_key": dedupe_key,
+            },
+        )
+
     def commit(self) -> Dict[str, Any]:
         self._closed = True
         return self._caller("sql.tx.commit", {"tx_id": self._tx_id})
@@ -187,7 +205,7 @@ class SqlClient:
                 with handle:
                     return fn(handle)
             except BeboxHostError as exc:
-                if "conflict" in str(exc).lower() and attempt < 7:
+                if "[ssi_conflict]" in str(exc).lower() and attempt < 7:
                     continue
                 raise
         return None
@@ -333,6 +351,22 @@ class WorkflowsClient:
         return bool(self._caller("workflows.cancel", {"id": str(workflow_id)}))
 
 
+class WorkflowRunContext:
+    """In-workflow suspension helpers (`sleep`, `wait_event`) inside a `[[workflow]]` handler."""
+
+    def __init__(self, caller: Callable[[str, Dict[str, Any]], Any]) -> None:
+        self._caller = caller
+
+    def sleep(self, step: str, duration_ms: int) -> Dict[str, Any]:
+        return self._caller("workflow.sleep", {"step": str(step), "duration_ms": int(duration_ms)})
+
+    def wait_event(self, event: str, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+        return self._caller(
+            "workflow.wait_event",
+            {"event": str(event), "timeout_ms": int(timeout_ms) if timeout_ms is not None else None},
+        )
+
+
 class BeboxContext:
     """Capability context exposed to every Python `bebox` handler."""
 
@@ -345,6 +379,7 @@ class BeboxContext:
         self.ws = WsClient(caller)
         self.jobs = JobsClient(caller)
         self.workflows = WorkflowsClient(caller)
+        self.workflow = WorkflowRunContext(caller)
 
     def multi_commit(
         self,
@@ -373,17 +408,21 @@ class BeboxContext:
         path: str,
         headers: Optional[Dict[str, str]] = None,
         body: Any = None,
+        body_text: Optional[str] = None,
+        body_base64: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return self._caller(
-            "fetch",
-            {
-                "service": service,
-                "method": method,
-                "path": path,
-                "headers": headers or {},
-                "body": body,
-            },
-        )
+        req: Dict[str, Any] = {
+            "service": service,
+            "method": method,
+            "path": path,
+            "headers": headers or {},
+            "body": body,
+        }
+        if body_text is not None:
+            req["body_text"] = body_text
+        if body_base64 is not None:
+            req["body_base64"] = body_base64
+        return self._caller("fetch", req)
 
     def fetch_all(self, requests: list[Dict[str, Any]]) -> list[Dict[str, Any]]:
         """Executes multiple declared `[outbound.<service>]` requests concurrently."""
@@ -443,7 +482,9 @@ def dispatch(
     res = fn(req, ctx)
     if isinstance(res, HandlerResponse):
         return res.to_dict()
-    if isinstance(res, dict) and ("status" in res or "json" in res or "text" in res):
+    if isinstance(res, dict) and (
+        "status" in res or "json" in res or "text" in res or "body_base64" in res
+    ):
         return res
     return json_response(200, res).to_dict()
 
@@ -493,11 +534,17 @@ def serve_worker() -> None:
 __all__ = [
     "BeboxContext",
     "BeboxHostError",
+    "BlobsClient",
     "HandlerRequest",
     "HandlerResponse",
+    "JobsClient",
     "SqlClient",
     "SqlTx",
     "StateClient",
+    "WorkflowRunContext",
+    "WorkflowsClient",
+    "WsClient",
+    "bytes_response",
     "dispatch",
     "handler",
     "json_response",

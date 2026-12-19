@@ -52,33 +52,36 @@ impl AcmeChallengeStore {
 /// Live hot-swappable TLS certificate resolver supporting zero-downtime ACME renewals.
 #[derive(Debug)]
 pub struct DynamicCertResolver {
-    active: RwLock<Arc<CertifiedKey>>,
-    cert_pem: RwLock<String>,
+    state: RwLock<(Arc<CertifiedKey>, String)>,
 }
 
 impl DynamicCertResolver {
     pub fn new(key: CertifiedKey, cert_pem: String) -> Self {
         Self {
-            active: RwLock::new(Arc::new(key)),
-            cert_pem: RwLock::new(cert_pem),
+            state: RwLock::new((Arc::new(key), cert_pem)),
         }
     }
 
     /// Atomically swaps in a newly issued or renewed certificate chain (zero downtime).
     pub fn swap(&self, new_key: CertifiedKey, new_cert_pem: String) {
-        *self.active.write().unwrap() = Arc::new(new_key);
-        *self.cert_pem.write().unwrap() = new_cert_pem;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = (Arc::new(new_key), new_cert_pem);
     }
 
     /// Returns the currently active PEM certificate chain (useful for tests/diagnostics).
     pub fn active_cert_pem(&self) -> String {
-        self.cert_pem.read().unwrap().clone()
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
     }
 }
 
 impl ResolvesServerCert for DynamicCertResolver {
     fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.active.read().unwrap()))
+        Some(Arc::clone(
+            &self.state.read().unwrap_or_else(|e| e.into_inner()).0,
+        ))
     }
 }
 
@@ -128,6 +131,11 @@ impl TlsRuntime {
                 .map_err(|e| format!("failed to build HTTP/3 QUIC crypto config: {e}"))?;
             let mut transport = quinn::TransportConfig::default();
             transport.keep_alive_interval(Some(Duration::from_secs(15)));
+            transport.max_concurrent_bidi_streams(256u32.into());
+            transport.max_concurrent_uni_streams(64u32.into());
+            if let Ok(idle) = Duration::from_secs(30).try_into() {
+                transport.max_idle_timeout(Some(idle));
+            }
             let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
             server_cfg.transport_config(Arc::new(transport));
             Some(server_cfg)
@@ -232,7 +240,35 @@ impl TlsRuntime {
                             }
                             let max_body = eng_req.max_request_body_bytes();
                             let mut body_buf = Vec::new();
-                            while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                            let body_deadline =
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                            loop {
+                                let next =
+                                    tokio::time::timeout_at(body_deadline, stream.recv_data())
+                                        .await;
+                                let Some(mut chunk) = (match next {
+                                    Ok(Ok(opt)) => opt,
+                                    Ok(Err(_)) => break,
+                                    Err(_) => {
+                                        let resp = http::Response::builder()
+                                            .status(StatusCode::REQUEST_TIMEOUT)
+                                            .header("content-type", "application/json")
+                                            .header("x-bebox-protocol", "h3")
+                                            .body(())
+                                            .unwrap();
+                                        if stream.send_response(resp).await.is_ok() {
+                                            let _ = stream
+                                                .send_data(Bytes::from_static(
+                                                    br#"{"error":"request body timed out"}"#,
+                                                ))
+                                                .await;
+                                            let _ = stream.finish().await;
+                                        }
+                                        return;
+                                    }
+                                }) else {
+                                    break;
+                                };
                                 if body_buf.len().saturating_add(chunk.remaining()) > max_body {
                                     let resp = http::Response::builder()
                                         .status(StatusCode::PAYLOAD_TOO_LARGE)
@@ -250,13 +286,17 @@ impl TlsRuntime {
                                     }
                                     return;
                                 }
-                                body_buf.extend_from_slice(chunk.chunk());
-                                chunk.advance(chunk.remaining());
+                                while chunk.has_remaining() {
+                                    let seg = chunk.chunk();
+                                    body_buf.extend_from_slice(seg);
+                                    chunk.advance(seg.len());
+                                }
                             }
                             let (mut parts, _) = req.into_parts();
                             parts.headers.remove("x-bebox-forwarded");
                             parts.headers.remove("x-bebox-forwarded-sig");
                             parts.headers.remove("x-bebox-forwarded-ts");
+                            parts.headers.remove("x-bebox-forwarded-nonce");
                             parts.headers.remove("x-bebox-client-ip");
                             if parts.method == http::Method::GET
                                 && let Some(stream_cfg) = eng_req

@@ -468,6 +468,7 @@ async fn bulk_100_branches_full_isolation_mirror_multicommit_and_nested_fork() {
         .engine
         .create_branches(CreateBranchRequest {
             from_branch: Some(created[49].id.clone()),
+            from_branch_token: created[49].token.clone(),
             count: 1,
             ..Default::default()
         })

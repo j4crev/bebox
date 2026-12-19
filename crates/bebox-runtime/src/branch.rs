@@ -6,7 +6,7 @@
 //! `readonly`, `live`), tracks overlay memory budgets and TTLs, and records
 //! job/workflow/outbound side effects in an inspectable branch outbox.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -384,6 +384,9 @@ pub struct CreateBranchRequest {
     /// Optional parent branch ID to fork from (branch-of-a-branch).
     #[serde(default)]
     pub from_branch: Option<String>,
+    /// Bearer `branch_token` authorizing access to `from_branch` when forking a child branch.
+    #[serde(default)]
+    pub from_branch_token: Option<String>,
     /// Number of sibling branches to bulk-fork against one shared snapshot (default: `1`).
     #[serde(default = "default_one")]
     pub count: usize,
@@ -448,6 +451,13 @@ pub struct BranchSummary {
 /// Copy-on-Write per-branch blob overlay: `(bucket, key) -> Some(bytes) | None (tombstone)`.
 pub type BlobOverlayMap = BTreeMap<(String, String), Option<Vec<u8>>>;
 
+/// Bundled Cartridge slot, label, and optional candidate source swapped atomically.
+pub struct BranchCartridgeState {
+    pub slot: Arc<CartridgeSlot>,
+    pub label: String,
+    pub candidate: Option<Cartridge>,
+}
+
 /// One live ephemeral Copy-on-Write branch managed by [`BranchManager`].
 pub struct BeboxBranch {
     pub id: String,
@@ -459,9 +469,7 @@ pub struct BeboxBranch {
     pub max_overlay_bytes: usize,
     pub outbound: BranchOutboundPolicy,
     pub allow_workers: bool,
-    pub cartridge: RwLock<Arc<CartridgeSlot>>,
-    pub cartridge_label: RwLock<String>,
-    pub candidate_cartridge: RwLock<Option<Cartridge>>,
+    pub cartridge: RwLock<BranchCartridgeState>,
     pub js_pool: BranchJsPool,
     pub wasm_pool: BranchWasmPool,
     #[cfg(feature = "state")]
@@ -469,6 +477,7 @@ pub struct BeboxBranch {
     pub sql: Option<Mutex<AppSqlBranch>>,
     pub outbox: Mutex<BranchOutbox>,
     pub idempotency: Mutex<BTreeMap<String, BranchStoredResponse>>,
+    pub inflight_idem: Mutex<HashSet<String>>,
     pub rate_limits: Mutex<HashMap<String, Bucket>>,
     /// CoW overlay for `[blobs]` (`Some(bytes)` = branch write, `None` = branch delete tombstone).
     pub blob_overlay: Mutex<BlobOverlayMap>,
@@ -483,7 +492,11 @@ pub struct BeboxBranch {
 
 impl BeboxBranch {
     pub fn cartridge_slot(&self) -> Arc<CartridgeSlot> {
-        Arc::clone(&self.cartridge.read().unwrap())
+        Arc::clone(&self.cartridge.read().unwrap().slot)
+    }
+
+    pub fn cartridge_label(&self) -> String {
+        self.cartridge.read().unwrap().label.clone()
     }
 
     pub fn set_cartridge(
@@ -492,16 +505,18 @@ impl BeboxBranch {
         label: String,
         candidate: Option<Cartridge>,
     ) {
-        *self.cartridge.write().unwrap() = slot;
-        *self.cartridge_label.write().unwrap() = label;
-        *self.candidate_cartridge.write().unwrap() = candidate;
+        *self.cartridge.write().unwrap() = BranchCartridgeState {
+            slot,
+            label,
+            candidate,
+        };
         // Drop warm isolates/instances compiled against the previous cartridge slot.
         self.js_pool.clear();
         self.wasm_pool.clear();
     }
 
     pub fn candidate_cartridge(&self) -> Option<Cartridge> {
-        self.candidate_cartridge.read().unwrap().clone()
+        self.cartridge.read().unwrap().candidate.clone()
     }
 
     /// Returns the branch's effective current timestamp (real clock + optional virtual offset).
@@ -557,28 +572,56 @@ impl BeboxBranch {
     ) -> Option<Duration> {
         let now = Duration::from_millis(now_ms);
         let mut buckets = self.rate_limits.lock().unwrap();
-        let mut cleared = false;
+        let entry_size = |k: &str| {
+            k.len()
+                .saturating_add(std::mem::size_of::<Bucket>())
+                .saturating_add(64)
+        };
+        let sub_sat = |sz: usize| {
+            let mut cur = self.rate_limit_bytes.load(Ordering::Relaxed);
+            while self
+                .rate_limit_bytes
+                .compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(sz),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                cur = self.rate_limit_bytes.load(Ordering::Relaxed);
+            }
+        };
         if buckets.len() >= MAX_BRANCH_RATE_LIMIT_BUCKETS && !buckets.contains_key(key) {
-            buckets.clear();
-            cleared = true;
+            // Evict expired buckets first; if all are still active, evict the single oldest
+            // bucket rather than clearing every active limiter on the branch.
+            let expired_keys: Vec<String> = buckets
+                .iter()
+                .filter(|(_, b)| now.saturating_sub(b.last) >= per)
+                .map(|(k, _)| k.clone())
+                .collect();
+            if !expired_keys.is_empty() {
+                for ek in expired_keys {
+                    if buckets.remove(&ek).is_some() {
+                        sub_sat(entry_size(&ek));
+                    }
+                }
+            } else if let Some(oldest_k) = buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last)
+                .map(|(k, _)| k.clone())
+                && buckets.remove(&oldest_k).is_some()
+            {
+                sub_sat(entry_size(&oldest_k));
+            }
         }
         let is_new = !buckets.contains_key(key);
         let prev = buckets.get(key).copied();
         let (next, wait) = take_token(prev, now, requests, per);
         buckets.insert(key.to_string(), next);
-        if cleared {
-            let entry_bytes = key
-                .len()
-                .saturating_add(std::mem::size_of::<Bucket>())
-                .saturating_add(64);
-            self.rate_limit_bytes.store(entry_bytes, Ordering::Relaxed);
-        } else if is_new {
-            let entry_bytes = key
-                .len()
-                .saturating_add(std::mem::size_of::<Bucket>())
-                .saturating_add(64);
+        if is_new {
             self.rate_limit_bytes
-                .fetch_add(entry_bytes, Ordering::Relaxed);
+                .fetch_add(entry_size(key), Ordering::Relaxed);
         }
         wait
     }
@@ -633,12 +676,16 @@ impl BeboxBranch {
             }
             None => (None, None),
         };
+        let (cartridge_label, has_candidate_cartridge) = {
+            let g = self.cartridge.read().unwrap();
+            (g.label.clone(), g.candidate.is_some())
+        };
         BranchSummary {
             id: self.id.clone(),
             token: include_token.then(|| self.token.clone()),
             parent_branch_id: self.parent_branch_id.clone(),
-            cartridge: self.cartridge_label.read().unwrap().clone(),
-            has_candidate_cartridge: self.candidate_cartridge.read().unwrap().is_some(),
+            cartridge: cartridge_label,
+            has_candidate_cartridge,
             outbound: self.outbound.as_str().to_string(),
             allow_workers: self.allow_workers,
             created_at_ms: self.created_at_ms,
@@ -670,7 +717,7 @@ impl BeboxBranch {
         Ok(json!({
             "id": self.id,
             "parent_branch_id": self.parent_branch_id,
-            "cartridge": self.cartridge_label.read().unwrap().clone(),
+            "cartridge": self.cartridge_label(),
             "overlay_bytes": self.overlay_bytes(),
             "state": state_diff,
             "sql": sql_diff,
@@ -685,6 +732,7 @@ pub struct BranchManager {
     branches: RwLock<BTreeMap<String, Arc<BeboxBranch>>>,
     next_slot_version: AtomicU64,
     node_prefix: RwLock<Option<u64>>,
+    budget_lock: Mutex<()>,
     rng: SystemRandom,
 }
 
@@ -700,6 +748,7 @@ impl BranchManager {
             branches: RwLock::new(BTreeMap::new()),
             next_slot_version: AtomicU64::new(1_000_000),
             node_prefix: RwLock::new(None),
+            budget_lock: Mutex::new(()),
             rng: SystemRandom::new(),
         }
     }
@@ -712,20 +761,24 @@ impl BranchManager {
         self.next_slot_version.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn generate_branch_id(&self) -> String {
+    pub fn generate_branch_id(&self) -> Result<String, String> {
         let mut bytes = [0u8; 8];
-        let _ = self.rng.fill(&mut bytes);
+        self.rng
+            .fill(&mut bytes)
+            .map_err(|_| "CSPRNG failure generating branch id".to_string())?;
         let hex = hex_encode(&bytes);
-        match *self.node_prefix.read().unwrap() {
+        Ok(match *self.node_prefix.read().unwrap() {
             Some(nid) => format!("n{nid}_{hex}"),
             None => format!("br_{hex}"),
-        }
+        })
     }
 
-    pub fn generate_branch_token(&self) -> String {
+    pub fn generate_branch_token(&self) -> Result<String, String> {
         let mut bytes = [0u8; 24];
-        let _ = self.rng.fill(&mut bytes);
-        format!("bbx_br_{}", hex_encode(&bytes))
+        self.rng
+            .fill(&mut bytes)
+            .map_err(|_| "CSPRNG failure generating branch token".to_string())?;
+        Ok(format!("bbx_br_{}", hex_encode(&bytes)))
     }
 
     /// Parses the owning cluster node ID from a cluster-prefixed branch ID (`n{id}_{hex}`).
@@ -737,6 +790,17 @@ impl BranchManager {
 
     /// Removes any branches whose TTL has elapsed and returns the number reaped.
     pub fn reap_expired(&self, now_ms: u64) -> usize {
+        // Avoid taking a write lock on the hot path (`list`, `active_count` / metrics scrapes)
+        // when no branch has expired.
+        let any_expired = self
+            .branches
+            .read()
+            .unwrap()
+            .values()
+            .any(|b| b.is_expired(now_ms));
+        if !any_expired {
+            return 0;
+        }
         let mut guard = self.branches.write().unwrap();
         let before = guard.len();
         guard.retain(|_, b| !b.is_expired(now_ms));
@@ -845,6 +909,7 @@ impl BranchManager {
         cfg: &BranchesConfig,
         delta_bytes: usize,
     ) -> Result<(), String> {
+        let _guard = self.budget_lock.lock().unwrap_or_else(|e| e.into_inner());
         let projected_branch = branch.overlay_bytes().saturating_add(delta_bytes);
         if projected_branch > branch.max_overlay_bytes {
             return Err(format!(
@@ -1044,35 +1109,5 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Minimal standard RFC 4648 base64 decoder (ignores ASCII whitespace).
-pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    fn val(b: u8) -> Result<u8, String> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' | b'-' => Ok(62),
-            b'/' | b'_' => Ok(63),
-            _ => Err(format!("invalid base64 byte: 0x{b:02x}")),
-        }
-    }
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if !clean.len().is_multiple_of(4) {
-        return Err("invalid base64 length".to_string());
-    }
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        out.push((a << 2) | (b >> 4));
-        if chunk[2] != b'=' {
-            let c = val(chunk[2])?;
-            out.push((b << 4) | (c >> 2));
-            if chunk[3] != b'=' {
-                let d = val(chunk[3])?;
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
-}
+/// Re-exported standard/URL-safe RFC 4648 base64 decoder.
+pub use bebox_abi::decode_base64;

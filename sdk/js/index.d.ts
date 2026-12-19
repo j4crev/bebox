@@ -57,7 +57,17 @@ export interface OutboundResponse<TBody = any> {
 }
 
 export interface StateCallResult<TReply = any> {
-  outcome: "done" | "rejected" | "key_expired" | "key_too_new" | "disk_full";
+  outcome:
+    | "done"
+    | "rejected"
+    | "key_expired"
+    | "key_too_new"
+    | "id_conflict"
+    | "too_large"
+    | "too_many_rows"
+    | "too_many_ids"
+    | "disk_full"
+    | "unknown";
   reply?: TReply;
 }
 
@@ -163,7 +173,7 @@ export interface StateClient {
   list<TRow = Record<string, any>>(
     table: string,
     opts?: StateListOptions,
-  ): { rows: Array<{ key: JsonValue; row: TRow }> };
+  ): { rows: Array<{ key: JsonValue; row: TRow }>; next_cursor: JsonValue | null };
   /** Secondary index lookup. */
   find<TRow = Record<string, any>>(
     table: string,

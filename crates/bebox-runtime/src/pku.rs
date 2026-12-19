@@ -98,17 +98,18 @@ impl PkuVault {
         }
     }
 
-    fn read_locked(&self, guard: &VaultInner) -> BTreeMap<String, String> {
+    fn read_locked(&self, guard: &VaultInner) -> Result<BTreeMap<String, String>, String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.hardware_enabled && !guard.page_ptr.is_null() {
             if guard.used_len == 0 {
-                return BTreeMap::new();
+                return Ok(BTreeMap::new());
             }
             // SAFETY: `page_ptr..page_ptr+used_len` is valid initialized memory unlocked via PKRU.
             let slice = unsafe { std::slice::from_raw_parts(guard.page_ptr, guard.used_len) };
-            return serde_json::from_slice(slice).unwrap_or_default();
+            return serde_json::from_slice(slice)
+                .map_err(|e| format!("corrupt PKU vault payload: {e}"));
         }
-        guard.fallback.clone()
+        Ok(guard.fallback.clone())
     }
 
     fn write_locked(
@@ -153,7 +154,7 @@ impl PkuVault {
     /// Stores a secret map inside the PKU-protected memory domain.
     pub fn store_secrets(&self, secrets: &BTreeMap<String, String>) -> Result<(), String> {
         self.with_domain_unlocked(|| {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             self.write_locked(&mut guard, secrets)
         })
     }
@@ -165,29 +166,49 @@ impl PkuVault {
             return Ok(());
         }
         self.with_domain_unlocked(|| {
-            let mut guard = self.inner.lock().unwrap();
-            let mut merged = self.read_locked(&guard);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut merged = self.read_locked(&guard)?;
             for (k, v) in extra {
                 merged.insert(k.clone(), v.clone());
             }
-            self.write_locked(&mut guard, &merged)
+            let res = self.write_locked(&mut guard, &merged);
+            for v in merged.values_mut() {
+                zeroize_vault_string(v);
+            }
+            res
         })
     }
 
     /// Removes all secret entries whose key starts with `prefix` and rewrites
     /// the PKU-protected page, returning the number of entries removed.
-    pub fn remove_prefix(&self, prefix: &str) -> usize {
+    pub fn try_remove_prefix(&self, prefix: &str) -> Result<usize, String> {
         self.with_domain_unlocked(|| {
-            let mut guard = self.inner.lock().unwrap();
-            let mut cur = self.read_locked(&guard);
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur = self.read_locked(&guard)?;
             let before = cur.len();
             cur.retain(|k, _| !k.starts_with(prefix));
             let removed = before.saturating_sub(cur.len());
-            if removed > 0 {
-                let _ = self.write_locked(&mut guard, &cur);
+            let res = if removed > 0 {
+                self.write_locked(&mut guard, &cur).map(|()| removed)
+            } else {
+                Ok(0)
+            };
+            for v in cur.values_mut() {
+                zeroize_vault_string(v);
             }
-            removed
+            res
         })
+    }
+
+    /// Removes all secret entries whose key starts with `prefix`, logging on vault write errors.
+    pub fn remove_prefix(&self, prefix: &str) -> usize {
+        match self.try_remove_prefix(prefix) {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::error!(prefix = %prefix, error = %e, "failed removing PKU vault entries");
+                0
+            }
+        }
     }
 
     /// Removes all version-scoped secret entries (`v{version}:...`) from the vault.
@@ -195,12 +216,46 @@ impl PkuVault {
         self.remove_prefix(&format!("v{version}:"))
     }
 
+    /// Briefly unlocks PKU to resolve only the requested outbound service headers
+    /// (`v{version}:{service}:{hdr}` with fallback to `{service}:{hdr}` or raw default),
+    /// immediately re-locking PKRU before returning.
+    pub fn resolve_service_headers(
+        &self,
+        version: u64,
+        service: &str,
+        headers: &[(String, String)],
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.with_domain_unlocked(|| {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut vault = self.read_locked(&guard)?;
+            let mut injected = BTreeMap::new();
+            for (k, v) in headers {
+                let resolved = vault
+                    .get(&format!("v{version}:{service}:{k}"))
+                    .or_else(|| vault.get(&format!("{service}:{k}")))
+                    .cloned()
+                    .unwrap_or_else(|| v.clone());
+                injected.insert(k.clone(), resolved);
+            }
+            for val in vault.values_mut() {
+                zeroize_vault_string(val);
+            }
+            Ok(injected)
+        })
+    }
+
     /// Reads all secrets from the PKU-protected vault (briefly unlocking PKRU
     /// inside the host trampoline and restoring it on return).
     pub fn read_all_secrets(&self) -> BTreeMap<String, String> {
         self.with_domain_unlocked(|| {
-            let guard = self.inner.lock().unwrap();
-            self.read_locked(&guard)
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match self.read_locked(&guard) {
+                Ok(map) => map,
+                Err(e) => {
+                    tracing::error!(error = %e, "failed reading PKU vault");
+                    BTreeMap::new()
+                }
+            }
         })
     }
 
@@ -259,7 +314,7 @@ impl Drop for PkuVault {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if self.hardware_enabled {
             self.with_domain_unlocked(|| {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 if !guard.page_ptr.is_null() {
                     unsafe {
                         std::ptr::write_bytes(guard.page_ptr, 0, VAULT_PAGE_BYTES);
@@ -273,6 +328,17 @@ impl Drop for PkuVault {
             }
         }
     }
+}
+
+pub(crate) fn zeroize_vault_string(s: &mut String) {
+    // SAFETY: Overwriting valid UTF-8 bytes with ASCII `0` preserves UTF-8 validity before clearing.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+    s.shrink_to_fit();
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -323,7 +389,12 @@ fn write_pkru(pkru: u32) {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn try_alloc_pku_page(len: usize) -> Option<(i32, *mut u8)> {
     unsafe {
-        let pkey = libc::syscall(libc::SYS_pkey_alloc, 0u32, 0u32) as i32;
+        // Default-deny access on all threads until `with_domain_unlocked` is entered.
+        // Linux uapi constants (`<asm-generic/mman-common.h>`).
+        const PKEY_DISABLE_ACCESS: u32 = 0x1;
+        const PKEY_DISABLE_WRITE: u32 = 0x2;
+        let init_rights = PKEY_DISABLE_ACCESS | PKEY_DISABLE_WRITE;
+        let pkey = libc::syscall(libc::SYS_pkey_alloc, 0u32, init_rights) as i32;
         if pkey <= 0 {
             if pkey == 0 {
                 libc::syscall(libc::SYS_pkey_free, pkey);

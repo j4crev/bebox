@@ -437,6 +437,7 @@ export function putRaw(req, ctx) {
         .engine
         .create_branches(CreateBranchRequest {
             from_branch: Some(branch_a.id.clone()),
+            from_branch_token: branch_a.token.clone(),
             ..Default::default()
         })
         .unwrap()

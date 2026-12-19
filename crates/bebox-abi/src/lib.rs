@@ -1092,6 +1092,23 @@ pub fn dispatch_host_op(host: &dyn BoxHost, op: &str, arg: &Value) -> Result<Val
         }
         "now_ms" => Ok(Value::from(host.now_ms())),
         "rand_u64" => Ok(Value::from(host.rand_u64())),
+        "rand_bytes" => {
+            let len = arg
+                .get("len")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing `len`".to_string())?;
+            if len > 65_536 {
+                return Err("`rand_bytes` len exceeds 65536 bytes".to_string());
+            }
+            let len = len as usize;
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let bytes = host.rand_u64().to_le_bytes();
+                let take = (len - out.len()).min(8);
+                out.extend_from_slice(&bytes[..take]);
+            }
+            Ok(Value::String(encode_base64(&out)))
+        }
         "version" => Ok(Value::from(host.bebox_version())),
         "journal.get" => {
             let request_id = arg

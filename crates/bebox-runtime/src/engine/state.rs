@@ -463,7 +463,27 @@ impl CartridgeSlot {
         pku: &Arc<PkuVault>,
         seal_unversioned: bool,
     ) -> Result<Arc<Self>, String> {
-        let mut compiled_raw = compile_project(source, config_file)?;
+        let compiled_raw = compile_project(source, config_file)?;
+        Self::build_from_compiled(
+            source,
+            compiled_raw,
+            version,
+            raft_index,
+            keys,
+            pku,
+            seal_unversioned,
+        )
+    }
+
+    pub(super) fn build_from_compiled(
+        source: &dyn ProjectSource,
+        mut compiled_raw: CompiledBebox,
+        version: u64,
+        raft_index: u64,
+        keys: Arc<KeyCache>,
+        pku: &Arc<PkuVault>,
+        seal_unversioned: bool,
+    ) -> Result<Arc<Self>, String> {
         // Seal `[outbound.*]` credential headers into the hardware PKU vault (`v{version}:...`)
         // and scrub plaintext secret strings out of `CompiledBebox` heap memory (`BBX-13`)!
         let mut vault_secrets = BTreeMap::new();
@@ -496,14 +516,13 @@ impl CartridgeSlot {
             }
             upsert_res?;
         }
-        // If any subsequent step (handler compile, static load, etc.) fails on a
-        // candidate Cartridge, immediately roll back its `v{version}:` PKU entries.
-        let mut pku_rollback =
-            (!seal_unversioned && has_versioned_secrets).then(|| PkuVersionRollbackGuard {
-                pku: pku.as_ref(),
-                version,
-                armed: true,
-            });
+        // If any subsequent step (handler compile, static load, etc.) fails,
+        // immediately roll back this Cartridge's `v{version}:` PKU entries.
+        let mut pku_rollback = has_versioned_secrets.then(|| PkuVersionRollbackGuard {
+            pku: pku.as_ref(),
+            version,
+            armed: true,
+        });
 
         let mut max_body = compiled_raw.unsworn_project.server.max_body;
         for route in &compiled_raw.unsworn_project.routes {
@@ -619,7 +638,7 @@ impl CartridgeSlot {
         if let Some(ref mut guard) = pku_rollback {
             guard.armed = false;
         }
-        let pku_cleanup = (!seal_unversioned && has_versioned_secrets).then(|| Arc::clone(pku));
+        let pku_cleanup = has_versioned_secrets.then(|| Arc::clone(pku));
 
         Ok(Arc::new(Self {
             version,
@@ -878,8 +897,18 @@ where
         if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
             tokio::task::block_in_place(|| handle.block_on(fut))
         } else {
-            let h = handle.clone();
-            std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+            // Avoid deadlocking the single-threaded Tokio driver waiting on itself.
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("failed to build fallback tokio runtime for cluster call")
+                        .block_on(fut)
+                })
+                .join()
+                .unwrap()
+            })
         }
     } else {
         tokio::runtime::Builder::new_current_thread()
@@ -1030,14 +1059,20 @@ impl AppState {
                     .name("bebox-change-feed".into())
                     .spawn(move || {
                         let mut last_seq = 0u64;
+                        let mut backoff_ms = 5u64;
                         loop {
+                            let mut saw_event = false;
                             while let Some(ev) = sub.recv() {
+                                saw_event = true;
                                 last_seq = ev.seq;
                                 let Some(cache) = cache_weak.upgrade() else {
                                     return;
                                 };
                                 cache.invalidate_change(&ev);
                                 let _ = tx.send(ev);
+                            }
+                            if saw_event {
+                                backoff_ms = 5;
                             }
                             let Some(eng) = state_weak.upgrade() else {
                                 break;
@@ -1050,6 +1085,10 @@ impl AppState {
                                 break;
                             };
                             cache.clear();
+                            if !saw_event {
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                                backoff_ms = (backoff_ms * 2).min(250);
+                            }
                             sub = eng
                                 .subscribe_changes_from(last_seq.saturating_add(1))
                                 .unwrap_or_else(|_| eng.subscribe_changes());
@@ -1098,7 +1137,14 @@ impl AppState {
         }
     }
 
-    pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<(), String> {
+    /// Hot-swaps Wasm `[state]` validation rules. When `off_apply_thread` is `true`,
+    /// clustered `AppState::Cluster::hot_swap_async` is dispatched off the calling thread
+    /// so `sys_consensus` Raft apply never stalls on `app_cluster` network round-trips.
+    pub fn hot_swap_with_mode(
+        &self,
+        wasm_bytes: &[u8],
+        off_apply_thread: bool,
+    ) -> Result<(), String> {
         match self {
             AppState::Embedded(e) => e.hot_swap(wasm_bytes).map(|_| ()),
             AppState::Fused(_) => Err(
@@ -1109,12 +1155,32 @@ impl AppState {
             AppState::Cluster(c) => {
                 // Only the App `[state]` leader replicates Wasm rule swaps across the App Raft group.
                 if c.is_leader() {
-                    run_cluster_fut(c.hot_swap_async(wasm_bytes.to_vec()))
-                        .map_err(|e| e.to_string())?;
+                    if off_apply_thread {
+                        let node = Arc::clone(c);
+                        let bytes = wasm_bytes.to_vec();
+                        std::thread::Builder::new()
+                            .name("bebox-state-hotswap".to_string())
+                            .spawn(move || {
+                                if let Err(e) = run_cluster_fut(node.hot_swap_async(bytes)) {
+                                    tracing::error!(
+                                        error = %e,
+                                        "failed to replicate clustered [state] Wasm rule hot-swap"
+                                    );
+                                }
+                            })
+                            .map_err(|e| format!("failed spawning state hot-swap thread: {e}"))?;
+                    } else {
+                        run_cluster_fut(c.hot_swap_async(wasm_bytes.to_vec()))
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
                 Ok(())
             }
         }
+    }
+
+    pub fn hot_swap(&self, wasm_bytes: &[u8]) -> Result<(), String> {
+        self.hot_swap_with_mode(wasm_bytes, false)
     }
 }
 

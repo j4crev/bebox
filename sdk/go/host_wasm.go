@@ -27,6 +27,7 @@ func beboxAlloc(length uint32) uint32 {
 
 //go:wasmexport bebox_reset
 func beboxReset() {
+	clear(pinnedBuffers)
 	pinnedBuffers = pinnedBuffers[:0]
 }
 

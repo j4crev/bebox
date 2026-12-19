@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bebox_abi::HandlerRequest;
@@ -310,6 +311,7 @@ fn evaluate_due_crons(
     engine: &Arc<BeboxEngine>,
     slot: &Arc<CartridgeSlot>,
     now_ms: u64,
+    max_direct_crons: usize,
 ) -> (usize, Vec<DirectCronInvocation>) {
     let mut fired = 0usize;
     let mut direct_handlers = Vec::new();
@@ -342,6 +344,11 @@ fn evaluate_due_crons(
                             .system_db
                             .advance_cron(&cron.name, now_ms, next_future, false, None)
                     });
+                    continue;
+                }
+
+                if cron.handler.is_some() && direct_handlers.len() >= max_direct_crons {
+                    // Defer claiming until a cron execution permit is available.
                     continue;
                 }
 
@@ -424,7 +431,7 @@ pub fn tick_scheduler_once(engine: &Arc<BeboxEngine>) -> Result<SchedulerTickRep
     let now_ms = engine.clock.now_ms();
 
     // 2. Evaluate `[[cron]]` schedules.
-    let (crons_fired, direct_crons) = evaluate_due_crons(engine, &slot, now_ms);
+    let (crons_fired, direct_crons) = evaluate_due_crons(engine, &slot, now_ms, usize::MAX);
     report.crons_fired = crons_fired;
     for inv in direct_crons {
         execute_cron_handler(engine, &slot, inv);
@@ -511,8 +518,15 @@ pub fn spawn_background_scheduler_with_shutdown(
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        // Per-queue concurrency semaphores (`(configured_concurrency, Semaphore)`).
-        let mut queue_sems: HashMap<String, (usize, Arc<Semaphore>)> = HashMap::new();
+        // Per-queue in-flight counters preserving exact permit accounting across hot-swaps
+        // that raise or lower `jcfg.concurrency`.
+        let mut queue_in_flight: HashMap<String, Arc<AtomicUsize>> = HashMap::new();
+        struct InFlightQueueGuard(Arc<AtomicUsize>);
+        impl Drop for InFlightQueueGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
         let wf_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WORKFLOWS));
         let cron_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CRONS));
         let mut inflight: JoinSet<()> = JoinSet::new();
@@ -547,36 +561,39 @@ pub fn spawn_background_scheduler_with_shutdown(
             let slot = engine.active_slot();
             let now_ms = engine.clock.now_ms();
 
-            // Refresh per-queue semaphores if a Cartridge hot-swap changed job concurrency.
+            // Retain in-flight counters for active queues and any removed queue that still has
+            // running jobs, preserving exact concurrency limits across hot-swaps.
+            let active_queues: std::collections::HashSet<&str> =
+                slot.compiled.jobs.iter().map(|j| j.name.as_str()).collect();
+            queue_in_flight.retain(|name, cnt| {
+                active_queues.contains(name.as_str()) || cnt.load(Ordering::Acquire) > 0
+            });
             for jcfg in &slot.compiled.jobs {
-                let target = jcfg.concurrency.max(1);
-                let replace = queue_sems
-                    .get(&jcfg.name)
-                    .is_none_or(|(prev, _)| *prev != target);
-                if replace {
-                    queue_sems.insert(
-                        jcfg.name.clone(),
-                        (target, Arc::new(Semaphore::new(target))),
-                    );
-                }
+                queue_in_flight
+                    .entry(jcfg.name.clone())
+                    .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
             }
 
             let mut queue_budgets: Vec<(JobConfig, usize)> = Vec::new();
             for jcfg in &slot.compiled.jobs {
-                if let Some((_, sem)) = queue_sems.get(&jcfg.name) {
-                    let avail = sem.available_permits();
+                let target = jcfg.concurrency.max(1);
+                if let Some(cnt) = queue_in_flight.get(&jcfg.name) {
+                    let in_flight = cnt.load(Ordering::Acquire);
+                    let avail = target.saturating_sub(in_flight);
                     if avail > 0 {
                         queue_budgets.push((jcfg.clone(), avail));
                     }
                 }
             }
             let wf_avail = wf_sem.available_permits();
+            let cron_avail = cron_sem.available_permits();
 
             let eng_claim = Arc::clone(&engine);
             let slot_claim = Arc::clone(&slot);
             let claim_res = tokio::task::spawn_blocking(move || {
                 let _ = eng_claim.drain_sql_outbox();
-                let (_, direct_crons) = evaluate_due_crons(&eng_claim, &slot_claim, now_ms);
+                let (_, direct_crons) =
+                    evaluate_due_crons(&eng_claim, &slot_claim, now_ms, cron_avail);
 
                 let mut claimed_jobs: Vec<(JobConfig, JobRow)> = Vec::new();
                 for (jcfg, avail) in queue_budgets {
@@ -637,14 +654,15 @@ pub fn spawn_background_scheduler_with_shutdown(
                 }
             }
 
-            // Dispatch claimed jobs concurrently with strict per-queue concurrency permits!
+            // Dispatch claimed jobs concurrently with exact per-queue in-flight accounting!
             for (jcfg, job) in claimed_jobs {
-                let permit = queue_sems
-                    .get(&jcfg.name)
-                    .and_then(|(_, sem)| Arc::clone(sem).try_acquire_owned().ok());
+                let guard = queue_in_flight.get(&jcfg.name).map(|cnt| {
+                    cnt.fetch_add(1, Ordering::AcqRel);
+                    InFlightQueueGuard(Arc::clone(cnt))
+                });
                 let eng = Arc::clone(&engine);
                 inflight.spawn(async move {
-                    let _permit = permit;
+                    let _guard = guard;
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = execute_claimed_job(&eng, &jcfg, job);
                     })

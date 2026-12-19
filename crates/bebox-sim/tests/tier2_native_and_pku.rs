@@ -137,9 +137,10 @@ async fn tier2_native_handler_read_set_cache_and_panic_containment() {
         "expected 5xx from panicking native handler, got {}",
         panicked.status
     );
-    assert!(
-        !sim.engine.pku.is_domain_locked_now(),
-        "PKRU must be cleanly restored after native handler panic unwind"
+    assert_eq!(
+        sim.engine.pku.is_domain_locked_now(),
+        sim.engine.pku.status().hardware_enabled,
+        "PKRU must be cleanly restored to default-deny after native handler panic unwind"
     );
 
     // 5. Database & server survived the native panic with zero data loss and fresh invalidated read!
@@ -167,7 +168,7 @@ async fn pku_hardware_vault_locks_unlocks_trampoline_and_restores_on_panic() {
         .store_secrets(&secrets)
         .expect("store secrets in PKU vault");
 
-    assert!(!vault.is_domain_locked_now());
+    assert_eq!(vault.is_domain_locked_now(), status.hardware_enabled);
 
     // Lock domain (WRPKRU ~20 ns), verify lock is active on real hardware, call trampoline
     // (`read_all_secrets`), and verify domain is immediately re-locked afterward!
@@ -190,7 +191,7 @@ async fn pku_hardware_vault_locks_unlocks_trampoline_and_restores_on_panic() {
             );
         }
     });
-    assert!(!vault.is_domain_locked_now());
+    assert_eq!(vault.is_domain_locked_now(), status.hardware_enabled);
 
     // Verify PKRU restores cleanly even if the locked closure panics.
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -202,8 +203,9 @@ async fn pku_hardware_vault_locks_unlocks_trampoline_and_restores_on_panic() {
         });
     }));
     assert!(res.is_err());
-    assert!(
-        !vault.is_domain_locked_now(),
+    assert_eq!(
+        vault.is_domain_locked_now(),
+        status.hardware_enabled,
         "PkruRestoreGuard must restore PKRU on unwind"
     );
 

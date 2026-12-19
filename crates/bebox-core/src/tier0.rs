@@ -1062,6 +1062,7 @@ mod state_tier0 {
         let op_bytes = op.as_bytes();
         let mut depth = 0usize;
         let mut in_str = false;
+        let mut last_match: Option<usize> = None;
         let mut i = 0;
         while i + op_bytes.len() <= bytes.len() {
             let c = bytes[i];
@@ -1085,12 +1086,13 @@ mod state_tier0 {
                         i += 1;
                         continue;
                     }
-                    return Some((&s[..i], &s[i + op_bytes.len()..]));
+                    last_match = Some(i);
                 }
             }
             i += 1;
         }
-        None
+        // Returning the rightmost top-level match makes binary ops left-associative (`a - b - c` -> `(a - b) - c`).
+        last_match.map(|idx| (&s[..idx], &s[idx + op_bytes.len()..]))
     }
 
     fn rust_type(ty: &str) -> Option<&'static str> {
@@ -1166,7 +1168,9 @@ fn sanitize_ident(s: &str) -> String {
     match cleaned.as_str() {
         "type" | "match" | "fn" | "mod" | "ref" | "move" | "gen" | "in" | "as" | "self"
         | "Self" | "super" | "crate" | "let" | "pub" | "struct" | "enum" | "impl" | "for"
-        | "loop" | "while" | "if" | "else" | "return" | "break" | "continue" => {
+        | "loop" | "while" | "if" | "else" | "return" | "break" | "continue" | "async"
+        | "await" | "const" | "dyn" | "mut" | "static" | "trait" | "try" | "unsafe" | "use"
+        | "where" | "box" | "extern" | "macro" | "override" => {
             format!("r#{cleaned}")
         }
         _ => cleaned,

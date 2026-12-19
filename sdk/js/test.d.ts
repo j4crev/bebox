@@ -110,6 +110,7 @@ export interface ExpectMatchers<T> {
   toBeTruthy(): void;
   toBeFalsy(): void;
   toBeNull(): void;
+  toBeUndefined(): void;
   toBeDefined(): void;
   toBeGreaterThan(n: number): void;
   toBeGreaterThanOrEqual(n: number): void;

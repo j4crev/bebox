@@ -49,14 +49,15 @@ static uint32_t bebox_arena_off = 0;
 
 __attribute__((export_name("bebox_alloc")))
 uint32_t bebox_alloc(uint32_t len) {
-    if (len > BEBOX_ARENA_BYTES || bebox_arena_off > BEBOX_ARENA_BYTES - 7u) {
+    uint32_t alloc_len = len ? len : 1u;
+    if (alloc_len > BEBOX_ARENA_BYTES || bebox_arena_off > BEBOX_ARENA_BYTES - 7u) {
         __builtin_trap();
     }
     uint32_t aligned = (bebox_arena_off + 7u) & ~7u;
-    if (len > BEBOX_ARENA_BYTES - aligned) {
+    if (alloc_len > BEBOX_ARENA_BYTES - aligned) {
         __builtin_trap();
     }
-    bebox_arena_off = aligned + len;
+    bebox_arena_off = aligned + alloc_len;
     return (uint32_t)(uintptr_t)&bebox_arena[aligned];
 }
 
@@ -73,6 +74,11 @@ uint32_t bebox_alloc(uint32_t len) {
         __builtin_trap();
     }
     return (uint32_t)(uintptr_t)p;
+}
+
+__attribute__((export_name("bebox_reset")))
+void bebox_reset(void) {
+    /* Freeing pooled allocations is handled by the caller when BEBOX_USE_MALLOC is set. */
 }
 #endif
 

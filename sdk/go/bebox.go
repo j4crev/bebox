@@ -6,6 +6,7 @@
 package bebox
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,15 +16,33 @@ import (
 
 // Request is the portable HTTP/RPC request envelope passed into handlers.
 type Request struct {
-	RequestID string            `json:"request_id"`
-	Method    string            `json:"method"`
-	Path      string            `json:"path"`
-	Params    map[string]any    `json:"params,omitempty"`
-	Query     map[string]any    `json:"query,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Body      json.RawMessage   `json:"body,omitempty"`
-	Auth      any               `json:"auth,omitempty"`
-	Context   map[string]any    `json:"context,omitempty"`
+	RequestID     string            `json:"request_id"`
+	Method        string            `json:"method"`
+	Path          string            `json:"path"`
+	Params        map[string]any    `json:"params,omitempty"`
+	Query         map[string]any    `json:"query,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	Body          json.RawMessage   `json:"body,omitempty"`
+	RawBodyBase64 string            `json:"raw_body_base64,omitempty"`
+	Auth          any               `json:"auth,omitempty"`
+	Context       map[string]any    `json:"context,omitempty"`
+}
+
+// RawBodyBytes decodes the exact unmodified raw request bytes (for webhook HMAC verification and binary uploads).
+func (r *Request) RawBodyBytes() ([]byte, error) {
+	if r.RawBodyBase64 == "" {
+		return nil, nil
+	}
+	return base64.StdEncoding.DecodeString(r.RawBodyBase64)
+}
+
+// RawBodyText decodes the exact unmodified raw request body as UTF-8 text.
+func (r *Request) RawBodyText() (string, error) {
+	b, err := r.RawBodyBytes()
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // DecodeBody unmarshals the JSON request body into dst.
@@ -36,10 +55,11 @@ func (r *Request) DecodeBody(dst any) error {
 
 // Response is the portable response returned by handlers.
 type Response struct {
-	Status  int               `json:"status"`
-	Headers map[string]string `json:"headers,omitempty"`
-	JSON    any               `json:"json,omitempty"`
-	Text    *string           `json:"text,omitempty"`
+	Status     int               `json:"status"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	JSON       any               `json:"json,omitempty"`
+	Text       *string           `json:"text,omitempty"`
+	BodyBase64 string            `json:"body_base64,omitempty"`
 }
 
 // JSON builds a JSON Response with the given HTTP status code.
@@ -52,20 +72,45 @@ func Text(status int, body string) Response {
 	return Response{Status: status, Text: &body}
 }
 
+// Bytes builds a binary Response with the given HTTP status code.
+func Bytes(status int, data []byte) Response {
+	return Response{Status: status, BodyBase64: base64.StdEncoding.EncodeToString(data)}
+}
+
+// BytesWithContentType builds a binary Response with an explicit Content-Type header.
+func BytesWithContentType(status int, contentType string, data []byte) Response {
+	return Response{
+		Status:     status,
+		Headers:    map[string]string{"content-type": contentType},
+		BodyBase64: base64.StdEncoding.EncodeToString(data),
+	}
+}
+
 // OutboundRequest describes a declared `[outbound.<service>]` HTTP request.
 type OutboundRequest struct {
-	Service string            `json:"service"`
-	Method  string            `json:"method"`
-	Path    string            `json:"path"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    any               `json:"body,omitempty"`
+	Service    string            `json:"service"`
+	Method     string            `json:"method"`
+	Path       string            `json:"path"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       any               `json:"body,omitempty"`
+	BodyText   string            `json:"body_text,omitempty"`
+	BodyBase64 string            `json:"body_base64,omitempty"`
 }
 
 // OutboundResponse is returned by Context.Fetch.
 type OutboundResponse struct {
-	Status  int               `json:"status"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    json.RawMessage   `json:"body,omitempty"`
+	Status     int               `json:"status"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       json.RawMessage   `json:"body,omitempty"`
+	BodyBase64 string            `json:"body_base64,omitempty"`
+}
+
+// Bytes decodes BodyBase64 if present.
+func (r OutboundResponse) Bytes() ([]byte, error) {
+	if r.BodyBase64 == "" {
+		return nil, nil
+	}
+	return base64.StdEncoding.DecodeString(r.BodyBase64)
 }
 
 // HandlerFunc is a `bebox` route or internal function handler.
@@ -93,11 +138,16 @@ func lookupHandler(name string) (HandlerFunc, bool) {
 
 type hostCaller func(op string, arg any) (json.RawMessage, error)
 
-// Context exposes `bebox` capabilities (`State`, `SQL`, `MultiCommit`, `Fetch`, `Call`, `Journal`, `NowMs`, `RandU64`, `Log`).
+// Context exposes `bebox` capabilities (`State`, `SQL`, `Blobs`, `WS`, `Jobs`, `Workflows`, `Workflow`, `MultiCommit`, `Fetch`, `FetchAll`, `Call`, `Journal`, `NowMs`, `RandU64`, `Log`).
 type Context struct {
 	RequestID string
 	State     StateClient
 	SQL       SQLClient
+	Blobs     BlobsClient
+	WS        WsClient
+	Jobs      JobsClient
+	Workflows WorkflowsClient
+	Workflow  WorkflowRunContext
 	caller    hostCaller
 }
 
@@ -106,6 +156,11 @@ func newContext(requestID string, caller hostCaller) *Context {
 		RequestID: requestID,
 		State:     StateClient{caller: caller},
 		SQL:       SQLClient{caller: caller},
+		Blobs:     BlobsClient{caller: caller},
+		WS:        WsClient{caller: caller},
+		Jobs:      JobsClient{caller: caller},
+		Workflows: WorkflowsClient{caller: caller},
+		Workflow:  WorkflowRunContext{caller: caller},
 		caller:    caller,
 	}
 }
@@ -224,6 +279,288 @@ func (t SQLTx) Exec(sql string, params ...any) (SQLQueryResult, error) {
 	return t.Query(sql, params...)
 }
 
+// Enqueue stages a durable `[[job]]` row in the transactional outbox, committed atomically with this transaction.
+func (t SQLTx) Enqueue(queue string, payload any, delayMs uint64, dedupeKey string) (json.RawMessage, error) {
+	args := map[string]any{
+		"tx_id":    t.txID,
+		"queue":    queue,
+		"payload":  payload,
+		"delay_ms": delayMs,
+	}
+	if dedupeKey != "" {
+		args["dedupe_key"] = dedupeKey
+	}
+	return t.caller("sql.tx.enqueue", args)
+}
+
+// BlobsClient provides access to declared `[blobs.<name>]` object storage buckets.
+type BlobsClient struct {
+	caller hostCaller
+}
+
+func (b BlobsClient) Put(bucket, key string, data []byte, contentType string) (json.RawMessage, error) {
+	args := map[string]any{
+		"bucket":      bucket,
+		"key":         key,
+		"data_base64": base64.StdEncoding.EncodeToString(data),
+	}
+	if contentType != "" {
+		args["content_type"] = contentType
+	}
+	return b.caller("blobs.put", args)
+}
+
+func (b BlobsClient) Get(bucket, key string) ([]byte, bool, error) {
+	raw, err := b.caller("blobs.get", map[string]any{"bucket": bucket, "key": key})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false, nil
+	}
+	var res struct {
+		BodyBase64 string `json:"body_base64"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, false, err
+	}
+	data, err := base64.StdEncoding.DecodeString(res.BodyBase64)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
+func (b BlobsClient) Head(bucket, key string) (json.RawMessage, error) {
+	return b.caller("blobs.head", map[string]any{"bucket": bucket, "key": key})
+}
+
+func (b BlobsClient) Delete(bucket, key string) (bool, error) {
+	raw, err := b.caller("blobs.delete", map[string]any{"bucket": bucket, "key": key})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+func (b BlobsClient) List(bucket, prefix string) ([]string, error) {
+	raw, err := b.caller("blobs.list", map[string]any{"bucket": bucket, "prefix": prefix})
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+func (b BlobsClient) Presign(bucket, method, key string, expiresInSecs uint64) (json.RawMessage, error) {
+	return b.caller("blobs.presign", map[string]any{
+		"bucket":          bucket,
+		"method":          method,
+		"key":             key,
+		"expires_in_secs": expiresInSecs,
+	})
+}
+
+func (b BlobsClient) PresignGet(bucket, key string, expiresInSecs uint64) (json.RawMessage, error) {
+	return b.Presign(bucket, "GET", key, expiresInSecs)
+}
+
+func (b BlobsClient) PresignPut(bucket, key string, expiresInSecs uint64) (json.RawMessage, error) {
+	return b.Presign(bucket, "PUT", key, expiresInSecs)
+}
+
+// WsClient provides access to native `[[ws]]` WebSocket room pub/sub and messaging.
+type WsClient struct {
+	caller hostCaller
+}
+
+func (w WsClient) Send(data any) (bool, error) {
+	raw, err := w.caller("ws.send", map[string]any{"conn_id": nil, "data": data, "is_binary": false})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+func (w WsClient) SendBytes(data []byte) (bool, error) {
+	raw, err := w.caller("ws.send", map[string]any{
+		"conn_id":   nil,
+		"data":      base64.StdEncoding.EncodeToString(data),
+		"is_binary": true,
+	})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+func (w WsClient) SendTo(connID string, data any) (bool, error) {
+	raw, err := w.caller("ws.send", map[string]any{"conn_id": connID, "data": data, "is_binary": false})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+func (w WsClient) Broadcast(room string, data any, excludeSelf bool) (int, error) {
+	raw, err := w.caller("ws.broadcast", map[string]any{
+		"room":         room,
+		"data":         data,
+		"is_binary":    false,
+		"exclude_self": excludeSelf,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	err = json.Unmarshal(raw, &n)
+	return n, err
+}
+
+func (w WsClient) BroadcastBytes(room string, data []byte, excludeSelf bool) (int, error) {
+	raw, err := w.caller("ws.broadcast", map[string]any{
+		"room":         room,
+		"data":         base64.StdEncoding.EncodeToString(data),
+		"is_binary":    true,
+		"exclude_self": excludeSelf,
+	})
+	if err != nil {
+		return 0, err
+	}
+	var n int
+	err = json.Unmarshal(raw, &n)
+	return n, err
+}
+
+func (w WsClient) Join(room string) (bool, error) {
+	raw, err := w.caller("ws.join", map[string]any{"room": room})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+func (w WsClient) Leave(room string) (bool, error) {
+	raw, err := w.caller("ws.leave", map[string]any{"room": room})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+func (w WsClient) Close(code uint16, reason string) (bool, error) {
+	raw, err := w.caller("ws.close", map[string]any{"code": code, "reason": reason})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+// JobsClient provides access to durable `[[job]]` background queues.
+type JobsClient struct {
+	caller hostCaller
+}
+
+func (j JobsClient) Enqueue(queue string, payload any, delayMs uint64, dedupeKey string) (json.RawMessage, error) {
+	args := map[string]any{
+		"queue":    queue,
+		"payload":  payload,
+		"delay_ms": delayMs,
+	}
+	if dedupeKey != "" {
+		args["dedupe_key"] = dedupeKey
+	}
+	return j.caller("jobs.enqueue", args)
+}
+
+func (j JobsClient) Get(id string) (json.RawMessage, error) {
+	return j.caller("jobs.get", map[string]any{"id": id})
+}
+
+func (j JobsClient) Cancel(id string) (bool, error) {
+	raw, err := j.caller("jobs.cancel", map[string]any{"id": id})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+// WorkflowsClient provides access to durable `[[workflow]]` runs.
+type WorkflowsClient struct {
+	caller hostCaller
+}
+
+func (w WorkflowsClient) Start(name string, input any, runID string) (json.RawMessage, error) {
+	args := map[string]any{
+		"name":  name,
+		"input": input,
+	}
+	if runID != "" {
+		args["id"] = runID
+	}
+	return w.caller("workflows.start", args)
+}
+
+func (w WorkflowsClient) Get(id string) (json.RawMessage, error) {
+	return w.caller("workflows.get", map[string]any{"id": id})
+}
+
+func (w WorkflowsClient) Signal(id, event string, payload any) (json.RawMessage, error) {
+	return w.caller("workflows.signal", map[string]any{
+		"id":      id,
+		"event":   event,
+		"payload": payload,
+	})
+}
+
+func (w WorkflowsClient) Cancel(id string) (bool, error) {
+	raw, err := w.caller("workflows.cancel", map[string]any{"id": id})
+	if err != nil {
+		return false, err
+	}
+	var ok bool
+	err = json.Unmarshal(raw, &ok)
+	return ok, err
+}
+
+// WorkflowRunContext provides durable suspension helpers inside a `[[workflow]]` handler.
+type WorkflowRunContext struct {
+	caller hostCaller
+}
+
+func (w WorkflowRunContext) Sleep(step string, durationMs uint64) (json.RawMessage, error) {
+	return w.caller("workflow.sleep", map[string]any{"step": step, "duration_ms": durationMs})
+}
+
+func (w WorkflowRunContext) WaitEvent(event string, timeoutMs *uint64) (json.RawMessage, error) {
+	args := map[string]any{"event": event}
+	if timeoutMs != nil {
+		args["timeout_ms"] = *timeoutMs
+	} else {
+		args["timeout_ms"] = nil
+	}
+	return w.caller("workflow.wait_event", args)
+}
+
 // Tx runs fn inside an interactive SSI transaction (or write-capable CoW shadow overlay),
 // automatically retrying up to 8 times on SSI OCC conflicts, committing on nil error,
 // and rolling back on error or panic.
@@ -233,7 +570,7 @@ func (s SQLClient) Tx(fn func(tx SQLTx) error) error {
 		if err == nil {
 			return nil
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "conflict") && attempt < 7 {
+		if strings.Contains(err.Error(), "[SSI_CONFLICT]") && attempt < 7 {
 			continue
 		}
 		return err
@@ -296,6 +633,19 @@ func (c *Context) Fetch(req OutboundRequest) (OutboundResponse, error) {
 	var out OutboundResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return OutboundResponse{}, err
+	}
+	return out, nil
+}
+
+// FetchAll executes multiple declared `[outbound.<service>]` requests concurrently.
+func (c *Context) FetchAll(reqs []OutboundRequest) ([]OutboundResponse, error) {
+	raw, err := c.caller("fetch_all", map[string]any{"requests": reqs})
+	if err != nil {
+		return nil, err
+	}
+	var out []OutboundResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

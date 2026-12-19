@@ -82,9 +82,12 @@ impl Disk for SimDisk {
 
     fn zero_range(&mut self, offset: u64, len: u64) -> io::Result<bool> {
         let mut guard = self.buf.lock().unwrap();
-        let start = offset as usize;
+        let start = usize::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+        let count = usize::try_from(len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "length overflow"))?;
         let end = start
-            .checked_add(len as usize)
+            .checked_add(count)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
         if end > guard.data.len() {
             guard.data.resize(end, 0);

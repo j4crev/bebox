@@ -600,7 +600,9 @@ impl ProjectSource for FsSource {
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
         let mut out = Vec::new();
-        collect_dir(&base, &base, &canon_root, &mut out).map_err(|e| e.to_string())?;
+        let mut visited = std::collections::HashSet::new();
+        collect_dir(&base, &base, &canon_root, &mut visited, &mut out)
+            .map_err(|e| e.to_string())?;
         out.sort();
         Ok(out)
     }
@@ -624,8 +626,13 @@ fn collect_dir(
     root: &std::path::Path,
     dir: &std::path::Path,
     canon_project_root: &std::path::Path,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
     out: &mut Vec<String>,
 ) -> std::io::Result<()> {
+    let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(dir_canon) {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -636,7 +643,7 @@ fn collect_dir(
             continue;
         }
         if canon.is_dir() {
-            collect_dir(root, &path, canon_project_root, out)?;
+            collect_dir(root, &path, canon_project_root, visited, out)?;
         } else if let Ok(rel) = path.strip_prefix(root) {
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }

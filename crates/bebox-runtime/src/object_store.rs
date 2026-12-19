@@ -133,6 +133,10 @@ pub fn decode_envelope(blob: &[u8], key: Option<&[u8; 32]>) -> Result<Vec<u8>, S
                 "backup decryption failed (wrong key or tampered ciphertext)".to_string()
             })?;
         plain.to_vec()
+    } else if key.is_some() {
+        return Err(
+            "backup blob is unencrypted, but `[backup].encryption_key` is configured".to_string(),
+        );
     } else {
         blob[40..].to_vec()
     };
@@ -149,6 +153,10 @@ pub fn decode_envelope(blob: &[u8], key: Option<&[u8; 32]>) -> Result<Vec<u8>, S
 pub trait ObjectStore: Send + Sync {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String>;
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
+    /// Returns the object byte length if present without transferring the full payload.
+    fn head(&self, key: &str) -> Result<Option<u64>, String> {
+        Ok(self.get(key)?.map(|b| b.len() as u64))
+    }
     fn list(&self, prefix: &str) -> Result<Vec<String>, String>;
     fn delete(&self, key: &str) -> Result<(), String>;
 
@@ -239,7 +247,9 @@ pub fn build_object_store(
 /// Local filesystem / NFS `ObjectStore` (`endpoint = "file:///path"` or `[blobs.<name>].dir`).
 pub struct LocalFsObjectStore {
     root: PathBuf,
+    canon_root: PathBuf,
     public_url: Option<String>,
+    presign_secret: [u8; 32],
 }
 
 impl LocalFsObjectStore {
@@ -251,6 +261,7 @@ impl LocalFsObjectStore {
         root: impl Into<PathBuf>,
         public_url: Option<String>,
     ) -> Result<Self, String> {
+        use ring::rand::SecureRandom;
         let root = root.into();
         std::fs::create_dir_all(&root).map_err(|e| {
             format!(
@@ -258,7 +269,22 @@ impl LocalFsObjectStore {
                 root.display()
             )
         })?;
-        Ok(Self { root, public_url })
+        let canon_root = std::fs::canonicalize(&root).map_err(|e| {
+            format!(
+                "failed to canonicalize object store dir `{}`: {e}",
+                root.display()
+            )
+        })?;
+        let mut presign_secret = [0u8; 32];
+        ring::rand::SystemRandom::new()
+            .fill(&mut presign_secret)
+            .map_err(|_| "CSPRNG failure initializing local presign key".to_string())?;
+        Ok(Self {
+            root,
+            canon_root,
+            public_url,
+            presign_secret,
+        })
     }
 
     fn key_path(&self, key: &str) -> Result<PathBuf, String> {
@@ -273,27 +299,67 @@ impl LocalFsObjectStore {
             }
             p.push(seg);
         }
+        // Reject symlinks escaping `canon_root` for the target or any existing ancestor.
+        let mut check = p.as_path();
+        loop {
+            if check.exists() || check.symlink_metadata().is_ok() {
+                let canon = std::fs::canonicalize(check)
+                    .map_err(|e| format!("failed to resolve object path for `{key}`: {e}"))?;
+                if !canon.starts_with(&self.canon_root) {
+                    return Err(format!("object key `{key}` escapes storage root"));
+                }
+                break;
+            }
+            match check.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => check = parent,
+                _ => break,
+            }
+        }
         Ok(p)
     }
 }
 
 impl ObjectStore for LocalFsObjectStore {
     fn put(&self, key: &str, body: Vec<u8>) -> Result<(), String> {
+        use std::io::Write;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let target = self.key_path(key)?;
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create parent dir `{}`: {e}", parent.display()))?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("invalid object key parent for `{key}`"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create parent dir `{}`: {e}", parent.display()))?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| format!("failed to resolve parent dir `{}`: {e}", parent.display()))?;
+        if !canon_parent.starts_with(&self.canon_root) {
+            return Err(format!("object key `{key}` escapes storage root"));
         }
-        let tmp = target.with_extension("bebox_tmp");
-        std::fs::write(&tmp, &body)
-            .map_err(|e| format!("failed writing `{}`: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &target).map_err(|e| {
-            format!(
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = parent.join(format!(".bebox_tmp_{}_{ns}_{seq}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed creating `{}`: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(&body).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed writing `{}`: {e}", tmp.display()));
+        }
+        drop(f);
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
                 "failed renaming `{}` -> `{}`: {e}",
                 tmp.display(),
                 target.display()
-            )
-        })?;
+            ));
+        }
         Ok(())
     }
 
@@ -303,6 +369,15 @@ impl ObjectStore for LocalFsObjectStore {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("failed reading `{}`: {e}", target.display())),
+        }
+    }
+
+    fn head(&self, key: &str) -> Result<Option<u64>, String> {
+        let target = self.key_path(key)?;
+        match std::fs::metadata(&target) {
+            Ok(meta) => Ok(Some(meta.len())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("failed stating `{}`: {e}", target.display())),
         }
     }
 
@@ -338,10 +413,13 @@ impl ObjectStore for LocalFsObjectStore {
         };
         let encoded_key = encode_s3_path(key);
         let exp = unix_secs.saturating_add(expires_in_secs);
+        let upper_method = method.to_ascii_uppercase();
+        let canonical = format!("{upper_method}\n{encoded_key}\n{exp}");
+        let sig = hex_lower(&hmac_sha256(&self.presign_secret, canonical.as_bytes()));
         Ok(format!(
-            "{}/{encoded_key}?method={}&expires={exp}",
+            "{}/{encoded_key}?method={}&expires={exp}&sig={sig}",
             base.trim_end_matches('/'),
-            encode_uri_component(&method.to_ascii_uppercase())
+            encode_uri_component(&upper_method)
         ))
     }
 }
@@ -437,10 +515,17 @@ impl ObjectStore for SimObjectStore {
         if self.offline.load(Ordering::SeqCst) {
             return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
         }
-        let rem = self.fail_next_puts.load(Ordering::SeqCst);
-        if rem > 0 {
-            self.fail_next_puts.fetch_sub(1, Ordering::SeqCst);
-            return Err("SimObjectStore: injected transient PUT failure".to_string());
+        let mut rem = self.fail_next_puts.load(Ordering::SeqCst);
+        while rem > 0 {
+            match self.fail_next_puts.compare_exchange_weak(
+                rem,
+                rem - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Err("SimObjectStore: injected transient PUT failure".to_string()),
+                Err(cur) => rem = cur,
+            }
         }
         self.put_count.fetch_add(1, Ordering::SeqCst);
         self.objects
@@ -460,6 +545,18 @@ impl ObjectStore for SimObjectStore {
             .unwrap()
             .get(key.trim_start_matches('/'))
             .cloned())
+    }
+
+    fn head(&self, key: &str) -> Result<Option<u64>, String> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err("SimObjectStore: simulated 503 Service Unavailable".to_string());
+        }
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key.trim_start_matches('/'))
+            .map(|v| v.len() as u64))
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>, String> {
@@ -528,6 +625,20 @@ pub struct S3ObjectStore {
     client: HttpsClient,
 }
 
+type S3RawResponse = (u16, BTreeMap<String, String>, Vec<u8>);
+
+fn shared_s3_client() -> Result<HttpsClient, String> {
+    static CLIENT: std::sync::OnceLock<Mutex<Option<HttpsClient>>> = std::sync::OnceLock::new();
+    let slot = CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard {
+        return Ok(existing.clone());
+    }
+    let created = build_https_client(&[], false)?;
+    *guard = Some(created.clone());
+    Ok(created)
+}
+
 impl S3ObjectStore {
     pub fn from_blob_config(
         name: &str,
@@ -561,7 +672,7 @@ impl S3ObjectStore {
             secret_access_key,
             session_token: cfg.session_token.clone().filter(|s| !s.is_empty()),
             path_style,
-            client: build_https_client(&[], false)?,
+            client: shared_s3_client()?,
         })
     }
 
@@ -587,7 +698,7 @@ impl S3ObjectStore {
             secret_access_key,
             session_token: cfg.session_token.clone().filter(|s| !s.is_empty()),
             path_style: cfg.use_path_style(),
-            client: build_https_client(&[], false)?,
+            client: shared_s3_client()?,
         })
     }
 
@@ -634,6 +745,17 @@ impl S3ObjectStore {
         canonical_query: &str,
         body: Vec<u8>,
     ) -> Result<(u16, Vec<u8>), String> {
+        let (status, _, bytes) = self.send_signed_raw(method, key, canonical_query, body)?;
+        Ok((status, bytes))
+    }
+
+    fn send_signed_raw(
+        &self,
+        method: &str,
+        key: Option<&str>,
+        canonical_query: &str,
+        body: Vec<u8>,
+    ) -> Result<S3RawResponse, String> {
         let (url, host, canonical_uri) = self.build_url_and_host(key, Some(canonical_query))?;
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -668,36 +790,57 @@ impl S3ObjectStore {
 
         let client = self.client.clone();
         let fut = async move {
-            let resp = client
-                .request(req)
-                .await
-                .map_err(|e| format!("S3 HTTP request failed: {e}"))?;
+            let resp =
+                tokio::time::timeout(std::time::Duration::from_secs(30), client.request(req))
+                    .await
+                    .map_err(|_| "S3 HTTP request timed out".to_string())?
+                    .map_err(|e| format!("S3 HTTP request failed: {e}"))?;
             let status = resp.status().as_u16();
-            let collected = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|e| format!("failed reading S3 response body: {e}"))?;
-            Ok::<_, String>((status, collected.to_bytes().to_vec()))
+            let mut resp_headers = BTreeMap::new();
+            for (k, v) in resp.headers() {
+                if let Ok(s) = v.to_str() {
+                    resp_headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                }
+            }
+            let collected = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                http_body_util::Limited::new(resp.into_body(), 64 * 1024 * 1024).collect(),
+            )
+            .await
+            .map_err(|_| "S3 response body read timed out".to_string())?
+            .map_err(|e| format!("failed reading S3 response body: {e}"))?;
+            Ok::<_, String>((status, resp_headers, collected.to_bytes().to_vec()))
         };
 
         run_s3_fut(fut)
     }
 }
 
-fn run_s3_fut<F: std::future::Future<Output = T> + Send, T: Send>(fut: F) -> T {
+fn run_s3_fut<F: std::future::Future<Output = Result<T, String>> + Send, T: Send>(
+    fut: F,
+) -> Result<T, String> {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
             tokio::task::block_in_place(|| handle.block_on(fut))
         } else {
-            let h = handle.clone();
-            std::thread::scope(|s| s.spawn(move || h.block_on(fut)).join().unwrap())
+            // Avoid blocking the single-threaded Tokio driver waiting on itself.
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("failed to build tokio runtime for S3 call: {e}"))?
+                        .block_on(fut)
+                })
+                .join()
+                .unwrap_or_else(|_| Err("S3 worker thread panicked".to_string()))
+            })
         }
     } else {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("failed to build tokio runtime for S3 call")
+            .map_err(|e| format!("failed to build tokio runtime for S3 call: {e}"))?
             .block_on(fut)
     }
 }
@@ -716,7 +859,7 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let (status, resp_body) = self.send_signed("GET", Some(key), "", Vec::new())?;
+        let (status, _, resp_body) = self.send_signed_raw("GET", Some(key), "", Vec::new())?;
         if status == 404 {
             return Ok(None);
         }
@@ -725,6 +868,26 @@ impl ObjectStore for S3ObjectStore {
         } else {
             Err(format!(
                 "S3 GET `{key}` failed (HTTP {status}): {}",
+                String::from_utf8_lossy(&resp_body)
+            ))
+        }
+    }
+
+    fn head(&self, key: &str) -> Result<Option<u64>, String> {
+        let (status, headers, resp_body) =
+            self.send_signed_raw("HEAD", Some(key), "", Vec::new())?;
+        if status == 404 {
+            return Ok(None);
+        }
+        if (200..300).contains(&status) {
+            let len = headers
+                .get("content-length")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            Ok(Some(len))
+        } else {
+            Err(format!(
+                "S3 HEAD `{key}` failed (HTTP {status}): {}",
                 String::from_utf8_lossy(&resp_body)
             ))
         }
@@ -758,7 +921,9 @@ impl ObjectStore for S3ObjectStore {
                 ));
             }
             let xml = String::from_utf8_lossy(&resp_body);
-            all_keys.extend(extract_xml_tags(&xml, "Key"));
+            for block in extract_xml_blocks(&xml, "Contents") {
+                all_keys.extend(extract_xml_tags(block, "Key"));
+            }
             let truncated = extract_xml_tags(&xml, "IsTruncated")
                 .first()
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -976,7 +1141,7 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+fn extract_xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let mut out = Vec::new();
@@ -986,19 +1151,26 @@ fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
         let Some(end) = after_open.find(&close) else {
             break;
         };
-        let raw = &after_open[..end];
-        out.push(unescape_xml(raw));
+        out.push(&after_open[..end]);
         rest = &after_open[end + close.len()..];
     }
     out
 }
 
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    extract_xml_blocks(xml, tag)
+        .into_iter()
+        .map(unescape_xml)
+        .collect()
+}
+
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Unescape `&amp;` LAST so `&amp;lt;` becomes `&lt;` rather than `<`.
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Formats `unix_secs` into `(YYYYMMDD, YYYYMMDDTHHMMSSZ)` in UTC.

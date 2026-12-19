@@ -14,8 +14,6 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use unsworn_core::project::Action;
-
 use crate::config::{ProjectSource, WorkerConfig, compile_project_symbolic};
 
 /// Default container registry image supplying the prebuilt `bebox` binary.
@@ -76,31 +74,12 @@ pub fn generate_container_image(
     validate_safe_dockerfile_value("from_image", &bebox_image)?;
     validate_safe_dockerfile_path("config_file", config_file)?;
 
-    // 1. Check whether any route, `before` hook, or `[[function]]` uses a Tier 2 `.rs` native handler.
-    let mut tier2_native_build = false;
-    let mut check_file = |file: &str| {
-        if file.ends_with(".rs") {
-            tier2_native_build = true;
-        }
-    };
-    for route in &compiled.unsworn_project.routes {
-        if let Action::Handler(h) = &route.action {
-            check_file(&h.file);
-        }
-        if let Some(unsworn_core::config::OrOff::On(list)) = &route.low.before {
-            for b in list {
-                check_file(&b.file);
-            }
-        }
-        if let Some(unsworn_core::config::OrOff::On(list)) = &route.high.before {
-            for b in list {
-                check_file(&b.file);
-            }
-        }
-    }
-    for func in compiled.unsworn_project.functions.values() {
-        check_file(&func.handler.file);
-    }
+    // 1. Check whether any route, `before` hook, `[[function]]`, job, cron, workflow, or `[[ws]]`
+    //    uses a Tier 2 `.rs` native handler.
+    let tier2_native_build = compiled
+        .all_handler_refs()
+        .iter()
+        .any(|(file, _)| file.ends_with(".rs"));
 
     // 2. Inspect Tier 3 `[workers.<name>]` entries to include only required external toolchains.
     let mut tools_set: BTreeSet<WorkerTool> = BTreeSet::new();
@@ -328,19 +307,41 @@ fn render_dockerfile(
     }
 
     // Optional Stage B: Go worker build stage.
-    if let Some((_, go_ver)) = worker_tools.iter().find(|(t, _)| *t == WorkerTool::Go)
+    let go_worker_bin = if worker_tools.iter().any(|(t, _)| *t == WorkerTool::Go)
         && source.exists("go.mod")
     {
+        let bin = go_workers
+            .first()
+            .and_then(|(_, cmd)| cmd.split_whitespace().next())
+            .and_then(|tok| tok.rsplit('/').next())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+            .unwrap_or("go-worker");
         let _ = write!(
             out,
             "\n# Tier 3 Go worker build stage.\n\
              FROM golang:{go_ver}-bookworm AS go-build\n\
              WORKDIR /app\n\
              COPY . .\n\
-             RUN go build -o /out/go-worker .\n"
+             RUN go build -o /out/{bin} .\n",
+            go_ver = worker_tools
+                .iter()
+                .find(|(t, _)| *t == WorkerTool::Go)
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("1.23"),
         );
-        let _ = go_workers;
-    }
+        if go_workers.len() > 1 {
+            out.push_str(
+                "# TODO: multiple Go workers detected; add additional `go build` lines above as needed.\n",
+            );
+        }
+        Some(bin.to_string())
+    } else {
+        None
+    };
 
     // Optional Stage C: JS dependencies stage (only when a Tier 3 Bun/Node worker is used;
     // Tier 1B `.ts`/`.js` handlers run in-process inside `bebox` with zero Node/Bun!).
@@ -474,8 +475,8 @@ fn render_dockerfile(
     if js_worker_tool.is_some() && has_pkg_json {
         out.push_str("COPY --from=js-deps /app/node_modules ./node_modules\n");
     }
-    if worker_tools.iter().any(|(t, _)| *t == WorkerTool::Go) && source.exists("go.mod") {
-        out.push_str("COPY --from=go-build /out/go-worker /usr/local/bin/go-worker\n");
+    if let Some(ref bin) = go_worker_bin {
+        let _ = writeln!(out, "COPY --from=go-build /out/{bin} /usr/local/bin/{bin}");
     }
 
     for (wname, cmd) in unknown_workers {
@@ -488,16 +489,23 @@ fn render_dockerfile(
     // Re-ensure writable data directory ownership after `COPY . .`.
     let _ = writeln!(out, "RUN chown -R bebox:bebox {writable_args}");
 
-    out.push_str(
+    let healthcheck_cmd = if tier2_native_build {
+        format!("[\"/usr/local/bin/{bin_name}\", \"--healthcheck\"]")
+    } else {
+        "[\"bebox\", \"healthcheck\"]".to_string()
+    };
+
+    let _ = writeln!(
+        out,
         "\nVOLUME [\"/data\"]\n\
          USER bebox\n\
          ENV RUST_LOG=info\n\
-         # Enables automatic `0.0.0.0:${PORT:-8080}` binding on Railway, Render, Cloud Run & Fly.io.\n\
+         # Enables automatic `0.0.0.0:${{PORT:-8080}}` binding on Railway, Render, Cloud Run & Fly.io.\n\
          ENV BEBOX_CONTAINER=1\n\
          EXPOSE 8080\n\
          STOPSIGNAL SIGTERM\n\
          HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \\\n\
-           CMD [\"sh\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/${PORT:-8080} && printf 'GET /_bebox/health HTTP/1.0\\\\r\\\\nHost: localhost\\\\r\\\\n\\\\r\\\\n' >&3 && grep -q '200' <&3\"]\n",
+           CMD {healthcheck_cmd}"
     );
 
     if tier2_native_build {

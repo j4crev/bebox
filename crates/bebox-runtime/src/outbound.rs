@@ -80,6 +80,7 @@ pub fn build_https_client(
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
+    http.set_connect_timeout(Some(Duration::from_secs(10)));
 
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_cfg)
@@ -91,6 +92,23 @@ pub fn build_https_client(
     Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(60))
         .build(https))
+}
+
+fn run_on_handle<F, T>(handle: &tokio::runtime::Handle, fut: F) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    if let Ok(cur) = tokio::runtime::Handle::try_current() {
+        if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+        if cur.id() == handle.id() {
+            return Err(
+                "cannot block synchronously on a single-threaded Tokio runtime".to_string(),
+            );
+        }
+    }
+    handle.block_on(fut)
 }
 
 fn add_pem_roots(roots: &mut RootCertStore, pem_bytes: &[u8]) -> Result<usize, String> {
@@ -215,8 +233,15 @@ pub fn validate_outbound_target_and_headers(
         return Err(format!("unsafe outbound request path `{raw_path}`"));
     }
     let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    let path_lower = path_only.to_ascii_lowercase();
+    if path_lower.contains("%2f") || path_lower.contains("%5c") {
+        return Err(format!(
+            "encoded path separator is forbidden in outbound path `{raw_path}`"
+        ));
+    }
     for seg in path_only.split('/') {
-        if seg == ".." || seg.eq_ignore_ascii_case("%2e%2e") {
+        let decoded = seg.replace("%2e", ".").replace("%2E", ".");
+        if decoded == ".." {
             return Err(format!(
                 "path traversal `..` is forbidden in outbound path `{raw_path}`"
             ));
@@ -364,15 +389,7 @@ impl OutboundByteStream for HyperByteStream {
                     }
                 }
             };
-            if let Ok(cur) = tokio::runtime::Handle::try_current() {
-                if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                    tokio::task::block_in_place(|| handle.block_on(fut))
-                } else {
-                    std::thread::scope(|s| s.spawn(|| handle.block_on(fut)).join().unwrap())
-                }
-            } else {
-                handle.block_on(fut)
-            }
+            run_on_handle(&handle, fut)
         };
         match run_next(&mut self.incoming)? {
             None => Ok(None),
@@ -479,15 +496,7 @@ impl OutboundExecutor for HyperOutbound {
                 .map_err(|_| format!("outbound HTTP call to `{full_url}` timed out"))?
         };
 
-        if let Ok(cur) = tokio::runtime::Handle::try_current() {
-            if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else {
-                std::thread::scope(|s| s.spawn(|| handle.block_on(fut)).join().unwrap())
-            }
-        } else {
-            handle.block_on(fut)
-        }
+        run_on_handle(&handle, fut)
     }
 
     fn execute_stream(
@@ -529,15 +538,7 @@ impl OutboundExecutor for HyperOutbound {
             Ok::<_, String>((status, headers, resp.into_body()))
         };
 
-        let (status, headers, incoming) = if let Ok(cur) = tokio::runtime::Handle::try_current() {
-            if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else {
-                std::thread::scope(|s| s.spawn(|| handle.block_on(fut)).join().unwrap())
-            }
-        } else {
-            handle.block_on(fut)
-        }?;
+        let (status, headers, incoming) = run_on_handle(&handle, fut)?;
 
         Ok((
             status,
@@ -652,15 +653,7 @@ impl OutboundExecutor for HyperOutbound {
             }
             Ok::<Vec<OutboundResponse>, String>(ordered.into_iter().map(Option::unwrap).collect())
         };
-        if let Ok(cur) = tokio::runtime::Handle::try_current() {
-            if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else {
-                std::thread::scope(|s| s.spawn(|| handle.block_on(fut)).join().unwrap())
-            }
-        } else {
-            handle.block_on(fut)
-        }
+        run_on_handle(&handle, fut)
     }
 
     fn fetch_raw(

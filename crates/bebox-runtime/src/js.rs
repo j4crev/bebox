@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(feature = "js")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "js")]
 use std::sync::{Mutex, RwLock};
 #[cfg(feature = "js")]
@@ -78,6 +78,7 @@ struct PooledIsolate {
     epoch: Instant,
     deadline_ns: Arc<AtomicU64>,
     uses: u64,
+    pooled_bytes: usize,
 }
 
 #[cfg(feature = "js")]
@@ -206,6 +207,8 @@ pub struct JsHandlerRuntime {
     config: JsHandlerConfig,
     #[cfg(feature = "js")]
     modules: ModuleRegistry,
+    #[cfg(feature = "js")]
+    pooled_bytes: AtomicUsize,
 }
 
 impl JsHandlerRuntime {
@@ -215,6 +218,7 @@ impl JsHandlerRuntime {
             Self {
                 config,
                 modules: Arc::new(RwLock::new(HashMap::new())),
+                pooled_bytes: AtomicUsize::new(0),
             }
         }
         #[cfg(not(feature = "js"))]
@@ -472,6 +476,7 @@ impl JsHandlerRuntime {
             epoch,
             deadline_ns,
             uses: 0,
+            pooled_bytes: 0,
         })
     }
 
@@ -536,7 +541,11 @@ impl JsHandlerRuntime {
                     .unwrap()
                     .get_mut(&(ver, norm_path.clone()))
                     .and_then(Vec::pop),
-                None => loaded.pool.lock().unwrap().pop(),
+                None => loaded.pool.lock().unwrap().pop().map(|mut iso| {
+                    let prev = std::mem::take(&mut iso.pooled_bytes);
+                    self.pooled_bytes.fetch_sub(prev, Ordering::Relaxed);
+                    iso
+                }),
             };
             let mut isolate = match popped {
                 Some(iso) => {
@@ -607,8 +616,16 @@ impl JsHandlerRuntime {
                             }
                         }
                         None => {
+                            const MAX_SLOT_POOL_BYTES: usize = 256 * 1024 * 1024;
+                            let iso_bytes =
+                                isolate.rt.memory_usage().memory_used_size.max(0) as usize;
+                            let cur_bytes = self.pooled_bytes.load(Ordering::Relaxed);
                             let mut pool = loaded.pool.lock().unwrap();
-                            if pool.len() < self.config.max_pooled_isolates {
+                            if pool.len() < self.config.max_pooled_isolates
+                                && cur_bytes.saturating_add(iso_bytes) <= MAX_SLOT_POOL_BYTES
+                            {
+                                isolate.pooled_bytes = iso_bytes;
+                                self.pooled_bytes.fetch_add(iso_bytes, Ordering::Relaxed);
                                 pool.push(isolate);
                             }
                         }
@@ -992,6 +1009,21 @@ fn build_bootstrap_script() -> String {
     return out;
   }}
 
+  function safeDecodeURIComponent(str) {{
+    try {{
+      return decodeURIComponent(str);
+    }} catch (_) {{
+      return str.replace(/%([0-9A-Fa-f]{{2}})|%/g, (m, hex) => {{
+        if (!hex) return m;
+        try {{
+          return decodeURIComponent(m);
+        }} catch (_e) {{
+          return m;
+        }}
+      }});
+    }}
+  }}
+
   class URLSearchParams {{
     constructor(init = "") {{
       this._entries = [];
@@ -1004,8 +1036,8 @@ fn build_bootstrap_script() -> String {
             const rawK = eq >= 0 ? part.slice(0, eq) : part;
             const rawV = eq >= 0 ? part.slice(eq + 1) : "";
             this._entries.push([
-              decodeURIComponent(rawK.replace(/\+/g, " ")),
-              decodeURIComponent(rawV.replace(/\+/g, " ")),
+              safeDecodeURIComponent(rawK.replace(/\+/g, " ")),
+              safeDecodeURIComponent(rawV.replace(/\+/g, " ")),
             ]);
           }}
         }}
@@ -1146,15 +1178,11 @@ fn build_bootstrap_script() -> String {
   function fillRandomBytes(u8) {{
     let offset = 0;
     while (offset < u8.length) {{
-      const r = hostCall("rand_u64", {{}});
-      let hi = Math.floor(r / 4294967296);
-      let lo = r >>> 0;
-      for (let j = 0; j < 4 && offset < u8.length; j++) {{
-        u8[offset++] = (lo >>> (j * 8)) & 255;
-      }}
-      for (let j = 0; j < 4 && offset < u8.length; j++) {{
-        u8[offset++] = (hi >>> (j * 8)) & 255;
-      }}
+      const take = Math.min(65536, u8.length - offset);
+      const b64 = hostCall("rand_bytes", {{ len: take }});
+      const chunk = base64ToBytes(b64);
+      u8.set(chunk.subarray(0, take), offset);
+      offset += take;
     }}
     return u8;
   }}
@@ -1248,21 +1276,32 @@ fn build_bootstrap_script() -> String {
     debug: (...args) => hostCall("log", {{ level: "debug", message: fmtConsoleArgs(args) }}),
   }});
 
-  globalThis.TextEncoder = TextEncoder;
-  globalThis.TextDecoder = TextDecoder;
-  globalThis.btoa = btoa;
-  globalThis.atob = atob;
-  globalThis.URL = URL;
-  globalThis.URLSearchParams = URLSearchParams;
-  globalThis.structuredClone = structuredClone;
-  globalThis.crypto = cryptoObj;
-  globalThis.console = consoleObj;
-  globalThis.defineHandler = (fn) => fn;
+  function defineLockedGlobal(name, value) {{
+    Object.defineProperty(globalThis, name, {{
+      value,
+      writable: false,
+      configurable: false,
+      enumerable: true,
+    }});
+  }}
+
+  defineLockedGlobal("TextEncoder", TextEncoder);
+  defineLockedGlobal("TextDecoder", TextDecoder);
+  defineLockedGlobal("btoa", btoa);
+  defineLockedGlobal("atob", atob);
+  defineLockedGlobal("URL", URL);
+  defineLockedGlobal("URLSearchParams", URLSearchParams);
+  defineLockedGlobal("structuredClone", structuredClone);
+  defineLockedGlobal("crypto", cryptoObj);
+  defineLockedGlobal("console", consoleObj);
+  defineLockedGlobal("defineHandler", (fn) => fn);
 
   Date.now = function() {{ return hostCall("now_ms", {{}}); }};
   Math.random = function() {{
-    const n = hostCall("rand_u64", {{}});
-    return (n % 9007199254740991) / 9007199254740991;
+    const b = fillRandomBytes(new Uint8Array(8));
+    const lo = (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0;
+    const hi = (b[4] | (b[5] << 8) | (b[6] << 16)) & 0x1fffff;
+    return (hi * 4294967296 + lo) / 9007199254740992;
   }};
 
   const nowMsFn = () => hostCall("now_ms", {{}});
@@ -1318,7 +1357,7 @@ fn build_bootstrap_script() -> String {
         }} catch (e) {{
           try {{ hostCall("sql.tx.rollback", {{ tx_id: txId }}); }} catch (_) {{}}
           const msg = String(e && e.message ? e.message : e).toLowerCase();
-          if (msg.includes("conflict") && attempt < 7) {{
+          if (msg.includes("[ssi_conflict]") && attempt < 7) {{
             continue;
           }}
           throw e;
@@ -1576,20 +1615,62 @@ fn build_bootstrap_script() -> String {
   }}
 
   function parseHeaderParams(raw) {{
-    const out = {{}};
-    const parts = raw.split(";");
-    for (let i = 1; i < parts.length; i++) {{
-      const p = parts[i].trim();
-      const eq = p.indexOf("=");
-      if (eq <= 0) continue;
-      const k = p.slice(0, eq).trim().toLowerCase();
-      let v = p.slice(eq + 1).trim();
-      if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {{
-        v = v.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+    const out = Object.create(null);
+    let i = 0;
+    const n = raw.length;
+    // Skip main media-type / disposition token before first unquoted `;`.
+    while (i < n && raw[i] !== ";") i++;
+    while (i < n) {{
+      if (raw[i] === ";") i++;
+      while (i < n && (raw[i] === " " || raw[i] === "\t")) i++;
+      const kStart = i;
+      while (i < n && raw[i] !== "=" && raw[i] !== ";") i++;
+      if (i >= n || raw[i] !== "=") continue;
+      const k = raw.slice(kStart, i).trim().toLowerCase();
+      i++; // skip `=`
+      while (i < n && (raw[i] === " " || raw[i] === "\t")) i++;
+      let v = "";
+      if (i < n && raw[i] === '"') {{
+        i++; // skip opening quote
+        while (i < n && raw[i] !== '"') {{
+          if (raw[i] === "\\" && i + 1 < n) {{
+            i++;
+          }}
+          v += raw[i++];
+        }}
+        if (i < n && raw[i] === '"') i++;
+        while (i < n && raw[i] !== ";") i++;
+      }} else {{
+        const vStart = i;
+        while (i < n && raw[i] !== ";") i++;
+        v = raw.slice(vStart, i).trim();
       }}
-      out[k] = v;
+      if (k) out[k] = v;
     }}
     return out;
+  }}
+
+  function isValidBoundaryTerminator(buf, pos) {{
+    if (pos >= buf.length) return true;
+    // Closing `--`
+    if (pos + 1 < buf.length && buf[pos] === 45 && buf[pos + 1] === 45) return true;
+    // Optional linear whitespace before CRLF/LF (RFC 2046)
+    let j = pos;
+    while (j < buf.length && (buf[j] === 32 || buf[j] === 9)) j++;
+    if (j + 1 < buf.length && buf[j] === 13 && buf[j + 1] === 10) return true;
+    if (j < buf.length && buf[j] === 10) return true;
+    return false;
+  }}
+
+  function findBoundary(haystack, delim, fromIndex) {{
+    let idx = indexOfBytes(haystack, delim, fromIndex);
+    while (idx >= 0) {{
+      if (isValidBoundaryTerminator(haystack, idx + delim.length)) {{
+        return idx;
+      }}
+      idx = indexOfBytes(haystack, delim, idx + 1);
+    }}
+    return -1;
   }}
 
   function parseRequestFormData(reqObj) {{
@@ -1602,7 +1683,7 @@ fn build_bootstrap_script() -> String {
       }}
     }}
     const lowerCt = contentType.toLowerCase();
-    const fields = {{}};
+    const fields = Object.create(null);
     const allEntries = [];
     const files = [];
 
@@ -1655,7 +1736,7 @@ fn build_bootstrap_script() -> String {
     const crlfcrlf = new Uint8Array([13, 10, 13, 10]);
     const lflf = new Uint8Array([10, 10]);
 
-    let pos = indexOfBytes(raw, delim, 0);
+    let pos = findBoundary(raw, delim, 0);
     if (pos < 0) return makeResult();
 
     while (pos >= 0) {{
@@ -1663,6 +1744,7 @@ fn build_bootstrap_script() -> String {
       if (pos + 1 < raw.length && raw[pos] === 45 && raw[pos + 1] === 45) {{
         break; // closing `--`
       }}
+      while (pos < raw.length && (raw[pos] === 32 || raw[pos] === 9)) pos++;
       if (pos + 1 < raw.length && raw[pos] === 13 && raw[pos + 1] === 10) {{
         pos += 2;
       }} else if (pos < raw.length && raw[pos] === 10) {{
@@ -1671,7 +1753,7 @@ fn build_bootstrap_script() -> String {
         break;
       }}
 
-      const nextDelim = indexOfBytes(raw, delim, pos);
+      const nextDelim = findBoundary(raw, delim, pos);
       if (nextDelim < 0) break;
 
       let partEnd = nextDelim;
@@ -1689,7 +1771,7 @@ fn build_bootstrap_script() -> String {
       }}
       if (headerEnd >= 0 && bodyStart <= partEnd) {{
         const headerText = dec.decode(raw.subarray(pos, headerEnd));
-        const partHeaders = {{}};
+        const partHeaders = Object.create(null);
         for (const line of headerText.split(/\r?\n/)) {{
           const colon = line.indexOf(":");
           if (colon > 0) {{
@@ -1895,12 +1977,20 @@ fn build_bootstrap_script() -> String {
     Object.freeze(sqlApi);
     Object.freeze(blobsApi);
     Object.freeze(wsApi);
+    Object.freeze(jobsApi);
+    Object.freeze(workflowsApi);
+    Object.freeze(workflowApi);
     Object.freeze(Object.prototype);
     Object.freeze(Array.prototype);
     Object.freeze(Function.prototype);
     Object.freeze(String.prototype);
+    Object.freeze(Number.prototype);
     Object.freeze(RegExp.prototype);
     Object.freeze(Promise.prototype);
+    Object.freeze(Uint8Array.prototype);
+    Object.freeze(Error.prototype);
+    Object.freeze(Map.prototype);
+    Object.freeze(Set.prototype);
     Object.freeze(JSON);
     Object.freeze(Math);
     Object.freeze(Date);

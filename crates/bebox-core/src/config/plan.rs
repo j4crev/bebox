@@ -1,5 +1,7 @@
 //! Plan safety gates, SQL plan rendering, `{env.*}` resolution, static dir validation, and MCP branch tool synthesis.
 
+use std::collections::BTreeMap;
+
 use toml::Value as TomlValue;
 use unsworn_core::project::{self, Project};
 
@@ -8,8 +10,8 @@ use super::schema::AppConfig;
 #[cfg(feature = "sql")]
 use super::schema::CompiledBebox;
 use super::schema::{
-    BranchesMcpConfig, CronConfig, JobConfig, SqlConfig, StateConfig, TlsConfig, WorkflowConfig,
-    split_handler_ref,
+    BlobBucketConfig, BranchesMcpConfig, CronConfig, JobConfig, SqlConfig, StateConfig, TlsConfig,
+    WorkflowConfig, WsRoute, split_handler_ref,
 };
 use super::source::{ProjectSource, parse_env_expr};
 
@@ -417,6 +419,8 @@ pub(super) fn validate_static_route_dirs(
     jobs: &[JobConfig],
     crons: &[CronConfig],
     workflows: &[WorkflowConfig],
+    ws_routes: &[WsRoute],
+    blobs: &BTreeMap<String, BlobBucketConfig>,
 ) -> Result<(), String> {
     let mut static_dirs = Vec::new();
     for route in &project.routes {
@@ -490,7 +494,7 @@ pub(super) fn validate_static_route_dirs(
     }
 
     let mut push_handler = |file: &str| {
-        if file.ends_with(".__sse") {
+        if file.ends_with(".__sse") || file.ends_with(".__ws") || file.ends_with(".__br") {
             return;
         }
         if let Some(p) = clean_relative_project_path(file)
@@ -533,6 +537,31 @@ pub(super) fn validate_static_route_dirs(
         if let Ok((f, _)) = split_handler_ref(&wf.handler) {
             push_handler(&f);
         }
+    }
+    for ws in ws_routes {
+        if let Ok((f, _)) = split_handler_ref(&ws.handler) {
+            push_handler(&f);
+        }
+    }
+    let mut blob_dirs: Vec<String> = Vec::new();
+    for (bname, bcfg) in blobs {
+        if let Some(ref d) = bcfg.dir {
+            if let Some(p) = clean_relative_project_path(d)
+                && !p.is_empty()
+            {
+                blob_dirs.push(p);
+            }
+        } else if bcfg.bucket.is_none()
+            && bcfg
+                .endpoint
+                .as_deref()
+                .is_none_or(|e| e.starts_with("file://"))
+        {
+            blob_dirs.push(format!("data/blobs/{bname}"));
+        }
+    }
+    for bd in &blob_dirs {
+        protected.push(("`[blobs].dir`", bd.clone()));
     }
 
     for raw_dir in static_dirs {
@@ -627,6 +656,7 @@ pub(super) fn build_branch_mcp_tools(cfg: &BranchesMcpConfig) -> Vec<toml::Table
     let mut create_props = serde_json::json!({
         "count": { "type": "integer", "minimum": 1, "description": "Number of sibling branches to fork from one shared snapshot (default: 1)." },
         "from_branch": { "type": "string", "description": "Optional parent branch ID for nested branch-of-a-branch." },
+        "from_branch_token": { "type": "string", "description": "Bearer branch_token for `from_branch` (required when `from_branch` is set)." },
         "ttl_secs": { "type": "integer", "minimum": 1, "description": "Optional branch TTL in seconds (clamped to server max)." },
         "max_overlay_mb": { "type": "integer", "minimum": 1, "description": "Optional per-branch overlay memory limit in MiB." },
         "outbound": { "type": "string", "enum": ["block", "mock", "readonly", "live"], "description": "Outbound HTTP policy inside the branch (default: server default)." },
